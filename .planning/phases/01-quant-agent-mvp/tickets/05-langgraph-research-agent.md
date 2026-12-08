@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/01-quant-agent-mvp/`
 - **关联 Spec**：`docs/specs/0002-quant-agent-mvp.md`
-- **Status**：`ready-for-agent`
+- **Status**：`verified`
 - **Blocked by**：`02-sandbox-and-cn-backtest`（在 Wave 3 与 `03` 并行，通过 `BacktestEvaluator` 协议解耦）
 
 ## 必读文档指针

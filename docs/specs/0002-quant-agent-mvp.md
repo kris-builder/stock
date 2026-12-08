@@ -69,7 +69,7 @@
 | --- | --- | --- | --- |
 | `/api/v1/market/sync` | `POST` | `market`（默认 `CN_ETF`）、`symbols?`、`start_date`、`end_date`、`Idempotency-Key` | 同步结果摘要（新增/更新行数、最新交易日）；`400 INVALID_DATE_RANGE`、`502 UPSTREAM_DATA_ERROR` |
 | `/api/v1/market/bars` | `GET` | `symbol`、`start_date`、`end_date`、`adjust`（默认 `qfq`） | 日线 OHLCV 与复权元数据；`404 SYMBOL_NOT_FOUND` |
-| `/api/v1/research/runs` | `POST` | `prompt`、`universe_id`、`model_profile?`、`max_iterations?`（上限 3） | `run_id`、`status`；`422 VALIDATION_ERROR` |
+| `/api/v1/research/runs` | `POST` | `prompt`、`universe`、`model_profile?`、`max_iterations?`（上限 3） | `run_id`、`status`；`422 VALIDATION_ERROR` |
 | `/api/v1/research/runs/{run_id}/stream` | `GET (SSE)` | 路径参数 `run_id` | 实时事件流：`node_started`、`tool_called`、`sandbox_result`、`backtest_completed`、`reflection_triggered`、`run_completed`、`run_failed`（均附带 `token_usage` 与 `estimated_cost_usd`） |
 | `/api/v1/strategies/{strategy_id}/backtest` | `POST` | `version_id`、`start_date`、`end_date`、`initial_cash` | 完整 IS/OOS 指标、净值曲线、交易明细、门禁判定结果；`400 SANDBOX_VIOLATION`、`408 SANDBOX_TIMEOUT` |
 | `/api/v1/strategies/{strategy_id}/promote` | `POST` | `version_id`、`initial_cash`、`Idempotency-Key` | 模拟盘账户 `portfolio_id` 与状态 `PAPER_ACTIVE`；`409 GATE_NOT_PASSED`、`409 ALREADY_ACTIVE` |

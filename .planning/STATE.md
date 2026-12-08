@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 1 的 `Wave 1` 与 `Wave 2`（`02` 沙箱与A股撮合 + `06` 量化工作台）均已审查通过并合入集成分支，待启动 `Wave 3` 并行切片（`03` || `05`）。
+- **当前里程碑**：Phase 1 的 `Wave 1–3`（含 Walk-Forward 门禁 `03` 与 LangGraph 研发闭环 `05`）均已审查通过并合入集成分支，待启动收官 `Wave 4`（`04` 纯自动模拟盘）。
 - **活跃阶段目录**：`.planning/phases/01-quant-agent-mvp/`
-- **基线版本 / 迁移水位**：集成分支含行情/回执 Migration `001`、策略/回测 Migration `002` 及 `frontend/` Vite+React 工作台。
+- **基线版本 / 迁移水位**：集成分支含 Migrations `001`、`002`、`003`（含 `paper_portfolio`）与 `005`（`research_run` + `SqliteSaver`）；`ResearchAgent` 默认已接线 `WalkForwardBacktestEvaluator`。
 
 ## 已生效的长期决策与隐性约束
 
