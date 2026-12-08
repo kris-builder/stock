@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 1（个人量化投研与纯自动模拟盘 MVP）规格与 6 张垂直切片票据已就绪，待启动 `Wave 1`（`01-market-sync-and-hygiene`）。
+- **当前里程碑**：Phase 1 的 `Wave 1`（`01-market-sync-and-hygiene`）已在切片分支实现，待独立审查和真实行情源验收。
 - **活跃阶段目录**：`.planning/phases/01-quant-agent-mvp/`
-- **基线版本 / 迁移水位**：规格与拆票完成，尚无源码与数据库迁移（待 `01` 建立 Migration `001`）
+- **基线版本 / 迁移水位**：切片分支已建立 DuckDB 行情数仓与 SQLite 回执的 Migration `001`，待合入主线。
 
 ## 已生效的长期决策与隐性约束
 
@@ -17,11 +17,13 @@
 | 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
 | 独立审查门禁 | 审查严格只读（读 `git diff`/契约，禁跑全量构建）；代码行为/约束变更未同步 `STATE.md`/`docs/` 须在审查清单显式标出；调度细则见 `docs/ORCHESTRATOR.md`（仅协调者读取）。 |
 | 量化防作弊与过拟合红线 | 撮合/T+1/涨跌停/费用/滑点由确定性引擎锁死；信号代码仅接收截至 `t` 日切片并运行于 `SandboxRunner`；必须过 **Walk-Forward + 参数±10%稳健性** 门禁才允许晋升 `PAPER_ACTIVE`；入库强制数据质量门禁。 |
-| 存储与锁纪律 | DuckDB（列式行情数仓）写操作收敛为单一入库队列防 Windows 文件锁冲突；SQLite 开启 WAL 存交易账本。 |
+| 存储与锁纪律 | 每个 DuckDB 行情文件由单个 FastAPI 进程持有，写入通过进程内单线程队列串行；SQLite 开启 WAL 存交易账本。 |
 | 精度与时区 | 资金/价格/份额/费用账本严禁裸浮点累加（统一 `Decimal`）；时间戳存 UTC，交易日按市场自然日 `YYYY-MM-DD`（A 股 `Asia/Shanghai`）。 |
 | 幂等与测试接缝 | 日终批处理 `run-eod` 与同步写入口强制 `Idempotency-Key` 幂等；主测试接缝统一为 FastAPI HTTP+SSE 入口（仅外缘 Stub 行情与 LLM）。 |
+| 行情回执恢复 | SQLite 先占位，DuckDB 同事务写入行情与响应快照，提交后再完成 SQLite 回执。同键重试可补齐已提交行情的回执。 |
+| 行情口径 | 同批保存前复权和不复权日线，连续前复权收盘价跳变超过 30% 触发门禁。交易日缺失直接阻断。上游没有提供的涨跌停价保留为空，供撮合切片处理。 |
 
 ## 已知技术债与待决事项
 
-- **待决事项**：待按 `.planning/ROADMAP.md` 启动 `Wave 1`（`01-market-sync-and-hygiene`）开发与独立审查。
+- **待决事项**：Wave 1 待独立审查与真实 AKShare/Baostock 验收。撮合切片需确定可验证的 ETF 涨跌停价来源或推导规则。
 - **延后能力**：见 `.planning/backlog/`（Phase 2：多专家新闻/财报 RAG、沪深300/中证500 个股池、美股 Adapter、飞书/邮件日报）。
