@@ -5,24 +5,27 @@
 ## 快速定位目录
 
 - 系统边界与技术栈：L13–L19
-- 模块划分与依赖方向：L20–L26
-- 事务与并发边界：L27–L32
-- 外部依赖与隔离策略：L33–L37
-- 当前有效架构决策：L38–L41
+- 模块划分与依赖方向：L20–L29
+- 事务与并发边界：L30–L35
+- 外部依赖与隔离策略：L36–L40
+- 当前有效架构决策：L41–L44
 
 ## 系统边界与技术栈
 
-- **服务形态**：`<单体模块化 / 微服务 / CLI / Serverless>`
-- **核心运行时与框架**：`<language / framework>`
-- **持久化与中间件**：`<database / cache / message-broker>`
-- **部署与工作树隔离**：每个并行开发工作树使用独立端口、独立测试数据库与独立容器项目名，互不污染。
+- **服务形态**：单体模块化后端（FastAPI）+ 专业量化 Web 工作台（Vite + React SPA），面向个人本地部署
+- **核心运行时与框架**：Python 3.11+（FastAPI + LangGraph 极薄编排 + pandas/numpy）+ TypeScript（Vite + React + TradingView Lightweight Charts）
+- **持久化与中间件**：DuckDB（列式日线行情与因子数仓，收敛为单一写入口避免锁冲突）+ SQLite WAL（策略、回测、模拟盘账本与 LangGraph Checkpoint）
+- **部署与工作树隔离**：每个并行开发工作树使用独立端口、独立本地数据目录（DuckDB/SQLite）与独立环境变量，互不污染。
 
 ## 模块划分与依赖方向
 
 | 模块 | 职责边界 | 依赖方向 | 对应 Spec |
 | --- | --- | --- | --- |
-| `<core>` | 核心领域模型、状态机与业务规则 | 不依赖表现层 | `docs/specs/0001-example-spec.md` |
-| `<api / interface>` | 请求校验、鉴权拦截、响应序列化 | 调用 `<core>` | `docs/ENGINEERING.md` |
+| `market` | `MarketAdapter` 抽象（A股 ETF 实现 + 美股契约）、AKShare+Baostock 校验同步、数据质量门禁与 DuckDB 查询 | 不依赖 Agent 或表现层 | `docs/specs/0002-quant-agent-mvp.md` |
+| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、`SandboxRunner` 受控信号沙箱 | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md` |
+| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理 | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md` |
+| `agent` | LangGraph 极薄状态机、OpenAI 兼容多模型路由、试错计数/Token/成本统计、反思闭环 | 调用 `market`、`quant` 与 `paper` 工具 | `docs/specs/0002-quant-agent-mvp.md` |
+| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/买卖点/水下回撤/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md` |
 
 ## 事务与并发边界
 

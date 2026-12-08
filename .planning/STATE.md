@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：`<project-name>` 初始化完成，待启动 `01-example-phase`（或替换为首个真实阶段）。
-- **活跃阶段目录**：`.planning/phases/01-example-phase/`
-- **基线版本 / 迁移水位**：`<initial-commit-or-migration-version>`
+- **当前里程碑**：Phase 1（个人量化投研与纯自动模拟盘 MVP）规格与 6 张垂直切片票据已就绪，待启动 `Wave 1`（`01-market-sync-and-hygiene`）。
+- **活跃阶段目录**：`.planning/phases/01-quant-agent-mvp/`
+- **基线版本 / 迁移水位**：规格与拆票完成，尚无源码与数据库迁移（待 `01` 建立 Migration `001`）
 
 ## 已生效的长期决策与隐性约束
 
@@ -14,11 +14,14 @@
 
 | 维度 | 强制约束（一票否决边界） |
 | --- | --- |
-| 上下文与交接 | 仅传指针（文件 + 行号）与简短英文指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
-| 独立审查门禁 | 代码改动但未同步 `.planning/STATE.md` 或 `docs/`（含未跑 `sync-doc-toc.mjs`）时，Reviewer 直接判 **Medium 阻塞** 打回。 |
-| `<业务/技术维度>` | `<待填写：例如时区约定、锁顺序、幂等键策略、防枚举规范等>` |
+| 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
+| 独立审查门禁 | 审查严格只读（读 `git diff`/契约，禁跑全量构建）；代码行为/约束变更未同步 `STATE.md`/`docs/` 须在审查清单显式标出；调度细则见 `docs/ORCHESTRATOR.md`（仅协调者读取）。 |
+| 量化防作弊与过拟合红线 | 撮合/T+1/涨跌停/费用/滑点由确定性引擎锁死；信号代码仅接收截至 `t` 日切片并运行于 `SandboxRunner`；必须过 **Walk-Forward + 参数±10%稳健性** 门禁才允许晋升 `PAPER_ACTIVE`；入库强制数据质量门禁。 |
+| 存储与锁纪律 | DuckDB（列式行情数仓）写操作收敛为单一入库队列防 Windows 文件锁冲突；SQLite 开启 WAL 存交易账本。 |
+| 精度与时区 | 资金/价格/份额/费用账本严禁裸浮点累加（统一 `Decimal`）；时间戳存 UTC，交易日按市场自然日 `YYYY-MM-DD`（A 股 `Asia/Shanghai`）。 |
+| 幂等与测试接缝 | 日终批处理 `run-eod` 与同步写入口强制 `Idempotency-Key` 幂等；主测试接缝统一为 FastAPI HTTP+SSE 入口（仅外缘 Stub 行情与 LLM）。 |
 
 ## 已知技术债与待决事项
 
-- **待决事项**：<暂无 / 列出阻塞项或待拍板问题>
-- **延后能力**：见 `.planning/backlog/`（开发 Thread 默认禁读）。
+- **待决事项**：待按 `.planning/ROADMAP.md` 启动 `Wave 1`（`01-market-sync-and-hygiene`）开发与独立审查。
+- **延后能力**：见 `.planning/backlog/`（Phase 2：多专家新闻/财报 RAG、沪深300/中证500 个股池、美股 Adapter、飞书/邮件日报）。

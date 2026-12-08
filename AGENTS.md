@@ -6,12 +6,14 @@
 
 1. 本文件（`AGENTS.md`）
 2. `.planning/STATE.md`（全局热记忆：当前里程碑、长期隐性约束、待决技术债）
-3. 按角色领取的切片子票（`.planning/phases/<phase>/tickets/<NN>-<slug>.md`）及其指定的精确行号指针
+3. **仅 Orchestrator 必读**：`docs/ORCHESTRATOR.md`（T3 派工、模型选型与审查收官手册；Developer / Reviewer 默认禁读）
+4. 按角色领取的切片子票（`.planning/phases/<phase>/tickets/<NN>-<slug>.md`）及其指定的精确行号指针
 
 ## 三层目录读写权限表
 
 | 目录 | 定位与内容 | Agent 默认读写权限 |
 | --- | --- | --- |
+| `docs/ORCHESTRATOR.md` | 主协调者专属调度与模型控质手册 | **仅 Orchestrator 启动必读**（Developer / Reviewer 默认禁读） |
 | `docs/`、`docs/specs/` | 长期静态真相源（架构、数据库、工程纪律、模块 Spec） | **默认只读**（仅设计/契约变更经协调者授权更新，严禁末尾追加流水账） |
 | `.agents/skills/` | 内置工程技能（`to-spec`、`to-tickets`） | **只读**（仅规划与拆票阶段按需读取，普通开发与审查 Thread 无需预加载） |
 | `.planning/STATE.md` | 全局热记忆（严格 `<= 100` 行） | **全员启动必读**（合入前同步长期约束，由 Reviewer 复核） |
