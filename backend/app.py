@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from .agent.api import create_research_router, open_research_service
+from .agent.llm import LLMProvider
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
@@ -54,6 +56,7 @@ def create_app(
     fallback: MarketDataSource | None = None,
     *,
     backtest_evaluator: BacktestEvaluator | None = None,
+    llm_provider: LLMProvider | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -65,8 +68,9 @@ def create_app(
             app.state.store = store
             app.state.writer = writer
             app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
+            sandbox = SubprocessSandbox()
             app.state.backtest = (
-                backtest_evaluator if backtest_evaluator is not None else WalkForwardBacktestEvaluator(SubprocessSandbox())
+                backtest_evaluator if backtest_evaluator is not None else WalkForwardBacktestEvaluator(sandbox)
             )
             app.state.market = MarketService(store, (
                 ChinaEtfAdapter(
@@ -75,9 +79,14 @@ def create_app(
                 ),
                 UnitedStatesAdapter(),
             ))
-            yield
+            with open_research_service(
+                store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider,
+            ) as research:
+                app.state.research = research
+                yield
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
+    app.include_router(create_research_router())
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
