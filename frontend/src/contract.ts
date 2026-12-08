@@ -1,0 +1,275 @@
+export type Decimal = string;
+export type StrategyStatus = 'DRAFT' | 'BACKTESTING' | 'GATE_FAILED' | 'VERIFIED' | 'PAPER_ACTIVE' | 'PAUSED' | 'ARCHIVED';
+export type ReportStatus = 'BACKTEST_ONLY' | 'GATE_FAILED' | 'VERIFIED';
+export type Side = 'BUY' | 'SELL';
+export type OrderStatus = 'FILLED' | 'REJECTED';
+export type RejectReason =
+  | 'LIMIT_UP_BUY_REJECTED' | 'LIMIT_DOWN_SELL_REJECTED' | 'SUSPENDED' | 'T_PLUS_1_FROZEN'
+  | 'INSUFFICIENT_CASH' | 'INSUFFICIENT_AVAILABLE_QTY' | 'LOT_SIZE_BELOW_100';
+
+export type ErrorCode =
+  | 'MISSING_IDEMPOTENCY_KEY' | 'INVALID_DATE_RANGE' | 'IDEMPOTENCY_KEY_CONFLICT'
+  | 'DATA_QUALITY_VIOLATION' | 'MARKET_NOT_IMPLEMENTED' | 'UPSTREAM_DATA_ERROR'
+  | 'SYMBOL_NOT_FOUND' | 'STRATEGY_NOT_FOUND' | 'VERSION_NOT_FOUND'
+  | 'SANDBOX_VIOLATION' | 'SANDBOX_TIMEOUT' | 'INSUFFICIENT_MARKET_DATA'
+  | 'GATE_NOT_PASSED' | 'ALREADY_ACTIVE' | 'VALIDATION_ERROR'
+  | 'PORTFOLIO_NOT_FOUND' | 'NOT_TRADING_DAY';
+
+export interface ErrorBody {
+  code: string;
+  message: string;
+  details: unknown[];
+}
+
+export interface DateRange { start_date: string; end_date: string }
+export interface MarketSyncRequest extends DateRange { market?: 'CN_ETF'; symbols?: string[] }
+export interface MarketSyncResponse {
+  market: string;
+  synced_symbols: string[];
+  inserted_rows: number;
+  updated_rows: number;
+  latest_trade_date: string | null;
+  source_used: string;
+}
+
+export type Adjust = 'qfq' | 'raw';
+export interface BarsQuery extends DateRange { symbol: string; adjust: Adjust }
+export interface Bar {
+  trade_date: string;
+  open: Decimal;
+  high: Decimal;
+  low: Decimal;
+  close: Decimal;
+  volume: number | null;
+  amount: Decimal | null;
+  pct_chg: Decimal | null;
+  upper_limit: Decimal | null;
+  lower_limit: Decimal | null;
+  is_suspended: boolean | null;
+}
+
+export interface BarsResponse {
+  symbol: string;
+  market: 'CN_ETF';
+  adjust: Adjust;
+  bars: Bar[];
+}
+
+type Params = Record<string, number | string | boolean>;
+
+export interface CreateVersionRequest { code: string; params?: Params }
+export interface CreateStrategyRequest extends CreateVersionRequest {
+  name: string;
+  description?: string;
+  universe: string[];
+  benchmark_symbol?: string;
+}
+
+export interface CreatedVersion {
+  strategy_id: string;
+  version_id: string;
+  version_no: number;
+  status: 'DRAFT';
+  created_at: string;
+}
+
+export interface CreatedStrategy extends CreatedVersion {
+  name: string;
+  universe: string[];
+  benchmark_symbol: string;
+}
+
+interface StrategyIdentity {
+  strategy_id: string;
+  name: string;
+  status: StrategyStatus;
+  universe: string[];
+  benchmark_symbol: string;
+  trials_count: number;
+}
+
+export interface StrategyItem extends StrategyIdentity {
+  latest_version_id: string;
+  latest_version_no: number;
+  updated_at: string;
+}
+
+export interface StrategyDetail extends StrategyIdentity {
+  description: string;
+  versions: Array<Omit<CreatedVersion, 'strategy_id' | 'status'> & {
+    code: string;
+    params: Record<string, unknown>;
+  }>;
+  latest_report: BacktestReport | null;
+}
+
+export interface BacktestRequest extends DateRange {
+  version_id: string;
+  initial_cash: Decimal;
+  commission_rate?: Decimal;
+  min_commission?: Decimal;
+  slippage_bps?: number;
+  walk_forward?: boolean;
+}
+
+export interface Metrics {
+  total_return: Decimal;
+  annualized_return: Decimal;
+  benchmark_annualized_return: Decimal;
+  excess_annualized_return: Decimal;
+  sharpe_ratio: Decimal;
+  max_drawdown: Decimal;
+  max_underwater_days: number;
+  win_rate: Decimal;
+  turnover_annualized: Decimal;
+  total_trades: number;
+  total_commission: Decimal;
+  ending_equity: Decimal;
+}
+
+export interface NavPoint {
+  trade_date: string;
+  equity: Decimal;
+  benchmark_equity: Decimal;
+  drawdown: Decimal;
+}
+
+export interface TradeRecord {
+  order_id: string;
+  trade_date: string;
+  symbol: string;
+  side: Side;
+  requested_qty: number;
+  filled_qty: number;
+  price: Decimal;
+  commission: Decimal;
+  slippage: Decimal;
+  status: OrderStatus;
+  reject_reason: RejectReason | null;
+}
+
+export interface MonthlyReturn { year: number; month: number; return_pct: Decimal }
+
+export interface BacktestReport {
+  report_id: string;
+  strategy_id: string;
+  version_id: string;
+  status: ReportStatus;
+  trials_count: number;
+  metrics: Metrics;
+  equity_curve: Array<NavPoint & { cash: Decimal }>;
+  trades: TradeRecord[];
+  monthly_returns: MonthlyReturn[];
+  walk_forward: {
+    folds: Array<{
+      fold_index: number;
+      is_start: string;
+      is_end: string;
+      oos_start: string;
+      oos_end: string;
+      oos_sharpe: Decimal;
+      oos_return: Decimal;
+      oos_max_drawdown: Decimal;
+    }>;
+    oos_metrics: Metrics;
+    regime_breakdown: Array<{
+      regime: 'BULL' | 'BEAR' | 'SIDEWAYS';
+      days: number;
+      return_pct: Decimal;
+      max_drawdown: Decimal;
+    }>;
+  } | null;
+  robustness: {
+    passed: boolean;
+    baseline_sharpe: Decimal;
+    perturbations: Array<{
+      param: string;
+      delta_pct: number;
+      perturbed_value: Decimal;
+      oos_sharpe: Decimal;
+      oos_return: Decimal;
+      sharpe_drop_pct: Decimal;
+    }>;
+  } | null;
+  gate: { passed: boolean; reasons: string[] } | null;
+}
+
+export interface PromoteRequest { version_id: string; initial_cash: Decimal }
+export interface PromoteResponse extends PromoteRequest {
+  portfolio_id: string;
+  strategy_id: string;
+  status: 'PAPER_ACTIVE';
+  created_at: string;
+}
+
+export interface ResearchRequest {
+  prompt: string;
+  universe: string[];
+  model_profile?: string;
+  max_iterations?: 1 | 2 | 3;
+}
+export interface ResearchRun { run_id: string; status: 'PENDING' | 'RUNNING' }
+
+export const researchEvents = [
+  'node_started', 'tool_called', 'sandbox_result', 'backtest_completed',
+  'reflection_triggered', 'run_completed', 'run_failed',
+] as const;
+
+export interface ResearchEvent {
+  event: typeof researchEvents[number];
+  data: {
+    event_id: string;
+    run_id: string;
+    node: string;
+    iteration: number;
+    timestamp: string;
+    summary: string;
+    payload: Record<string, unknown>;
+    token_usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    estimated_cost_usd: Decimal;
+  };
+}
+
+interface PortfolioIdentity {
+  portfolio_id: string;
+  strategy_id: string;
+  version_id: string;
+  status: string;
+  cash: Decimal;
+  total_equity: Decimal;
+  total_return: Decimal;
+  max_drawdown: Decimal;
+}
+
+export interface PortfolioItem extends PortfolioIdentity {
+  strategy_name: string;
+  last_trade_date: string | null;
+}
+
+export interface Dashboard extends PortfolioIdentity {
+  positions: Array<{
+    symbol: string;
+    total_qty: number;
+    available_qty: number;
+    frozen_qty: number;
+    avg_cost: Decimal;
+    last_price: Decimal;
+    market_value: Decimal;
+    unrealized_pnl: Decimal;
+  }>;
+  nav_curve: NavPoint[];
+  monthly_returns: MonthlyReturn[];
+  orders: TradeRecord[];
+}
+
+export interface EodRequest { as_of_date: string }
+export interface EodResponse extends EodRequest {
+  portfolio_id: string;
+  settled: boolean;
+  orders: TradeRecord[];
+  snapshot: Omit<NavPoint, 'equity'> & {
+    cash: Decimal;
+    market_value: Decimal;
+    total_equity: Decimal;
+  };
+}

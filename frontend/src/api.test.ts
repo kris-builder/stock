@@ -1,0 +1,156 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createApi, createIdempotencyKeys } from './api';
+import { makeMarkers } from './charts';
+import type { ResearchEvent } from './contract';
+import { createDemoTransport } from './demo';
+
+const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'X-Request-Id': 'req-1' } });
+const dates = { start_date: '2026-09-01', end_date: '2026-09-24' };
+
+describe('HTTP contract', () => {
+  it('sends idempotency headers only on contracted writes and retains response IDs', async () => {
+    const transport = vi.fn(async (_path: string, _init?: RequestInit) =>
+      json({ cash: '100000.001000000001' }));
+    const api = createApi(transport);
+    await api.sync({ ...dates, symbols: ['510300.SH'] }, 'sync-key');
+    await api.promote('a/b', { version_id: 'v1', initial_cash: '100000.00' }, 'promote-key');
+    await api.runEod('p/1', { as_of_date: dates.end_date }, 'eod-key');
+    await api.backtest('a/b', { ...dates, version_id: 'v1', initial_cash: '100000.00' });
+    const result = await api.dashboard('p/1');
+    expect(transport.mock.calls.slice(0, 4).map(([path, init]) => [
+      path, new Headers(init?.headers).get('Idempotency-Key'), JSON.parse(String(init?.body)),
+    ])).toEqual([
+      ['/api/v1/market/sync', 'sync-key', { ...dates, symbols: ['510300.SH'] }],
+      ['/api/v1/strategies/a%2Fb/promote', 'promote-key', { version_id: 'v1', initial_cash: '100000.00' }],
+      ['/api/v1/paper/portfolios/p%2F1/run-eod', 'eod-key', { as_of_date: dates.end_date }],
+      ['/api/v1/strategies/a%2Fb/backtest', null, { ...dates, version_id: 'v1', initial_cash: '100000.00' }],
+    ]);
+    expect(result).toEqual({ data: { cash: '100000.001000000001' }, requestId: 'req-1' });
+  });
+
+  it('preserves the complete error envelope and request ID', async () => {
+    const body = { code: 'GATE_NOT_PASSED', message: '未通过门禁', details: [{ reason: 'oos' }, 'robustness'] };
+    const api = createApi(async () => json(body, 409));
+    await expect(api.promote('s1', { version_id: 'v1', initial_cash: '100000.00' }, 'key'))
+      .rejects.toMatchObject({ body, status: 409, requestId: 'req-1' });
+  });
+
+  it('encodes the required market query names and preserves nullable fields', async () => {
+    const transport = vi.fn(async (_path: string) => json({ bars: [{ volume: null, close: '4.200' }] }));
+    const result = await createApi(transport).bars({ symbol: '510300.SH', ...dates, adjust: 'raw' });
+    const url = new URL(transport.mock.calls[0][0], 'http://localhost');
+    expect(url.pathname).toBe('/api/v1/market/bars');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ symbol: '510300.SH', ...dates, adjust: 'raw' });
+    expect(result.data.bars[0]).toEqual({ volume: null, close: '4.200' });
+  });
+
+  it('reuses a key for retries without sharing across request scopes or payloads', () => {
+    const keys = createIdempotencyKeys();
+    const body = { as_of_date: dates.end_date };
+    const first = keys.for('account-a', body);
+    expect(keys.for('account-a', { ...body })).toBe(first);
+    expect(keys.for('account-b', body)).not.toBe(first);
+    expect(keys.for('account-a', { as_of_date: dates.start_date })).not.toBe(first);
+    keys.complete('account-a', body);
+    expect(keys.for('account-a', body)).not.toBe(first);
+  });
+});
+
+const researchData: ResearchEvent['data'] = {
+  event_id: 'e1', run_id: 'r1', node: 'Strategist', iteration: 1, timestamp: '2026-12-08T07:00:00Z',
+  summary: '研发进行中', payload: {}, token_usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+  estimated_cost_usd: '0.000120',
+};
+
+function sse(text: string, close = true) {
+  const bytes = new TextEncoder().encode(text);
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i++) controller.enqueue(bytes.subarray(i, i + 1));
+      if (close) controller.close();
+    },
+    cancel,
+  });
+  return { cancel, response: new Response(body, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Request-Id': 'sse-1' } }) };
+}
+
+describe('SSE contract', () => {
+  it('handles split UTF-8 and CRLF, multiline JSON, comments, duplicate IDs and terminal cancellation', async () => {
+    const multiline = JSON.stringify(researchData).replace(',"run_id"', ',\r\ndata: "run_id"');
+    const first = 'event: node_started\r\ndata: ' + multiline + '\r\n\r\n';
+    const terminal = 'event: run_completed\ndata: ' + JSON.stringify({ ...researchData, event_id: 'e2' }) + '\n\n';
+    const { cancel, response } = sse(': keepalive\r\n\r\n' + first + first + terminal, false);
+    const transport = vi.fn(async (_path: string, _init?: RequestInit) => response);
+    const onEvent = vi.fn();
+    await expect(createApi(transport).stream('r1', onEvent)).resolves.toEqual({ requestId: 'sse-1' });
+    expect(transport.mock.calls[0][0]).toBe('/api/v1/research/runs/r1/stream');
+    expect(new Headers(transport.mock.calls[0][1]?.headers).get('Accept')).toBe('text/event-stream');
+    expect(onEvent.mock.calls.map(([event]) => event.event)).toEqual(['node_started', 'run_completed']);
+    expect(onEvent.mock.calls[0][0].data).toEqual(researchData);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('handles a run_failed terminal event with bare CR separators', async () => {
+    const { response } = sse('event: run_failed\rdata: ' + JSON.stringify(researchData) + '\r\r', false);
+    const onEvent = vi.fn();
+    await createApi(async () => response).stream('r1', onEvent);
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith({ event: 'run_failed', data: researchData });
+  });
+
+  it('surfaces an interrupted stream with its request ID', async () => {
+    const { response } = sse('event: node_started\ndata: ' + JSON.stringify(researchData) + '\n\n');
+    await expect(createApi(async () => response).stream('r1', vi.fn())).rejects.toMatchObject({
+      body: { code: 'INVALID_EVENT_STREAM' }, requestId: 'sse-1',
+    });
+  });
+
+  it('rejects an event from another run', async () => {
+    const { response } = sse('event: run_completed\ndata: ' + JSON.stringify(researchData) + '\n\n');
+    const onEvent = vi.fn();
+    await expect(createApi(async () => response).stream('r2', onEvent)).rejects.toMatchObject({
+      body: { code: 'INVALID_EVENT_STREAM' },
+    });
+    expect(onEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('contract demo smoke', () => {
+  it('streams research through the HTTP client and resolves a report with all marker types', async () => {
+    const api = createApi(createDemoTransport());
+    const { data: run } = await api.research({ prompt: 'ETF', universe: ['510300.SH'], max_iterations: 1 });
+    const events: ResearchEvent[] = [];
+    await api.stream(run.run_id, (event) => events.push(event));
+    expect(events.map(({ event }) => event)).toEqual([
+      'node_started', 'tool_called', 'sandbox_result', 'backtest_completed', 'run_completed',
+    ]);
+    const { data: strategy } = await api.strategy(String(events.at(-1)?.data.payload.strategy_id));
+    const report = strategy.latest_report!;
+    expect(report.walk_forward?.folds).toHaveLength(3);
+    expect(report.robustness?.perturbations.map(({ delta_pct }) => delta_pct)).toEqual([-10, 10]);
+    const markers = makeMarkers(report.equity_curve.map(({ trade_date }) => trade_date), report.trades);
+    expect(markers.map(({ text }) => text)).toEqual(['BUY', 'REJECTED · T_PLUS_1_FROZEN', 'SELL']);
+  });
+
+  it('exercises gate failure, idempotent promotion and settlement, and position DTOs', async () => {
+    const api = createApi(createDemoTransport());
+    const { data: { items } } = await api.strategies();
+    const verified = items.find((item) => item.status === 'VERIFIED')!;
+    const failed = items.find((item) => item.status === 'GATE_FAILED')!;
+    await expect(api.promote(failed.strategy_id, { version_id: failed.latest_version_id, initial_cash: '100000.00' }, 'failed'))
+      .rejects.toMatchObject({ body: { code: 'GATE_NOT_PASSED', details: [expect.any(String)] } });
+    const body = { version_id: verified.latest_version_id, initial_cash: '100000.00' };
+    const { data: promoted } = await api.promote(verified.strategy_id, body, 'promote');
+    expect((await api.promote(verified.strategy_id, body, 'promote')).data).toEqual(promoted);
+    await expect(api.promote(verified.strategy_id, { ...body, initial_cash: '1.00' }, 'promote'))
+      .rejects.toMatchObject({ body: { code: 'IDEMPOTENCY_KEY_CONFLICT' } });
+    const id = promoted.portfolio_id;
+    const eod = { as_of_date: dates.end_date };
+    const settled = await api.runEod(id, eod, 'eod');
+    expect((await api.runEod(id, eod, 'eod')).data).toEqual(settled.data);
+    const { data } = await api.dashboard(id);
+    expect(data.positions[0]).toMatchObject({ available_qty: 0, frozen_qty: 1000 });
+    expect(data.orders).toHaveLength(2);
+    expect(data.nav_curve[0].equity).toBe(settled.data.snapshot.total_equity);
+  });
+});
