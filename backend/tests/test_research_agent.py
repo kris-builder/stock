@@ -255,7 +255,8 @@ def test_migration_preserves_existing_strategy_and_default_evaluator_fails_close
         )
     source = Source()
     provider = ScriptedProvider(proposal())
-    with TestClient(create_app(tmp_path, source, source, llm_provider=provider)) as client:
+    evaluator = BasicBacktestEvaluator(SubprocessSandbox())
+    with TestClient(create_app(tmp_path, source, source, backtest_evaluator=evaluator, llm_provider=provider)) as client:
         sync(client)
         existing = client.get("/api/v1/strategies/baseline").json()
         run_id = start(client)
@@ -267,4 +268,21 @@ def test_migration_preserves_existing_strategy_and_default_evaluator_fails_close
         assert detail["latest_report"]["status"] == "BACKTEST_ONLY"
         assert detail["status"] == "DRAFT"
         assert client.get("/api/v1/strategies/baseline").json() == existing
+    assert len(provider.calls) == 1
+
+
+def test_default_walkforward_evaluator_rejects_short_history_and_resets_draft(tmp_path):
+    source = Source()
+    provider = ScriptedProvider(proposal())
+    with TestClient(create_app(tmp_path, source, source, llm_provider=provider)) as client:
+        sync(client)
+        run_id = start(client)
+        trace = list(events(client, run_id))
+        event, terminal = trace[-1]
+        assert event == "run_failed"
+        assert terminal["payload"]["code"] == "INSUFFICIENT_MARKET_DATA"
+        detail = client.get("/api/v1/strategies/" + terminal["payload"]["strategy_id"]).json()
+        assert detail["status"] == "DRAFT"
+        assert detail["trials_count"] == 1
+        assert detail["latest_report"] is None
     assert len(provider.calls) == 1

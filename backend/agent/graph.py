@@ -152,7 +152,7 @@ class ResearchGraph:
             version = self.strategies.create(
                 proposal.name, proposal.hypothesis, state["universe"], BENCHMARK, proposal.code, proposal.params,
             )
-        trials = self.strategies.start_trial(version["strategy_id"])
+        trials = self.strategies.start_trial(version["strategy_id"], version["version_id"], True)
         return {
             **reset, "strategy_id": version["strategy_id"], "version_id": version["version_id"], "trials": trials,
             "code": proposal.code, "params": proposal.params, "failure": "", "failure_code": "", "retryable": True,
@@ -167,6 +167,7 @@ class ResearchGraph:
         except MarketError as error:
             if error.code not in SANDBOX_ERRORS:
                 raise
+            self.strategies.abort_trial(state["strategy_id"], state["trials"])
             self.emit(state, "sandbox_result", SANDBOX, str(error), {"passed": False, "code": error.code})
             return {"failure": str(error), "failure_code": error.code}
         self.emit(state, "sandbox_result", SANDBOX, "Signal compiled in the sandbox", {"passed": True})
@@ -186,6 +187,7 @@ class ResearchGraph:
                 ExecutionTerms(), walk_forward=True,
             ))
         except MarketError as error:
+            self.strategies.abort_trial(strategy_id, trials)
             if error.code in SANDBOX_ERRORS:
                 self.emit(state, "sandbox_result", BACKTEST, str(error), {"passed": False, "code": error.code})
             return {"failure": str(error), "failure_code": error.code, "retryable": error.code in SANDBOX_ERRORS}
