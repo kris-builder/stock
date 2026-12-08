@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/01-quant-agent-mvp/`
 - **关联 Spec**：`docs/specs/0002-quant-agent-mvp.md`
-- **Status**：`ready-for-agent`
+- **Status**：`verified`
 - **Blocked by**：`01-market-sync-and-hygiene`
 
 ## 必读文档指针
