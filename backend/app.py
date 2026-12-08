@@ -4,6 +4,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -12,12 +13,18 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
 from .market.sources import AKShareSource, BaostockSource
 from .market.store import MarketStore
+from .quant.backtest import BacktestEvaluator, BasicBacktestEvaluator, EvaluationInput, load_history
+from .quant.matching import ExecutionTerms
+from .quant.requests import BacktestRequest, StrategyRequest, StrategyVersionRequest
+from .quant.sandbox import SubprocessSandbox
+from .quant.strategy_store import StrategyStore
 
 DATE_FORMAT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -45,6 +52,8 @@ def create_app(
     data_dir: Path | None = None,
     primary: MarketDataSource | None = None,
     fallback: MarketDataSource | None = None,
+    *,
+    backtest_evaluator: BacktestEvaluator | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -55,6 +64,10 @@ def create_app(
             store = await asyncio.get_running_loop().run_in_executor(writer, MarketStore, workspace)
             app.state.store = store
             app.state.writer = writer
+            app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
+            app.state.backtest = (
+                backtest_evaluator if backtest_evaluator is not None else BasicBacktestEvaluator(SubprocessSandbox())
+            )
             app.state.market = MarketService(store, (
                 ChinaEtfAdapter(
                     primary if primary is not None else AKShareSource(),
@@ -117,6 +130,47 @@ def create_app(
             "symbol": symbol, "market": "CN_ETF", "adjust": adjust,
             "bars": request.app.state.store.bars("CN_ETF", symbol, adjust, first, last),
         }
+
+    @app.post("/api/v1/strategies", status_code=201)
+    def create_strategy(payload: StrategyRequest, request: Request):
+        return request.app.state.strategies.create(
+            payload.name, payload.description, payload.universe, payload.benchmark_symbol,
+            payload.code, payload.params,
+        )
+
+    @app.get("/api/v1/strategies")
+    def list_strategies(request: Request):
+        return {"items": request.app.state.strategies.list()}
+
+    @app.get("/api/v1/strategies/{strategy_id}")
+    def get_strategy(strategy_id: str, request: Request):
+        return request.app.state.strategies.detail(strategy_id)
+
+    @app.post("/api/v1/strategies/{strategy_id}/versions", status_code=201)
+    def create_strategy_version(strategy_id: str, payload: StrategyVersionRequest, request: Request):
+        return request.app.state.strategies.add_version(strategy_id, payload.code, payload.params)
+
+    @app.post("/api/v1/strategies/{strategy_id}/backtest")
+    async def backtest(strategy_id: str, payload: BacktestRequest, request: Request):
+        first, last = date_range(payload.start_date, payload.end_date)
+        cash = Decimal(payload.initial_cash)
+        rate = Decimal(payload.commission_rate)
+        if cash <= 0 or rate > 1:
+            raise MarketError(422, "VALIDATION_ERROR", "initial_cash must be positive and commission_rate at most one")
+
+        state = request.app.state
+        strategies = state.strategies
+        universe, benchmark, code, params = await run_in_threadpool(
+            strategies.backtest_input, strategy_id, payload.version_id,
+        )
+        market = await asyncio.get_running_loop().run_in_executor(
+            state.writer, load_history, state.store, universe, benchmark, first, last,
+        )
+        trials = await run_in_threadpool(strategies.start_trial, strategy_id)
+        terms = ExecutionTerms(rate, Decimal(payload.min_commission), payload.slippage_bps)
+        inputs = EvaluationInput(code, params, universe, market, cash, terms, walk_forward=payload.walk_forward)
+        result = await run_in_threadpool(state.backtest.evaluate, inputs)
+        return await run_in_threadpool(strategies.save_report, strategy_id, payload.version_id, trials, result)
 
     return app
 
