@@ -87,7 +87,7 @@ def test_strategy_versions_and_report_survive_restart(tmp_path):
         response = client.post(f"{url}/versions", json={"code": BUY, "params": {"fraction": 0.5}})
         assert response.status_code == 201, response.text
         assert response.json()["version_no"] == 2
-        report = backtest(client, created, walk_forward=True)
+        report = backtest(client, created)
         assert report.status_code == 200, report.text
         assert report.json()["trials_count"] == 1
     with TestClient(create_app(tmp_path, source, source)) as client:

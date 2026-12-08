@@ -35,3 +35,8 @@ class BacktestRequest(BaseModel):
     min_commission: DecimalString = "5.00"
     slippage_bps: Annotated[int, Field(strict=True, ge=0, lt=10000)] = 5
     walk_forward: bool = False
+
+
+class PromoteRequest(BaseModel):
+    version_id: str
+    initial_cash: DecimalString
