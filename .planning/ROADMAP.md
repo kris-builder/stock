@@ -14,12 +14,11 @@
 - **串行原则**：存在共享表结构迁移、公共路由/配置文件修改或上下游数据依赖的切片，必须划入不同 Wave 串行合入。
 - **并行原则**：仅当两个切片的修改文件、端口、测试库与迁移编号完全正交时，才允许在同一 Wave 并行派发。
 
-### Phase 01 Wave 划分（`01-quant-agent-mvp`）
+### Phase 01 Wave 划分（`01-quant-agent-mvp`，高并发 3-Wave 优化 DAG）
 
 | Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
 | --- | --- | --- | --- | --- |
 | `Wave 1` | `tickets/01-market-sync-and-hygiene.md`（行情适配、数据质量门禁与本地数仓） | 串行基线 | 独占后端初始化、Migration `001`、端口 `18001` | `verified` |
-| `Wave 2` | `tickets/02-sandbox-and-cn-backtest.md`（受控信号沙箱与 A 股确定性撮合回测） | 串行 | 独占 `quant` 核心、Migration `002`、端口 `18002` | `ready-for-agent` |
-| `Wave 3` | `tickets/03-walkforward-and-promotion-gate.md`（Walk-Forward、参数稳健性与晋升门禁） | 串行 | 独占评估门禁、Migration `003`、端口 `18003` | `pending` |
-| `Wave 4` | `tickets/04-auto-paper-trading-ledger.md` / `tickets/05-langgraph-research-agent.md` | **可并行**（隔离工作树） | `04` 独占 `paper` + Migration `004` + `18004`；`05` 独占 `agent` + Migration `005` + `18005` | `pending` |
-| `Wave 5` | `tickets/06-quant-web-workbench.md`（Vite + React 专业量化工作台） | 串行收官 | 独占前端工作台目录、前端端口 `15173` / 后端 `18006` | `pending` |
+| `Wave 2` | `tickets/02-sandbox-and-cn-backtest.md` / `tickets/06-quant-web-workbench.md` | **双路并行**（目录 100% 零重叠） | `02` 独占 `backend/quant/` + Migration `002` + `18002`；`06` 独占 `frontend/` + `15173`（按 `API_CONTRACT.md` 契约开发） | `in-progress` |
+| `Wave 3` | `tickets/03-walkforward-and-promotion-gate.md` / `tickets/05-langgraph-research-agent.md` | **双路并行**（目录与迁移号零重叠） | `03` 独占 `backend/quant/` 门禁 + Migration `003` + `18003`；`05` 独占 `backend/agent/` + Migration `005` + `18005` | `pending` |
+| `Wave 4` | `tickets/04-auto-paper-trading-ledger.md`（纯自动模拟盘账本 + 全栈端到端联调收官） | 串行收官 | 独占 `backend/paper/` + Migration `004` + `18004`，并由协调者统一全栈集成验收 | `pending` |
