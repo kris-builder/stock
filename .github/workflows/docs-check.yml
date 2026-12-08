@@ -1,0 +1,84 @@
+name: Docs & Planning Check
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-check:
+    name: Verify Docs TOC, Line Limits & UTF-8
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify docs/ TOC line numbers
+        run: node scripts/sync-doc-toc.mjs --check
+
+      - name: Verify AGENTS.md <= 60 lines and .planning/STATE.md <= 100 lines
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const limits = [
+              { file: "AGENTS.md", max: 60 },
+              { file: ".planning/STATE.md", max: 100 },
+            ];
+            let failed = false;
+            for (const { file, max } of limits) {
+              const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).length;
+              console.log(`${file}: ${lines} lines (limit <= ${max})`);
+              if (lines > max) {
+                console.error(`ERROR: ${file} exceeds ${max} lines (${lines}).`);
+                failed = true;
+              }
+            }
+            if (failed) process.exit(1);
+          '
+
+      - name: Verify no-BOM UTF-8 encoding for docs, planning & scripts
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const decoder = new TextDecoder("utf-8", { fatal: true });
+            const exts = new Set([".md", ".mjs", ".yml", ".yaml"]);
+            const skipDirs = new Set([".git", "node_modules", ".archive", "logs"]);
+            const errors = [];
+
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (skipDirs.has(entry.name)) continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walk(full);
+                } else if (exts.has(path.extname(entry.name)) || full.endsWith("pre-commit")) {
+                  const buf = fs.readFileSync(full);
+                  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+                    errors.push(`${full}: has UTF-8 BOM`);
+                    continue;
+                  }
+                  try {
+                    decoder.decode(buf);
+                  } catch {
+                    errors.push(`${full}: invalid UTF-8`);
+                  }
+                }
+              }
+            }
+
+            walk(".");
+            if (errors.length > 0) {
+              for (const e of errors) console.error(e);
+              process.exit(1);
+            }
+            console.log("All checked files are valid UTF-8 without BOM.");
+          '

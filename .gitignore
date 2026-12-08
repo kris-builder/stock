@@ -1,0 +1,15 @@
+# Logs (keep .gitkeep)
+logs/*
+!logs/.gitkeep
+
+# Local archives & scratchpads
+.archive/
+.scratch/
+
+# OS / Editor / Runtime noise
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
+.env
+.env.local
