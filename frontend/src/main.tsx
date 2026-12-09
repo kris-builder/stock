@@ -7,12 +7,14 @@ import { BacktestForm, Diagnostics } from './diagnostics';
 import { Market } from './market';
 import { Paper, Promote } from './paper';
 import { Research } from './research';
+import { Risk } from './risk';
 import { ErrorNotice, Panel, RequestId } from './ui';
 import './styles.css';
 
 const pages = {
   market: { title: '行情数仓', glyph: '▥', description: '同步 A 股 ETF 日线并核对复权行情。' },
   research: { title: '策略研发', glyph: '◇', description: '提交策略想法并追踪沙箱、回测和反思过程。' },
+  risk: { title: '量化风控', glyph: '◈', description: '查看 ETF 风控辩论、仓位建议和原始引证。' },
   diagnostics: { title: '量化诊断', glyph: '∿', description: '查看策略表现、样本外验证与模拟盘晋升门禁。' },
   paper: { title: '模拟盘', glyph: '▤', description: '查看账户权益、可用与冻结持仓以及日终撮合记录。' },
 } as const;
@@ -23,6 +25,8 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
   const [keys] = useState(createIdempotencyKeys);
   const [page, setPage] = useState<Page>('market');
   const [researchVisited, setResearchVisited] = useState(false);
+  const [riskVisited, setRiskVisited] = useState(false);
+  const [prompt, setPrompt] = useState(demo ? '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。' : '');
   const [strategyId, setStrategyId] = useState('');
   const [promotion, setPromotion] = useState<{ portfolioId: string; requestId: string | null } | null>(null);
   const [strategies, setStrategies] = useState<StrategyItem[]>([]);
@@ -34,12 +38,18 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
 
   function navigate(destination: Page) {
     if (destination === 'research') setResearchVisited(true);
+    if (destination === 'risk') setRiskVisited(true);
     if (destination === 'diagnostics' || destination === 'paper') setRevision((value) => value + 1);
     setPage(destination);
   }
 
+  function openResearch(suggestion: string) {
+    setPrompt(suggestion);
+    navigate('research');
+  }
+
   useEffect(() => {
-    if (page === 'market') return;
+    if (page === 'market' || page === 'risk') return;
     let current = true;
     setList(null);
     api.strategies().then(({ data, requestId }) => {
@@ -91,14 +101,15 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
         </label>
       </header>
       {demo && <div className="notice demo-notice" role="status">契约演示模式 · 使用本地样本，切回 Live API 后连接后端。</div>}
-      {page === 'market' && <Market api={api} keys={keys} demo={demo} />}
+      {page === 'market' && <Market api={api} keys={keys} demo={demo} onResearch={openResearch} />}
       {researchVisited && <div hidden={page !== 'research'}>
-        <Research api={api} demo={demo} strategies={strategies} onComplete={(id) => {
+        <Research api={api} demo={demo} strategies={strategies} prompt={prompt} onPromptChange={setPrompt} onComplete={(id) => {
           setResearchUnlinked(!id);
           setStrategyId(id ?? '');
           navigate('diagnostics');
         }} />
       </div>}
+      {riskVisited && <div hidden={page !== 'risk'}><Risk api={api} keys={keys} demo={demo} /></div>}
       {page === 'diagnostics' && <div className="stack">
         <Panel title="策略报告" beside={<button type="button" className="button secondary"
           onClick={() => setRevision((value) => value + 1)}>刷新策略</button>}>
@@ -125,7 +136,7 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
             : <Panel title="回测诊断"><p className="empty">此策略暂无回测报告。</p></Panel>}
         </>}
       </div>}
-      {page === 'paper' && <Paper api={api} keys={keys} selectedId={promotion?.portfolioId ?? ''} demo={demo} promotion={promotion}
+      {page === 'paper' && <Paper api={api} keys={keys} selectedId={promotion?.portfolioId ?? ''} demo={demo} promotion={promotion} onResearch={openResearch}
         strategyBenchmarks={Object.fromEntries(strategies.map((item) => [item.strategy_id, item.benchmark_symbol]))} />}
     </main>
   </div>;

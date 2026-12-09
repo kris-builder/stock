@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createApi, createIdempotencyKeys } from './api';
 import { makeMarkers } from './charts';
-import type { ResearchEvent } from './contract';
+import type { ResearchEvent, RiskDebateEvent } from './contract';
 import { createDemoTransport } from './demo';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'X-Request-Id': 'req-1' } });
@@ -54,12 +54,48 @@ describe('HTTP contract', () => {
     keys.complete('account-a', body);
     expect(keys.for('account-a', body)).not.toBe(first);
   });
+
+  it('encodes Phase 2 queries, debate writes and overlay opt-in for settlement', async () => {
+    const transport = vi.fn(async (_path: string, _init?: RequestInit) => json({ exposure_scale: '0.60000000' }));
+    const api = createApi(transport);
+    await api.factorsCatalog();
+    await api.factorsCatalog('rolling');
+    await api.marketAnomalies({ symbols: '510300.SH,518880.SH', as_of_date: dates.end_date, portfolio_id: 'p/1' });
+    await api.researchMemory({ sota_only: false, limit: 5 });
+    await api.latestRiskOverlay({ symbol: '510300.SH', as_of_date: dates.end_date });
+    await api.paperReviews('p/1', 3);
+    const body = { symbols: ['510300.SH'], as_of_date: dates.end_date, portfolio_id: 'p/1', horizon_days: 2 };
+    await api.startRiskDebate(body, 'debate-key');
+    await api.runEod('p/1', { as_of_date: dates.end_date, apply_risk_overlay: true }, 'overlay-key');
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([
+      '/api/v1/factors/catalog',
+      '/api/v1/factors/catalog?family=rolling',
+      '/api/v1/market/anomalies?symbols=510300.SH%2C518880.SH&as_of_date=2026-09-24&portfolio_id=p%2F1',
+      '/api/v1/research/memory?sota_only=false&limit=5',
+      '/api/v1/risk/overlays/latest?symbol=510300.SH&as_of_date=2026-09-24',
+      '/api/v1/paper/portfolios/p%2F1/reviews?limit=3',
+      '/api/v1/risk/debates',
+      '/api/v1/paper/portfolios/p%2F1/run-eod',
+    ]);
+    expect(transport.mock.calls.slice(6).map(([, init]) => [
+      init?.method, new Headers(init?.headers).get('Idempotency-Key'), JSON.parse(String(init?.body)),
+    ])).toEqual([
+      ['POST', 'debate-key', body],
+      ['POST', 'overlay-key', { as_of_date: dates.end_date, apply_risk_overlay: true }],
+    ]);
+  });
 });
 
 const researchData: ResearchEvent['data'] = {
   event_id: 'e1', run_id: 'r1', node: 'Strategist', iteration: 1, timestamp: '2026-12-08T07:00:00Z',
   summary: '研发进行中', payload: {}, token_usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
   estimated_cost_usd: '0.000120',
+};
+
+const riskData: RiskDebateEvent['data'] = {
+  event_id: 'e1', debate_id: 'd/1', role: 'MacroSentimentAnalyst', timestamp: researchData.timestamp,
+  summary: '已取得公告', evidence_ids: ['ev-1'], payload: {}, token_usage: researchData.token_usage,
+  estimated_cost_usd: '0.000812345678',
 };
 
 function sse(text: string, close = true) {
@@ -113,6 +149,53 @@ describe('SSE contract', () => {
     });
     expect(onEvent).not.toHaveBeenCalled();
   });
+
+  it.each(['debate_completed', 'debate_failed'] as const)('stops on %s and preserves risk evidence IDs and cost', async (terminal) => {
+    const first = 'event: evidence_fetched\r\ndata: ' + JSON.stringify(riskData) + '\r\n\r\n';
+    const lastData = { ...riskData, event_id: 'e2' };
+    const { response, cancel } = sse(first + first + 'event: ' + terminal + '\ndata: ' + JSON.stringify(lastData) + '\n\n', false);
+    const transport = vi.fn(async (_path: string, _init?: RequestInit) => response);
+    const onEvent = vi.fn();
+    const signal = new AbortController().signal;
+    await expect(createApi(transport).streamRiskDebate('d/1', onEvent, signal)).resolves.toEqual({ requestId: 'sse-1' });
+    expect(transport).toHaveBeenCalledWith('/api/v1/risk/debates/d%2F1/stream', { signal, headers: { Accept: 'text/event-stream' } });
+    expect(onEvent.mock.calls).toEqual([[{ event: 'evidence_fetched', data: riskData }], [{ event: terminal, data: lastData }]]);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('delivers a system evidence event with a null role before successful completion', async () => {
+    const evidence = { ...riskData, role: null };
+    const completed = { ...riskData, event_id: 'e2' };
+    const { response } = sse('event: evidence_fetched\ndata: ' + JSON.stringify(evidence) + '\n\n' +
+      'event: debate_completed\ndata: ' + JSON.stringify(completed) + '\n\n', false);
+    const onEvent = vi.fn();
+    await expect(createApi(async () => response).streamRiskDebate('d/1', onEvent)).resolves.toEqual({ requestId: 'sse-1' });
+    expect(onEvent.mock.calls).toEqual([
+      [{ event: 'evidence_fetched', data: evidence }],
+      [{ event: 'debate_completed', data: completed }],
+    ]);
+  });
+
+  it('delivers an early debate failure with a null role and closes the stream', async () => {
+    const failed = { ...riskData, role: null, evidence_ids: [], summary: '引证来源不可用' };
+    const { response, cancel } = sse('event: debate_failed\ndata: ' + JSON.stringify(failed) + '\n\n', false);
+    const onEvent = vi.fn();
+    await createApi(async () => response).streamRiskDebate('d/1', onEvent);
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith({ event: 'debate_failed', data: failed });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('rejects an event for the wrong debate and preserves a missing-debate error envelope', async () => {
+    const { response } = sse('event: debate_completed\ndata: ' + JSON.stringify(riskData) + '\n\n');
+    const onEvent = vi.fn();
+    await expect(createApi(async () => response).streamRiskDebate('other', onEvent))
+      .rejects.toMatchObject({ body: { code: 'INVALID_EVENT_STREAM' }, requestId: 'sse-1' });
+    expect(onEvent).not.toHaveBeenCalled();
+    const api = createApi(createDemoTransport());
+    await expect(api.streamRiskDebate('other', onEvent)).rejects.toMatchObject({
+      status: 404, body: { code: 'DEBATE_NOT_FOUND', details: [] }, requestId: expect.stringMatching(/^demo-request-/),
+    });
+  });
 });
 
 describe('contract demo smoke', () => {
@@ -152,5 +235,53 @@ describe('contract demo smoke', () => {
     expect(data.positions[0]).toMatchObject({ available_qty: 0, frozen_qty: 1000 });
     expect(data.orders).toHaveLength(2);
     expect(data.nav_curve[0].equity).toBe(settled.data.snapshot.total_equity);
+  });
+
+  it('links a completed demo debate to cited evidence, an opt-in EOD receipt and review history', async () => {
+    const transport = createDemoTransport();
+    const api = createApi(transport);
+    const body = { symbols: ['510300.SH'], as_of_date: '2026-09-23' };
+    expect((await api.factorsCatalog('kbar')).data.items).toEqual([expect.objectContaining({ family: 'kbar' })]);
+    expect((await api.marketAnomalies({ symbols: '510500.SH' })).data.items[0]).toMatchObject({ metric_value: '2.153901' });
+    expect((await api.researchMemory({ sota_only: true })).data.items).toEqual([expect.objectContaining({ is_sota: true })]);
+    const post = (key?: string) => transport('/api/v1/risk/debates', {
+      method: 'POST', body: JSON.stringify(body), headers: key ? { 'Idempotency-Key': key } : {},
+    });
+    expect((await post()).status).toBe(400);
+    expect((await post('risk-key')).status).toBe(202);
+    const { data: debate } = await api.startRiskDebate(body, 'risk-key');
+    await expect(api.startRiskDebate({ ...body, symbols: ['510500.SH'] }, 'risk-key')).rejects.toMatchObject({
+      status: 409, body: { code: 'IDEMPOTENCY_KEY_CONFLICT' },
+    });
+    expect((await api.latestRiskOverlay()).data).toEqual({ overlay: null, evidence: [] });
+
+    const events: RiskDebateEvent[] = [];
+    vi.useFakeTimers();
+    try {
+      const stream = api.streamRiskDebate(debate.debate_id, (event) => events.push(event));
+      await vi.runAllTimersAsync();
+      await stream;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(new Set(events.filter(({ event }) => event === 'expert_opinion').map(({ data }) => data.role)).size).toBe(4);
+    const evidenceEvents = events.filter(({ event }) => event === 'evidence_fetched');
+    expect(evidenceEvents).toHaveLength(4);
+    expect(evidenceEvents.every(({ data }) => data.role === null)).toBe(true);
+    expect(events.at(-1)?.event).toBe('debate_completed');
+    const { data: risk } = await api.latestRiskOverlay({ symbol: '510300.SH', as_of_date: dates.end_date });
+    expect(risk.overlay).toMatchObject({ debate_id: debate.debate_id, exposure_scale: '0.600000' });
+    expect(risk.overlay?.evidence_ids).toEqual(risk.evidence.map(({ evidence_id }) => evidence_id));
+    expect(risk.evidence.some(({ url }) => Boolean(url))).toBe(true);
+
+    const { data: portfolio } = await api.promote('demo-momentum', { version_id: 'demo-momentum-v1', initial_cash: '100000' }, 'promote');
+    const id = portfolio.portfolio_id;
+    const { data: disabled } = await api.runEod(id, { as_of_date: body.as_of_date }, 'default');
+    expect(disabled.applied_overlay).toBeNull();
+    const { data: enabled } = await api.runEod(id, { as_of_date: dates.end_date, apply_risk_overlay: true }, 'enabled');
+    expect(enabled.applied_overlay).toEqual(risk.overlay);
+    expect(enabled.attribution_summary).toMatchObject({ overlay_applied: true, commission_total: '5.000000' });
+    expect((await api.paperReviews(id)).data.items).toEqual([enabled.attribution_summary, disabled.attribution_summary]);
+    expect((await api.paperReviews(id, 1)).data.items).toEqual([enabled.attribution_summary]);
   });
 });

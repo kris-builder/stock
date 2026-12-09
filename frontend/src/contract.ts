@@ -13,7 +13,8 @@ export type ErrorCode =
   | 'SYMBOL_NOT_FOUND' | 'STRATEGY_NOT_FOUND' | 'VERSION_NOT_FOUND'
   | 'SANDBOX_VIOLATION' | 'SANDBOX_TIMEOUT' | 'INSUFFICIENT_MARKET_DATA'
   | 'GATE_NOT_PASSED' | 'ALREADY_ACTIVE' | 'VALIDATION_ERROR'
-  | 'PORTFOLIO_NOT_FOUND' | 'NOT_TRADING_DAY';
+  | 'PORTFOLIO_NOT_FOUND' | 'NOT_TRADING_DAY'
+  | 'EVIDENCE_REQUIRED' | 'INVALID_RISK_OVERLAY' | 'EVIDENCE_SOURCE_ERROR' | 'DEBATE_NOT_FOUND';
 
 export interface ErrorBody {
   code: string;
@@ -262,8 +263,9 @@ export interface Dashboard extends PortfolioIdentity {
   orders: TradeRecord[];
 }
 
-export interface EodRequest { as_of_date: string }
-export interface EodResponse extends EodRequest {
+export interface EodRequest { as_of_date: string; apply_risk_overlay?: boolean }
+export interface EodResponse {
+  as_of_date: string;
   portfolio_id: string;
   settled: boolean;
   orders: TradeRecord[];
@@ -272,4 +274,125 @@ export interface EodResponse extends EodRequest {
     market_value: Decimal;
     total_equity: Decimal;
   };
+  applied_overlay?: RiskOverlay | null;
+  attribution_summary?: AttributionReview | null;
+}
+
+export interface FactorCatalogItem {
+  name: string;
+  family: 'kbar' | 'rolling';
+  default_window: number;
+  min_warmup_days: number;
+  formula: string;
+  description: string;
+}
+
+export interface AnomalyItem {
+  symbol: string | null;
+  portfolio_id: string | null;
+  trade_date: string;
+  anomaly_type: 'PRICE_SPIKE' | 'PRICE_DROP' | 'VOLUME_SURGE' | 'DRAWDOWN_ALERT';
+  severity: 'MEDIUM' | 'HIGH';
+  metric_value: Decimal;
+  threshold: Decimal;
+  summary: string;
+  suggested_prompt: string;
+}
+
+export interface AnomaliesResponse {
+  as_of_date: string;
+  thresholds: { pct_chg_abs: Decimal; volume_ratio: Decimal; drawdown_alert: Decimal };
+  items: AnomalyItem[];
+}
+
+export interface ResearchMemoryItem {
+  memory_id: string;
+  run_id: string;
+  strategy_id: string | null;
+  version_id: string | null;
+  hypothesis: string;
+  reason: string;
+  concise_observation: string;
+  concise_knowledge: string;
+  metrics_vector: {
+    oos_sharpe: Decimal | null;
+    oos_annualized_return: Decimal | null;
+    oos_excess_return: Decimal | null;
+    max_drawdown: Decimal | null;
+    win_rate: Decimal | null;
+    turnover: Decimal | null;
+    robustness_passed: boolean | null;
+    gate_passed: boolean;
+  };
+  is_sota: boolean;
+  created_at: string;
+}
+
+export interface RiskOverlay {
+  overlay_id: string;
+  debate_id: string;
+  as_of_date: string;
+  exposure_scale: Decimal;
+  symbol_caps: Record<string, Decimal>;
+  rationale: string;
+  evidence_ids: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+export interface EvidenceRecord {
+  evidence_id: string;
+  source: string;
+  title: string;
+  summary: string;
+  published_at: string;
+  symbols: string[];
+  url?: string | null;
+  content_hash: string;
+}
+
+export interface RiskDebateRequest {
+  symbols: string[];
+  as_of_date: string;
+  portfolio_id?: string;
+  horizon_days?: number;
+}
+
+export interface RiskDebateRun {
+  debate_id: string;
+  status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  overlay: RiskOverlay | null;
+}
+
+export const riskDebateEvents = [
+  'expert_started', 'evidence_fetched', 'expert_opinion', 'overlay_decided', 'debate_completed', 'debate_failed',
+] as const;
+
+export interface RiskDebateEvent {
+  event: typeof riskDebateEvents[number];
+  data: Omit<ResearchEvent['data'], 'run_id' | 'node' | 'iteration'> & {
+    debate_id: string;
+    role: string | null;
+    evidence_ids: string[];
+  };
+}
+
+export interface LatestOverlayResponse {
+  overlay: RiskOverlay | null;
+  evidence: EvidenceRecord[];
+}
+
+export interface AttributionReview {
+  review_id: string;
+  portfolio_id: string;
+  trade_date: string;
+  headline: string;
+  summary: string;
+  top_contributors: Array<{ symbol: string; pnl: Decimal }>;
+  top_detractors: Array<{ symbol: string; pnl: Decimal }>;
+  commission_total: Decimal;
+  slippage_total: Decimal;
+  overlay_applied: boolean;
+  suggested_prompts: string[];
+  created_at: string;
 }

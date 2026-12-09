@@ -32,6 +32,10 @@ export function formatCurrency(raw: DisplayNumber, { signed = false } = {}): str
   return `${sign}¥${grouped(Math.abs(value), 2)}`;
 }
 
+export function formatSignedCurrency(raw: DisplayNumber): string {
+  return formatCurrency(raw, { signed: true });
+}
+
 export function formatPrice(raw: DisplayNumber): string {
   return numeric(raw)?.toFixed(3) ?? '—';
 }

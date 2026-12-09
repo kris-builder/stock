@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { Api, createIdempotencyKeys } from './api';
 import { Chart } from './charts';
-import type { Dashboard, EodResponse, PortfolioItem, StrategyDetail } from './contract';
+import type { AttributionReview, Dashboard, EodResponse, PortfolioItem, StrategyDetail } from './contract';
 import { canPromoteReport, Heatmap, TradeTable } from './diagnostics';
-import { formatCurrency, formatDrawdown, formatInteger, formatPercent, formatPrice } from './format';
+import { formatCurrency, formatDrawdown, formatInteger, formatPercent, formatPrice, formatSignedCurrency } from './format';
 import { DecimalValue, ErrorNotice, Metric, Panel, RequestId, Table, useTask } from './ui';
 
 export function Promote({ api, keys, strategy, onPromoted }: {
@@ -53,15 +53,45 @@ export function AccountSummary({ dashboard, lastTradeDate }: { dashboard: Dashbo
   </Panel>;
 }
 
-function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled }: {
+export function AttributionReviewCard({ review, onResearch }: { review: AttributionReview; onResearch: (prompt: string) => void }) {
+  const groups = [
+    { title: '主要贡献', items: review.top_contributors, className: 'market-up' },
+    { title: '主要拖累', items: review.top_detractors, className: 'market-down' },
+  ];
+  return <article className="feature-card">
+    <div className="timeline-heading"><strong>{review.headline}</strong><time className="tag">{review.trade_date}</time></div>
+    <p>{review.summary}</p>
+    {review.overlay_applied && <span className="tag positive">已应用风控叠加</span>}
+    <div className="split-grid">
+      {groups.map(({ title, items, className }) => <section key={title}>
+        <h4 className="muted">{title}</h4>
+        {items.length ? <ul>{items.map(({ symbol, pnl }) => <li key={symbol}>{symbol}{' '}
+          <DecimalValue raw={pnl} formatted={formatSignedCurrency(pnl)} className={className} /></li>)}</ul>
+          : <p className="muted">暂无记录</p>}
+      </section>)}
+    </div>
+    <p className="muted">佣金合计 <DecimalValue raw={review.commission_total} formatted={formatCurrency(review.commission_total)} />
+      {' · 滑点合计 '}<DecimalValue raw={review.slippage_total} formatted={formatCurrency(review.slippage_total)} /></p>
+    {review.suggested_prompts.length > 0 && <div className="pills prompt-suggestions" role="group" aria-label="复盘研究建议">
+      {[...new Set(review.suggested_prompts)].map((prompt) => <button key={prompt} type="button"
+        onClick={() => onResearch(prompt)}>{prompt}</button>)}
+    </div>}
+  </article>;
+}
+
+function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled, onResearch }: {
   api: Api; id: string; keys: ReturnType<typeof createIdempotencyKeys>; demo: boolean; benchmark?: string;
   lastTradeDate?: string | null;
   onSettled: () => void;
+  onResearch: (prompt: string) => void;
 }) {
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [dashboardRequestId, setDashboardRequestId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [receipt, setReceipt] = useState<EodResponse | null>(null);
+  const [reviews, setReviews] = useState<{ items: AttributionReview[]; requestId: string | null } | null>(null);
+  const [reviewsError, setReviewsError] = useState<unknown>(null);
+  const [reviewsRevision, setReviewsRevision] = useState(0);
   const task = useTask();
 
   useEffect(() => {
@@ -73,6 +103,21 @@ function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled }: {
     }, (error: unknown) => { if (current) setLoadError(error); });
     return () => { current = false; };
   }, [api, id]);
+
+  useEffect(() => {
+    let current = true;
+    setReviewsError(null);
+    api.paperReviews(id).then(({ data, requestId }) => {
+      if (current) setReviews({ items: data.items, requestId });
+    }, (error: unknown) => { if (current) setReviewsError(error); });
+    return () => { current = false; };
+  }, [api, id, reviewsRevision]);
+
+  const attribution = receipt?.attribution_summary;
+  const [latestReview, ...history] = [
+    ...(attribution ? [attribution] : []),
+    ...(reviews?.items.filter((item) => item.review_id !== attribution?.review_id) ?? []),
+  ].sort((a, b) => b.trade_date.localeCompare(a.trade_date) || b.created_at.localeCompare(a.created_at));
 
   return <div className="stack">
     {dashboard && <>
@@ -87,20 +132,24 @@ function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled }: {
     <Panel title="日终撮合" beside={dashboard && <span className="tag">{dashboard.status}</span>}>
       <form onSubmit={(event) => {
         event.preventDefault();
-        const body = { as_of_date: String(new FormData(event.currentTarget).get('as_of_date')) };
+        const form = new FormData(event.currentTarget);
+        const body = { as_of_date: String(form.get('as_of_date')), apply_risk_overlay: form.has('apply_risk_overlay') };
         void task.run(async (track) => {
           setReceipt(null);
           const result = await api.runEod(id, body, keys.for('eod/' + id, body));
           setReceipt(result.data);
+          setReviewsRevision((value) => value + 1);
           track(result.requestId);
+          onSettled();
           const { data, requestId } = await api.dashboard(id);
           setDashboard(data);
           setDashboardRequestId(requestId);
-          onSettled();
         });
       }}>
         <fieldset disabled={task.busy || !dashboard} className="form-row">
           <label>交易日<input name="as_of_date" type="date" required defaultValue={demo ? '2026-09-24' : ''} /></label>
+          <label className="inline-field eod-overlay-option"><input type="checkbox" name="apply_risk_overlay" />
+            日终结算应用最新有效风控叠加</label>
           <button type="submit" className="button primary">{task.busy ? '处理中…' : '执行日终撮合'}</button>
         </fieldset>
       </form>
@@ -108,8 +157,22 @@ function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled }: {
       {receipt && <div className="notice success" role="status">
         {receipt.as_of_date} · {receipt.settled ? '已结算' : '未结算'} · 订单 <DecimalValue raw={receipt.orders.length} formatted={formatInteger(receipt.orders.length)} /> 笔
         {' · 快照总权益 '}<DecimalValue raw={receipt.snapshot.total_equity} formatted={formatCurrency(receipt.snapshot.total_equity)} />
+        {receipt.applied_overlay && <span className="tag positive receipt-overlay">风控叠加已应用 · 整体敞口&nbsp;
+          <DecimalValue raw={receipt.applied_overlay.exposure_scale}
+            formatted={formatPercent(receipt.applied_overlay.exposure_scale, { signed: false })} /></span>}
       </div>}
       <RequestId id={task.requestId} />
+    </Panel>
+    <Panel title="财搭子每日归因复盘">
+      {latestReview ? <AttributionReviewCard review={latestReview} onResearch={onResearch} /> : !reviewsError &&
+        <p className="empty" role="status">{reviews ? '暂无日终归因复盘。' : '正在加载日终归因复盘…'}</p>}
+      {history.length > 0 && <details className="feature-details note">
+        <summary>历史复盘 ({history.length})</summary>
+        <div className="stack">{history.map((review) => <AttributionReviewCard key={review.review_id}
+          review={review} onResearch={onResearch} />)}</div>
+      </details>}
+      <ErrorNotice error={reviewsError} />
+      <RequestId id={reviews?.requestId ?? null} />
     </Panel>
     {dashboard && <>
       <Panel title="累计净值与基准">
@@ -135,10 +198,11 @@ function Account({ api, id, keys, demo, benchmark, lastTradeDate, onSettled }: {
   </div>;
 }
 
-export function Paper({ api, keys, selectedId, demo, strategyBenchmarks, promotion }: {
+export function Paper({ api, keys, selectedId, demo, strategyBenchmarks, promotion, onResearch }: {
   api: Api; keys: ReturnType<typeof createIdempotencyKeys>; selectedId: string; demo: boolean;
   strategyBenchmarks: Record<string, string>;
   promotion: { portfolioId: string; requestId: string | null } | null;
+  onResearch: (prompt: string) => void;
 }) {
   const [items, setItems] = useState<PortfolioItem[]>([]);
   const [selection, setSelection] = useState(selectedId);
@@ -170,6 +234,7 @@ export function Paper({ api, keys, selectedId, demo, strategyBenchmarks, promoti
       <RequestId id={listState?.requestId ?? null} />
     </Panel>
     {id && <Account key={id} api={api} id={id} demo={demo} keys={keys} lastTradeDate={selected?.last_trade_date}
-      benchmark={selected && strategyBenchmarks[selected.strategy_id]} onSettled={() => setRevision((value) => value + 1)} />}
+      benchmark={selected && strategyBenchmarks[selected.strategy_id]} onSettled={() => setRevision((value) => value + 1)}
+      onResearch={onResearch} />}
   </div>;
 }
