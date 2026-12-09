@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` 已合入 `main` 并归档至 `.archive/phases/03-rolling-ml-alpha/`；主协调者执行“A+B 融合投资人决策卡”汇报规范，Phase 4 待立项。
+- **当前里程碑**：`Phase 3` 已归档至 `.archive/phases/03-rolling-ml-alpha/`；主仓定调 **路线 3（对标财搭子个人投研 Agent，基于 `LangGraph` + `MCP`，吸收 `DeerFlow`/`Pi Agent`/`Youtu-Agent`）**，纯 Python 量化已独立封存至 `E:\stocknode\python-quant-lab\`，强制执行阶段教学共研门禁，Phase 4 待立项。
 - **基线版本 / 迁移水位**：Migrations `001`–`009`（新增 `ml_model_run`），后端 165/165、前端 46/46。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
@@ -14,6 +14,7 @@
 | 维度 | 强制约束（一票否决边界） |
 | --- | --- |
 | 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
+| 人机共研与求职导向 | 禁止自动连跑下一阶段：每阶段/Wave 交付后必须暂停带人类吃透本轮设计、`Pi Agent`/`DeerFlow` 对照与面试高频考点，获确认后再推进。 |
 | 阶段验收与 PR | 每阶段 Wave 1 收尾必须用本地真实数据和真实引擎跑 Smoke。所有 PR 必须使用 `--base main`。 |
 | 推理模型 | DeepSeek 等推理模型配置 `max_tokens >= 4096`，解析响应时兼容 Markdown JSON 围栏。 |
 | 独立审查门禁 | 审查严格只读（读 `git diff`/契约，禁跑全量构建）；代码行为/约束变更未同步 `STATE.md`/`docs/` 须在审查清单显式标出；调度细则见 `docs/ORCHESTRATOR.md`（仅协调者读取）。 |
