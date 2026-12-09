@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import type { Api, createIdempotencyKeys } from './api';
 import { Chart } from './charts';
 import type { Adjust, BarsQuery, BarsResponse, MarketSyncResponse } from './contract';
-import { ErrorNotice, Panel, RequestId, useTask } from './ui';
+import { formatInteger } from './format';
+import { DecimalValue, ErrorNotice, Panel, RequestId, useTask } from './ui';
 import { etfs } from './universe';
 
 export function Market({ api, keys, demo }: { api: Api; keys: ReturnType<typeof createIdempotencyKeys>; demo: boolean }) {
@@ -56,8 +57,8 @@ export function Market({ api, keys, demo }: { api: Api; keys: ReturnType<typeof 
       }}>
         <fieldset className="form-row" disabled={task.busy}>
           <label>标的<select name="symbol">{etfs.map(([symbol, name]) => <option key={symbol} value={symbol}>{symbol} · {name}</option>)}</select></label>
-          <label>开始日期<input name="start_date" type="date" defaultValue={demo ? '2026-09-01' : ''} required /></label>
-          <label>结束日期<input name="end_date" type="date" defaultValue={demo ? '2026-09-24' : ''} required /></label>
+          <label>开始日期<input name="start_date" type="date" defaultValue={demo ? '2026-09-01' : '2024-01-01'} required /></label>
+          <label>结束日期<input name="end_date" type="date" defaultValue={demo ? '2026-09-24' : '2025-12-31'} required /></label>
           <label>复权<select name="adjust"><option value="qfq">前复权</option><option value="raw">不复权</option></select></label>
           <div className="button-row"><button className="button secondary" type="submit">查询 K 线</button>
             <button className="button primary" type="submit" value="sync">同步行情</button></div>
@@ -66,7 +67,9 @@ export function Market({ api, keys, demo }: { api: Api; keys: ReturnType<typeof 
       {task.busy && <p className="muted" role="status">正在请求行情…</p>}
       <ErrorNotice error={task.error ?? demoError} />
       {receipt && <div className="notice success" role="status">
-        已同步 {receipt.synced_symbols.join('、')} · 新增 {receipt.inserted_rows} · 更新 {receipt.updated_rows} · 最新交易日 {receipt.latest_trade_date ?? '—'} · 数据源 {receipt.source_used}
+        已同步 {receipt.synced_symbols.join('、')} · 新增 <DecimalValue raw={receipt.inserted_rows} formatted={formatInteger(receipt.inserted_rows)} />
+        {' · 更新 '}<DecimalValue raw={receipt.updated_rows} formatted={formatInteger(receipt.updated_rows)} />
+        {' · 最新交易日 '}{receipt.latest_trade_date ?? '—'} · 数据源 {receipt.source_used}
         <RequestId id={syncId} />
       </div>}
     </Panel>

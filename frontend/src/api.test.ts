@@ -129,7 +129,7 @@ describe('contract demo smoke', () => {
     expect(report.walk_forward?.folds).toHaveLength(3);
     expect(report.robustness?.perturbations.map(({ delta_pct }) => delta_pct)).toEqual([-10, 10]);
     const markers = makeMarkers(report.equity_curve.map(({ trade_date }) => trade_date), report.trades);
-    expect(markers.map(({ text }) => text)).toEqual(['BUY', 'REJECTED · T_PLUS_1_FROZEN', 'SELL']);
+    expect(markers.map(({ text }) => text)).toEqual(['B', 'R', 'S']);
   });
 
   it('exercises gate failure, idempotent promotion and settlement, and position DTOs', async () => {

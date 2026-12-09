@@ -83,8 +83,8 @@ const report: BacktestReport = {
   robustness: {
     passed: true, baseline_sharpe: '1.26',
     perturbations: [
-      { param: 'lookback', delta_pct: -10, perturbed_value: '18', oos_sharpe: '1.19', oos_return: '0.1099', sharpe_drop_pct: '0.0556' },
-      { param: 'lookback', delta_pct: 10, perturbed_value: '22', oos_sharpe: '1.23', oos_return: '0.1164', sharpe_drop_pct: '0.0238' },
+      { param: 'lookback', delta_pct: -10, perturbed_value: '18', oos_sharpe: '1.19', oos_return: '0.1099', sharpe_drop_pct: '5.56' },
+      { param: 'lookback', delta_pct: 10, perturbed_value: '22', oos_sharpe: '1.23', oos_return: '0.1164', sharpe_drop_pct: '2.38' },
     ],
   },
   gate: { passed: true, reasons: [] },
