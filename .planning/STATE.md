@@ -4,9 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 2 (02-alpha-and-wheels)` **全部 3 个 Wave 已完成集中验证并开 PR #10**（待批准合并 `main` 后可启动 Phase 3：美股 Adapter / 沪深300-中证500个股 / 日报推送）。
-- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待合并后归档）
-- **基线版本 / 迁移水位**：含 Migrations `001`–`008`（后端 125/125、前端 40/40、构建与文档 TOC 全绿）；新增 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` Fail-Loud 与回测/模拟盘共享 `step_session`。
+- **当前里程碑**：Phase 2 已归档至 `.archive/phases/02-alpha-and-wheels/`。PR #11 的真实 DeepSeek 兼容修复已合入 `main`，`Phase 3 (03-rolling-ml-alpha)` 就绪。
+- **基线版本 / 迁移水位**：Migrations `001`–`008`，后端 137/137、前端 40/40。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
 
@@ -15,6 +14,8 @@
 | 维度 | 强制约束（一票否决边界） |
 | --- | --- |
 | 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
+| 阶段验收与 PR | 每阶段 Wave 1 收尾必须用本地真实数据和真实引擎跑 Smoke。所有 PR 必须使用 `--base main`。 |
+| 推理模型 | DeepSeek 等推理模型配置 `max_tokens >= 4096`，解析响应时兼容 Markdown JSON 围栏。 |
 | 独立审查门禁 | 审查严格只读（读 `git diff`/契约，禁跑全量构建）；代码行为/约束变更未同步 `STATE.md`/`docs/` 须在审查清单显式标出；调度细则见 `docs/ORCHESTRATOR.md`（仅协调者读取）。 |
 | 量化防作弊与过拟合红线 | 撮合/T+1/涨跌停/费用/滑点由确定性引擎锁死；信号代码仅接收截至 `t` 日切片并运行于 `SandboxRunner`；必须过 **Walk-Forward + 参数±10%稳健性** 门禁才允许晋升 `PAPER_ACTIVE`；入库强制数据质量门禁。 |
 | 存储与锁纪律 | 每个 DuckDB 行情文件由单个 FastAPI 进程持有，写入通过进程内单线程队列串行；SQLite 开启 WAL 存交易账本。 |
@@ -30,4 +31,5 @@
 ## 已知技术债与待决事项
 
 - **待决事项**：真实 AKShare/Baostock 行情待验收。ETF 涨跌停价缺失时当前跳过对应限制，待确定可验证的补齐来源或推导规则。
-- **延后能力**：见 `.planning/backlog/`（Phase 2：多专家新闻/财报 RAG、沪深300/中证500 个股池、美股 Adapter、飞书/邮件日报）。
+- **Phase 3**：Python 滚动机器学习多因子 Alpha 引擎（`Ridge` + `LightGBM`）。
+- **延后能力**：多专家新闻/财报 RAG、美股 Adapter、沪深 300/中证 500 个股池、飞书/邮件定时日报和实盘桥接保留在 `.planning/backlog/`。
