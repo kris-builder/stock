@@ -140,7 +140,8 @@ function isResearchData(data: unknown): data is ResearchEvent['data'] {
 function isRiskData(data: unknown): data is RiskDebateEvent['data'] {
   if (!data || typeof data !== 'object') return false;
   const fields = data as Record<string, unknown>;
-  return hasEventFields(fields, ['debate_id', 'role']) &&
+  return hasEventFields(fields, ['debate_id']) &&
+    (fields.role === null || typeof fields.role === 'string') &&
     Array.isArray(fields.evidence_ids) && fields.evidence_ids.every((id) => typeof id === 'string');
 }
 

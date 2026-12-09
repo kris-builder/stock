@@ -16,12 +16,13 @@ export function AnomalyRadar({ data, onResearch }: { data: AnomaliesResponse; on
     {data.items.length === 0 && <p className="empty">该交易日暂无异动。</p>}
     <ul className="feature-grid">
       {data.items.map((item) => {
+        const subject = item.symbol ?? '组合账户';
         const volume = item.anomaly_type === 'VOLUME_SURGE';
         const metric = volume ? formatRatio(item.metric_value, 'x') : item.anomaly_type === 'DRAWDOWN_ALERT'
           ? formatDrawdown(item.metric_value) : formatPercent(item.metric_value);
         const threshold = volume ? formatRatio(item.threshold, 'x') : formatPercent(item.threshold, { signed: false });
         return <li className="feature-card" key={JSON.stringify([item.symbol, item.trade_date, item.portfolio_id, item.anomaly_type])}>
-          <div className="timeline-heading"><strong>{item.symbol}</strong>
+          <div className="timeline-heading"><strong>{subject}</strong>
             <span className="tag" title={item.anomaly_type}>{anomalyLabels[item.anomaly_type]}</span>
             <span className={'tag ' + (item.severity === 'HIGH' ? 'negative' : '')}>{item.severity === 'HIGH' ? '高' : '中'}风险</span>
           </div>
@@ -29,7 +30,7 @@ export function AnomalyRadar({ data, onResearch }: { data: AnomaliesResponse; on
           <p className="muted">实测 <DecimalValue raw={item.metric_value} formatted={metric} />
             {' · 阈值 '}<DecimalValue raw={item.threshold} formatted={threshold} /></p>
           <button className="button secondary" type="button" onClick={() => onResearch(item.suggested_prompt)}
-            aria-label={item.symbol + ' ' + anomalyLabels[item.anomaly_type] + '：用此线索发起研发'}>用此线索发起研发</button>
+            aria-label={subject + ' ' + anomalyLabels[item.anomaly_type] + '：用此线索发起研发'}>用此线索发起研发</button>
         </li>;
       })}
     </ul>

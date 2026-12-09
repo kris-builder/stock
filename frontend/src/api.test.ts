@@ -163,6 +163,28 @@ describe('SSE contract', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it('delivers a system evidence event with a null role before successful completion', async () => {
+    const evidence = { ...riskData, role: null };
+    const completed = { ...riskData, event_id: 'e2' };
+    const { response } = sse('event: evidence_fetched\ndata: ' + JSON.stringify(evidence) + '\n\n' +
+      'event: debate_completed\ndata: ' + JSON.stringify(completed) + '\n\n', false);
+    const onEvent = vi.fn();
+    await expect(createApi(async () => response).streamRiskDebate('d/1', onEvent)).resolves.toEqual({ requestId: 'sse-1' });
+    expect(onEvent.mock.calls).toEqual([
+      [{ event: 'evidence_fetched', data: evidence }],
+      [{ event: 'debate_completed', data: completed }],
+    ]);
+  });
+
+  it('delivers an early debate failure with a null role and closes the stream', async () => {
+    const failed = { ...riskData, role: null, evidence_ids: [], summary: '引证来源不可用' };
+    const { response, cancel } = sse('event: debate_failed\ndata: ' + JSON.stringify(failed) + '\n\n', false);
+    const onEvent = vi.fn();
+    await createApi(async () => response).streamRiskDebate('d/1', onEvent);
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith({ event: 'debate_failed', data: failed });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('rejects an event for the wrong debate and preserves a missing-debate error envelope', async () => {
     const { response } = sse('event: debate_completed\ndata: ' + JSON.stringify(riskData) + '\n\n');
     const onEvent = vi.fn();
@@ -242,7 +264,10 @@ describe('contract demo smoke', () => {
     } finally {
       vi.useRealTimers();
     }
-    expect(new Set(events.map(({ data }) => data.role)).size).toBe(4);
+    expect(new Set(events.filter(({ event }) => event === 'expert_opinion').map(({ data }) => data.role)).size).toBe(4);
+    const evidenceEvents = events.filter(({ event }) => event === 'evidence_fetched');
+    expect(evidenceEvents).toHaveLength(4);
+    expect(evidenceEvents.every(({ data }) => data.role === null)).toBe(true);
     expect(events.at(-1)?.event).toBe('debate_completed');
     const { data: risk } = await api.latestRiskOverlay({ symbol: '510300.SH', as_of_date: dates.end_date });
     expect(risk.overlay).toMatchObject({ debate_id: debate.debate_id, exposure_scale: '0.600000' });

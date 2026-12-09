@@ -43,7 +43,7 @@ const anomalies: AnomaliesResponse = {
     { symbol: '510500.SH', portfolio_id: null, trade_date: dates[17], anomaly_type: 'VOLUME_SURGE', severity: 'MEDIUM',
       metric_value: '2.153901', threshold: anomalyThresholds.volume_ratio, summary: '中证 500 ETF 成交量高于近 20 日均量。',
       suggested_prompt: '检查 510500.SH 的放量突破是否伴随有效趋势。' },
-    { symbol: benchmark, portfolio_id: 'demo-paper', trade_date: dates[17], anomaly_type: 'DRAWDOWN_ALERT', severity: 'HIGH',
+    { symbol: null, portfolio_id: 'demo-paper', trade_date: dates[17], anomaly_type: 'DRAWDOWN_ALERT', severity: 'HIGH',
       metric_value: '0.123579', threshold: anomalyThresholds.drawdown_alert, summary: '宽基轮动模拟账户触发回撤预警。',
       suggested_prompt: '回放模拟账户回撤区间，评估趋势退出与跨资产分散。' },
   ],
@@ -204,7 +204,7 @@ function demoDebate(debate_id: string, { symbols, as_of_date }: RiskDebateReques
     evidence_ids: evidence.map(({ evidence_id }) => evidence_id), created_at, expires_at,
   };
   const events: RiskDebateEvent[] = [];
-  function emit(event: RiskDebateEvent['event'], role: string, summary: string, records: EvidenceRecord[] = [],
+  function emit(event: RiskDebateEvent['event'], role: RiskDebateEvent['data']['role'], summary: string, records: EvidenceRecord[] = [],
     payload: Record<string, unknown> = {}) {
     const opinion = event === 'expert_opinion' || event === 'overlay_decided';
     events.push({ event, data: {
@@ -223,7 +223,7 @@ function demoDebate(debate_id: string, { symbols, as_of_date }: RiskDebateReques
   ] as const;
   for (const [role, summary, record] of experts) {
     emit('expert_started', role, '开始核对证据。');
-    emit('evidence_fetched', role, record.title, [record]);
+    emit('evidence_fetched', null, record.title, [record]);
     emit('expert_opinion', role, summary, [record]);
   }
   emit('overlay_decided', 'ChiefRiskOfficer', overlay.rationale, evidence, { overlay });
@@ -290,7 +290,8 @@ export function createDemoTransport(): Transport {
       const portfolio = query.get('portfolio_id');
       const day = query.get('as_of_date') ?? anomalies.as_of_date;
       const items = anomalies.items.filter((item) => day === item.trade_date &&
-        (!symbols || symbols.includes(item.symbol)) && (!portfolio || !item.portfolio_id || item.portfolio_id === portfolio));
+        (!symbols || (item.symbol !== null && symbols.includes(item.symbol))) &&
+        (!portfolio || !item.portfolio_id || item.portfolio_id === portfolio));
       return respond({ ...anomalies, as_of_date: day, items });
     }
     if (path === '/research/memory' && method === 'GET') {

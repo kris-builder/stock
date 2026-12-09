@@ -95,12 +95,28 @@ describe('Phase 2 workbench markup', () => {
     expectDecimal(html, '0.051719', '-5.17%');
   });
 
+  it('shows placeholders for research memory without a strategy version or evaluation metrics', async () => {
+    const { data } = await api.researchMemory();
+    const memory = {
+      ...data.items[0], strategy_id: null, version_id: null,
+      metrics_vector: {
+        oos_sharpe: null, oos_annualized_return: null, oos_excess_return: null, max_drawdown: null,
+        win_rate: null, turnover: null, robustness_passed: null, gate_passed: false,
+      },
+    };
+    const html = renderToStaticMarkup(<MemoryPool items={[memory]} onPromptChange={onResearch} />);
+    expect(html).toContain(memory.concise_knowledge);
+    expect(html.match(/class="tabular-nums">—<\/span>/g)).toHaveLength(2);
+  });
+
   it('labels all anomaly categories and distinguishes ratios from percentage thresholds', async () => {
     const { data } = await api.marketAnomalies();
     const html = renderToStaticMarkup(<AnomalyRadar data={data} onResearch={onResearch} />);
     for (const label of ['PRICE_SPIKE', 'PRICE_DROP', 'VOLUME_SURGE', 'DRAWDOWN_ALERT']) expect(html).toContain(label);
     expect(html).toContain('高风险');
     expect(html).toContain('用此线索发起研发');
+    expect(html).toContain('<strong>组合账户</strong>');
+    expect(html).toContain('aria-label="组合账户 回撤预警：用此线索发起研发"');
     expectDecimal(html, '2.153901', '2.15x');
     expectDecimal(html, '1.8', '1.80x');
     expectDecimal(html, '-0.047381', '-4.74%');

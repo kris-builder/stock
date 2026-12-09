@@ -288,7 +288,7 @@ export interface FactorCatalogItem {
 }
 
 export interface AnomalyItem {
-  symbol: string;
+  symbol: string | null;
   portfolio_id: string | null;
   trade_date: string;
   anomaly_type: 'PRICE_SPIKE' | 'PRICE_DROP' | 'VOLUME_SURGE' | 'DRAWDOWN_ALERT';
@@ -308,20 +308,20 @@ export interface AnomaliesResponse {
 export interface ResearchMemoryItem {
   memory_id: string;
   run_id: string;
-  strategy_id: string;
-  version_id: string;
+  strategy_id: string | null;
+  version_id: string | null;
   hypothesis: string;
   reason: string;
   concise_observation: string;
   concise_knowledge: string;
   metrics_vector: {
-    oos_sharpe: Decimal;
-    oos_annualized_return: Decimal;
-    oos_excess_return: Decimal;
-    max_drawdown: Decimal;
-    win_rate: Decimal;
-    turnover: Decimal;
-    robustness_passed: boolean;
+    oos_sharpe: Decimal | null;
+    oos_annualized_return: Decimal | null;
+    oos_excess_return: Decimal | null;
+    max_drawdown: Decimal | null;
+    win_rate: Decimal | null;
+    turnover: Decimal | null;
+    robustness_passed: boolean | null;
     gate_passed: boolean;
   };
   is_sota: boolean;
@@ -372,7 +372,7 @@ export interface RiskDebateEvent {
   event: typeof riskDebateEvents[number];
   data: Omit<ResearchEvent['data'], 'run_id' | 'node' | 'iteration'> & {
     debate_id: string;
-    role: string;
+    role: string | null;
     evidence_ids: string[];
   };
 }

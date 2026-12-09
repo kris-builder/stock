@@ -175,7 +175,8 @@ export function Risk({ api, keys, demo }: { api: Api; keys: ReturnType<typeof cr
       {!events.length && <p className="empty">发起辩论后，此处会显示专家进度、引证和观点。</p>}
       <ol className="timeline" aria-live="polite">
         {events.map(({ event, data }) => <li key={data.event_id} className={event === 'debate_failed' ? 'failed' : ''}>
-          <div className="timeline-heading"><b>{roleLabels[data.role] ?? data.role}</b><span className="tag">{eventLabels[event]}</span></div>
+          <div className="timeline-heading"><b>{data.role === null ? '证据与系统' : (roleLabels[data.role] ?? data.role)}</b>
+            <span className="tag">{eventLabels[event]}</span></div>
           <p>{data.summary}</p>
           <small><time dateTime={data.timestamp}>{data.timestamp}</time>
             {' · 输入 '}<DecimalValue raw={data.token_usage.prompt_tokens} formatted={formatInteger(data.token_usage.prompt_tokens)} />
