@@ -10,6 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.agent.graph import STRATEGIST_PROMPT
 from backend.app import create_app
 from backend.quant.backtest import BasicBacktestEvaluator
 from backend.quant.sandbox import SubprocessSandbox
@@ -94,6 +95,26 @@ def events(client, run_id, after=None):
                 assert set(data["token_usage"]) == {"prompt_tokens", "completion_tokens", "total_tokens"}
                 yield current["event"], data
                 current = {}
+
+
+def test_strategist_prompt_and_crlf_fenced_proposal(tmp_path):
+    for guidance in (
+        "from quant_factors import compute_factors", "normalize=True", "AST sandbox",
+        "only imports and defs at module scope", "No default parameter values", "**kwargs",
+        "decorators", "names starting with _", "pivot_table", "bfill", "ffill",
+        "under 80 lines", "raw JSON",
+    ):
+        assert guidance in STRATEGIST_PROMPT
+
+    source = Source()
+    provider = ScriptedProvider(f" \r\n```json\r\n{proposal()}\r\n```\r\n")
+    evaluator = GateEvaluator(True)
+    with TestClient(create_app(tmp_path, source, source, llm_provider=provider, backtest_evaluator=evaluator)) as client:
+        sync(client)
+        name, final = list(events(client, start(client)))[-1]
+        assert name == "run_completed"
+        assert final["iteration"] == 1
+        assert provider.calls[0][1] == STRATEGIST_PROMPT
 
 
 def test_sandbox_repair_creates_verified_version_and_replays_after_restart(tmp_path):

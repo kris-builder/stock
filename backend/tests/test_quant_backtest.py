@@ -230,10 +230,20 @@ def test_size_and_cash_guards(setup, cash, reason):
     assert Decimal(response.json()["metrics"]["ending_equity"]) == Decimal(cash)
 
 
+def test_sandbox_allows_forward_fill(setup):
+    client, _ = setup
+    sync(client)
+    code = SIGNATURE + '    close = history_df["close"].ffill().iloc[-1]\n    return {"510300.SH": 0.5} if close > 0 else {}\n'
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("code", [
     "import os\n" + BUY,
     SIGNATURE + '    open("orders.csv")\n    return {}\n',
     SIGNATURE + '    history_df.to_csv("orders.csv")\n    return {}\n',
+    SIGNATURE + '    history_df["close"].bfill()\n    return {}\n',
+    SIGNATURE + '    history_df.pivot_table(index="trade_date", columns="symbol", values="close")\n    return {}\n',
     SIGNATURE + '    return {"510300.SH": -0.1}\n',
     SIGNATURE + '    return {"510300.SH": 1.01}\n',
     SIGNATURE + '    return {"510500.SH": 0.5}\n',

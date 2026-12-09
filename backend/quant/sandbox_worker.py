@@ -36,7 +36,7 @@ ATTRIBUTES = frozenset((
 ))
 METHODS = frozenset((
     "abs", "all", "any", "clip", "copy", "count", "cumprod", "cumsum", "diff", "dropna",
-    "ewm", "fillna", "get", "groupby", "head", "isna", "isin", "items", "keys", "max",
+    "ewm", "ffill", "fillna", "get", "groupby", "head", "isna", "isin", "items", "keys", "max",
     "mean", "median", "min", "notna", "pct_change", "quantile", "rank", "reset_index",
     "rolling", "round", "shift", "sort_index", "sort_values", "std", "sum", "tail",
     "to_dict", "to_list", "to_numpy", "tolist", "unique", "values", "var",

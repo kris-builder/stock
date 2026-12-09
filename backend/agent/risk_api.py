@@ -60,7 +60,7 @@ def open_risk_service(
     provider = evidence_provider if evidence_provider is not None else MarketWarehouseEvidenceProvider(market)
     reader = market_reader if evidence_provider is None else None
     with httpx.Client(timeout=60.0) as client, ThreadPoolExecutor(max_workers=2, thread_name_prefix="risk") as workers:
-        llm = llm_provider if llm_provider is not None else OpenAICompatibleProvider(client, max_tokens=768)
+        llm = llm_provider if llm_provider is not None else OpenAICompatibleProvider(client, max_tokens=4096)
         yield RiskService(RiskDebate(store, provider, reader, llm), workers)
 
 

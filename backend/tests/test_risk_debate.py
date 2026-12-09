@@ -129,6 +129,25 @@ def test_debate_replays_events_and_hydrates_persisted_evidence(tmp_path):
         assert client.get(LATEST).json()["evidence"] == [record]
 
 
+@pytest.mark.parametrize("output", ["fenced", "not JSON", "[]"])
+def test_expert_response_json_format(tmp_path, output):
+    class FormattedModel(ModelStub):
+        def complete(self, *args, **kwargs):
+            completion = super().complete(*args, **kwargs)
+            content = f" \r\n```json\r\n{completion.content}\r\n``` \r\n" if output == "fenced" else output
+            return replace(completion, content=content)
+
+    with TestClient(create_app(tmp_path, evidence_provider=EvidenceStub(), llm_provider=FormattedModel())) as client:
+        name, terminal = trace(client, start(client)["debate_id"])[-1]
+        if output == "fenced":
+            assert name == "debate_completed"
+            assert terminal["payload"]["overlay"]["symbol_caps"] == {SYMBOL: "0.25"}
+        else:
+            assert name == "debate_failed"
+            assert terminal["payload"]["status"] == 422
+            assert terminal["payload"]["code"] == "INVALID_RISK_OVERLAY"
+
+
 @pytest.mark.parametrize(("patch", "code", "chief"), [
     ({"evidence_ids": []}, "EVIDENCE_REQUIRED", True),
     ({"evidence_ids": ["fabricated"]}, "EVIDENCE_REQUIRED", True),
