@@ -4,41 +4,36 @@
 
 ## 快速定位目录
 
-- 系统边界与技术栈：L13–L19
-- 模块划分与依赖方向：L20–L29
-- 事务与并发边界：L30–L35
-- 外部依赖与隔离策略：L36–L40
-- 当前有效架构决策：L41–L45
+- 系统边界与技术栈：L12–L18
+- 五层解耦架构与依赖方向：L19–L28
+- 事务与并发边界：L29–L34
+- 外部依赖与部署约束：L35–L40
 
 ## 系统边界与技术栈
 
-- **服务形态**：单体模块化后端（FastAPI）+ 专业量化 Web 工作台（Vite + React SPA），面向个人本地部署
-- **核心运行时与框架**：Python 3.11+（FastAPI + LangGraph 极薄编排 + pandas/numpy + scikit-learn/lightgbm）+ TypeScript（Vite + React + TradingView Lightweight Charts）
-- **持久化与中间件**：DuckDB（列式日线行情与因子数仓，收敛为单一写入口避免锁冲突）+ SQLite WAL（策略、回测、模拟盘账本与 LangGraph Checkpoint）
-- **部署与工作树隔离**：每个并行开发工作树使用独立端口、独立本地数据目录（DuckDB/SQLite）与独立环境变量，互不污染。
+- **产品定位**：个人投资搭子 Agent（对标「财搭子」产品形态 + `TradingAgents` 多空制衡 + `FinS-Pilot` 防幻觉评测），支持**任意 A 股个股与 ETF**。原有纯 Python 量化训练与模拟盘回测引擎已剥离至独立研究仓库，主仓聚焦投研辅助决策，严守不荐股、不自动下单合规边界。
+- **核心运行时与框架**：Python 3.11+（`FastAPI` + `LangGraph` + `MCP` 工具协议 + `Pandas/NumPy` 确定性计算）+ TypeScript（`Vite` + `React` + `TradingView Lightweight Charts` 极简 2 页卡片流工作台）。
+- **持久化与缓存**：`PostgreSQL 16`（含 `pgvector` 向量扩展与全文索引，存持仓/复盘/行情/财报切片/评测结果）+ `Redis 7`（盘中/热点行情 TTL 缓存与并发防击穿锁）。
+- **开源设计吸收**：吸收 `Pi Agent` 的极简 Harness（少量高内聚核心工具、防上下文膨胀）与字节 `DeerFlow` 的 `LangGraph` 条件路由、并行取证子图及结构化引证规范，辅以腾讯 `Youtu-Agent` 的无训练经验记忆与 Eval 思想。
 
-## 模块划分与依赖方向
+## 五层解耦架构与依赖方向
 
-| 模块 | 职责边界 | 依赖方向 | 对应 Spec |
+| 层级 / 模块 | 核心职责 | 依赖方向 | 对应 Spec |
 | --- | --- | --- | --- |
-| `market` | `MarketAdapter` 抽象（A股 ETF 实现 + 美股契约）、AKShare+Baostock 校验同步、数据质量门禁与 DuckDB 查询、量价异动扫描 | 不依赖 Agent 或表现层 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
-| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、无量纲安全因子库、滚动机器学习多因子引擎、统一单步引擎、`SandboxRunner` | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
-| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理（支持 `RiskOverlay` 缩放、ML 因果重训与归因复盘） | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
-| `agent` | LangGraph 极薄状态机、跨运行假设记忆池、多专家风控辩论与 `EvidenceStore`、OpenAI 兼容多模型路由、Token/成本统计 | 调用 `market`、`quant` 与 `paper` 工具 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
-| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/滚动 ML 模型工作台/风控面板/异动归因/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
+| `market_data` | 任意 A 股/ETF 行情、财报指标与公告爬虫适配（`AKShare/Baostock/巨潮`），异步落库 `PostgreSQL` 并写入 `Redis` 缓存 | 不依赖 Agent 或表现层 | `docs/specs/0005-personal-investment-copilot.md` |
+| `quant_sandbox` | `Pandas` 确定性计算函数（财务同比环比、ROE、估值分位、持仓集中度、回撤、纪律阈值检查），绝对禁止 LLM 心算 | 仅读 `market_data` 与持仓结构 | `docs/specs/0005-personal-investment-copilot.md` |
+| `rag_memory` | 保留表格结构的公告/财报切片混合检索（`pgvector` + FTS），以及 `user_portfolio` / `trade_journal` / `user_profile` 三表记忆与每日动态提示词拼装 | 仅依赖 `PostgreSQL` | `docs/specs/0005-personal-investment-copilot.md` |
+| `copilot_agent` | 极简 5 工具 `MCP` 接口、`LangGraph` 分层路由与并行扇出、限 2 轮多空辩论冷静器、合规/数值护栏与 `FinS-Pilot` 自动化评测集 | 调用下三层与 LLM 路由 | `docs/specs/0005-personal-investment-copilot.md` |
+| `api / web` | `FastAPI` HTTP+SSE 路由与极简 2 页前端（「投研搭子」卡片流 + 「我的自选与持仓」），不含财务/风控数值计算 | 仅调用应用服务层 | `docs/specs/0005-personal-investment-copilot.md` |
 
 ## 事务与并发边界
 
-- **短事务原则**：数据库写事务仅包含状态校验与持久化写入；第三方 API 调用、消息推送、耗时计算一律置于事务之外。
-- **固定加锁顺序**：多表并发更新时，所有写入口必须按全局约定的表与主键升序加锁（具体锁序见 `.planning/STATE.md`）。
-- **乐观锁与幂等**：并发敏感实体使用版本号（如 `expectedVersion`）或条件更新；可重试写入口使用幂等键占位。
+- **短事务与跨库分离**：外部行情采集、PDF 解析与 LLM 推理一律置于数据库事务之外；写 `PostgreSQL` 仅覆盖状态校验与持久化落库。
+- **缓存单飞防限流**：对话请求严禁直连外部财经网站，统一读取 `Redis` 与 `PostgreSQL`；缓存未命中触发按需同步时使用单飞锁避免刷封 IP。
+- **幂等与乐观锁**：同步任务、持仓变更与复盘写入统一校验 `Idempotency-Key` 与时间戳顺序。
 
-## 外部依赖与隔离策略
+## 外部依赖与部署约束
 
-- 所有外部服务调用（支付、短信、地图、第三方 Webhook）必须通过防腐层接口隔离，测试环境使用可控替身或独立沙箱。
-- 失败重试需区分可重试网络超时与不可重试业务拒绝，禁止无限重试。
-
-## 当前有效架构决策
-
-- 重大架构或跨模块契约变更，需按 `.planning/templates/adr.md` 记录决策并同步本节。
-- **Phase 2+ 开源轮子复用边界（不重复造轮子）**：以 Phase 1 确定性撮合/防过拟合底座为核心，后续分别吸收 `microsoft/Qlib`（经典有效因子算子库）、`microsoft/RD-Agent`（Co-STEER 跨运行假设与成败记忆池）与 `TauricResearch/TradingAgents`（多专家辩论提纯为仓位/尾部风控开关），并遵循 `HKUDS/AI-Trader` 无污染样本外评测防线与 QMT/PTrade/QuantConnect 实盘桥接路线（详情见 `.planning/backlog/phase-02-reusable-wheels.md`）。
+- **本地开发态与 2C2G 云端生产态统一**：本地通过 Docker Compose 运行 `PostgreSQL (pgvector) + Redis`；云端部署于 2 核 2G 云服务器跑全天候盘后调度、日报推送与在线演示。
+- **云端零重模型铁律**：`2C2G` 环境严禁进程内加载本地 Embedding 或 Reranker 深度学习权重，所有向量化、重排与多模型推理全部走外部兼容 API（如 DeepSeek / 云端 Embedding API），将总常驻内存严格控制在 ~1.2GB 以内。
+- **AKShare 能力边界**：明确 3–15 秒网页快照延迟，仅用于盘后复盘、基本面扫描与分钟级异动观察，禁止用于毫秒级盯盘承诺。

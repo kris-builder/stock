@@ -20,3 +20,4 @@ __pycache__/
 *.egg-info/
 .venv/
 .quant-agent-data/
+reference/repos/
