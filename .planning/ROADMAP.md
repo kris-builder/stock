@@ -6,7 +6,7 @@
 
 | 阶段 | 阶段目录 | 业务目标 | 状态 | 前置依赖 |
 | --- | --- | --- | --- | --- |
-| `Phase 01` | `.planning/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台 | `planned` | 无 |
+| `Phase 01` | `.planning/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台 | `verified` | 无 |
 | `Phase 02` | `.planning/phases/02-research-rag-and-us/` | 财搭子式多专家新闻/财报 RAG 投研因子、沪深 300/中证 500 个股池、美股 `MarketAdapter` 与飞书/邮件日报 | `pending` | `Phase 01` |
 
 ## Dependency Wave 排期规则
@@ -21,4 +21,4 @@
 | `Wave 1` | `tickets/01-market-sync-and-hygiene.md`（行情适配、数据质量门禁与本地数仓） | 串行基线 | 独占后端初始化、Migration `001`、端口 `18001` | `verified` |
 | `Wave 2` | `tickets/02-sandbox-and-cn-backtest.md` / `tickets/06-quant-web-workbench.md` | **双路并行**（目录 100% 零重叠） | `02` 独占 `backend/quant/` + Migration `002` + `18002`；`06` 独占 `frontend/` + `15173`（按 `API_CONTRACT.md` 契约开发） | `verified` |
 | `Wave 3` | `tickets/03-walkforward-and-promotion-gate.md` / `tickets/05-langgraph-research-agent.md` | **双路并行**（目录与迁移号零重叠） | `03` 独占 `backend/quant/` 门禁 + Migration `003` + `18003`；`05` 独占 `backend/agent/` + Migration `005` + `18005` | `verified` |
-| `Wave 4` | `tickets/04-auto-paper-trading-ledger.md`（纯自动模拟盘账本 + 全栈端到端联调收官） | 串行收官 | 独占 `backend/paper/` + Migration `004` + `18004`，并由协调者统一全栈集成验收 | `ready-for-agent` |
+| `Wave 4` | `tickets/04-auto-paper-trading-ledger.md`（纯自动模拟盘账本 + 全栈端到端联调收官） | 串行收官 | 独占 `backend/paper/` + Migration `004` + `18004`，并由协调者统一全栈集成验收 | `verified` |

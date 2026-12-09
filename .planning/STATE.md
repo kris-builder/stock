@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 1 的 `Wave 1–3`（含 Walk-Forward 门禁 `03` 与 LangGraph 研发闭环 `05`）均已审查通过并合入集成分支，待启动收官 `Wave 4`（`04` 纯自动模拟盘）。
+- **当前里程碑**：Phase 1（`01-quant-agent-mvp` Waves 1–4 全部 6 切片）已通过异构审查与全栈集中验证，待人类批准合入 `main` 并实盘环境联调；Phase 2 已登记可复用开源轮子清单。
 - **活跃阶段目录**：`.planning/phases/01-quant-agent-mvp/`
-- **基线版本 / 迁移水位**：集成分支含 Migrations `001`、`002`、`003`（含 `paper_portfolio`）与 `005`（`research_run` + `SqliteSaver`）；`ResearchAgent` 默认已接线 `WalkForwardBacktestEvaluator`。
+- **基线版本 / 迁移水位**：集成分支含 Migrations `001`–`005` 与 `frontend/` 完整工作台（后端 65/65、前端 12/12 + 构建全绿）。
 
 ## 已生效的长期决策与隐性约束
 

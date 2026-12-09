@@ -6,12 +6,12 @@
 
 | 需求 ID | 模块 | 需求描述 | 对应 Spec | 优先级 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-001` | `market` | `MarketAdapter`（A 股 ETF 实现 + 美股契约）、AKShare/Baostock 校验同步、数据质量门禁与 DuckDB/SQLite 持久化 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `ready-for-agent` |
-| `REQ-002` | `quant` | `SandboxRunner` 受控信号沙箱（AST 白名单、超时、防未来函数）与 A 股确定性撮合回测引擎（`Decimal` 账本） | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `pending` |
-| `REQ-003` | `quant` | 滚动 Walk-Forward（3+ 窗口）、参数 `±10%` 稳健性检验、分市况/水下回撤归因、`trials_count` 与晋升门禁 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `pending` |
-| `REQ-004` | `paper` | 纯自动模拟盘持久化账本、T+1 跨日解冻、幂等日终批处理（`run-eod`）与基准归因看板 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `pending` |
-| `REQ-005` | `agent` | 极薄 LangGraph 4 节点策略研发与反思闭环（上限 3 轮）、多模型路由、Token/成本统计与 SSE 事件流 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `pending` |
-| `REQ-006` | `web` | Vite + React + TradingView Lightweight Charts 专业量化工作台（对话/轨迹、回测诊断、模拟盘看板） | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `pending` |
+| `REQ-001` | `market` | `MarketAdapter`（A 股 ETF 实现 + 美股契约）、AKShare/Baostock 校验同步、数据质量门禁与 DuckDB/SQLite 持久化 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
+| `REQ-002` | `quant` | `SandboxRunner` 受控信号沙箱（AST 白名单、超时、防未来函数）与 A 股确定性撮合回测引擎（`Decimal` 账本） | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
+| `REQ-003` | `quant` | 滚动 Walk-Forward（3+ 窗口）、参数 `±10%` 稳健性检验、分市况/水下回撤归因、`trials_count` 与晋升门禁 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
+| `REQ-004` | `paper` | 纯自动模拟盘持久化账本、T+1 跨日解冻、幂等日终批处理（`run-eod`）与基准归因看板 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
+| `REQ-005` | `agent` | 极薄 LangGraph 4 节点策略研发与反思闭环（上限 3 轮）、多模型路由、Token/成本统计与 SSE 事件流 | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
+| `REQ-006` | `web` | Vite + React + TradingView Lightweight Charts 专业量化工作台（对话/轨迹、回测诊断、模拟盘看板） | `docs/specs/0002-quant-agent-mvp.md` | `P0` | `verified` |
 
 ## 2. 非功能与工程门禁需求
 
@@ -21,6 +21,6 @@
 
 ## 3. MVP 总体验收清单
 
-- [ ] 单一主测试接缝（FastAPI HTTP+SSE + 外缘 `MarketDataSource`/`LLMProvider` Stub）全量通过并留存 `logs/` 证据
-- [ ] 空库初始化与增量迁移均已验证，DuckDB 单写口与 SQLite WAL 无锁冲突
-- [ ] `node scripts/sync-doc-toc.mjs --check` 与 `STATE.md <= 100` 行校验全部通过
+- [x] 单一主测试接缝（FastAPI HTTP+SSE + 外缘 `MarketDataSource`/`LLMProvider` Stub）全量通过并留存 `logs/` 证据
+- [x] 空库初始化与增量迁移均已验证，DuckDB 单写口与 SQLite WAL 无锁冲突
+- [x] `node scripts/sync-doc-toc.mjs --check` 与 `STATE.md <= 100` 行校验全部通过
