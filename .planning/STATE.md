@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 1` 与前端专业图表/财搭子交互升级（`Wave 4.5`）已全部合入 `main`；`Phase 2 (02-alpha-and-wheels)` 静态规格说明书 `docs/specs/0003-alpha-wheels-and-agent-loop.md` 已就绪，待确认合并后执行 `/to-tickets` 拆票派工。
-- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待 `/to-tickets` 建票）
-- **基线版本 / 迁移水位**：`main` 基线含 Migrations `001`–`005`；前端 27/27、后端 65/65 全绿；Phase 2 新迁移号须自 `006+` 串行递增。
+- **当前里程碑**：`Phase 1` 与前端专业图表/体验升级已合入 `main`；`Phase 2 (02-alpha-and-wheels)` 规格 `0003` 与 6 张垂直切片票据已锁定，当前正在推进 **Wave 1（01/02/03 三路并行）**。
+- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`
+- **基线版本 / 迁移水位**：`main` 含 Migrations `001`–`005`（后端 65/65、前端 27/27 全绿）；Phase 2 迁移分配锁死为 `006`（记忆池）、`007`（风控辩论与引证）、`008`（模拟盘复盘）。
 
 ## 已生效的长期决策与隐性约束
 
