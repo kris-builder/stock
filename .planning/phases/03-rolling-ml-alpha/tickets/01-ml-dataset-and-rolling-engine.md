@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/03-rolling-ml-alpha/`
 - **关联 Spec**：`docs/specs/0004-rolling-ml-alpha-engine.md`
-- **Status**：`ready-for-agent`
+- **Status**：`verified`
 - **Blocked by**：`None`
 
 ## 必读文档指针

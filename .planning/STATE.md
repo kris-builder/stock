@@ -4,8 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 2 已归档至 `.archive/phases/02-alpha-and-wheels/`。PR #11 的真实 DeepSeek 兼容修复已合入 `main`，`Phase 3 (03-rolling-ml-alpha)` 就绪。
-- **基线版本 / 迁移水位**：Migrations `001`–`008`，后端 137/137、前端 40/40。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
+- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` Wave 1 已完成独立审查、全量回归与真实 5 只 ETF 485 日线 Smoke 门禁，Wave 2（门禁+模拟盘因果重训）就绪。
+- **基线版本 / 迁移水位**：Migrations `001`–`009`（新增 `ml_model_run`），后端 156/156、前端 46/46。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
 
@@ -17,7 +17,7 @@
 | 阶段验收与 PR | 每阶段 Wave 1 收尾必须用本地真实数据和真实引擎跑 Smoke。所有 PR 必须使用 `--base main`。 |
 | 推理模型 | DeepSeek 等推理模型配置 `max_tokens >= 4096`，解析响应时兼容 Markdown JSON 围栏。 |
 | 独立审查门禁 | 审查严格只读（读 `git diff`/契约，禁跑全量构建）；代码行为/约束变更未同步 `STATE.md`/`docs/` 须在审查清单显式标出；调度细则见 `docs/ORCHESTRATOR.md`（仅协调者读取）。 |
-| 量化防作弊与过拟合红线 | 撮合/T+1/涨跌停/费用/滑点由确定性引擎锁死；信号代码仅接收截至 `t` 日切片并运行于 `SandboxRunner`；必须过 **Walk-Forward + 参数±10%稳健性** 门禁才允许晋升 `PAPER_ACTIVE`；入库强制数据质量门禁。 |
+| 量化防作弊与过拟合红线 | 撮合/T+1/涨跌停/费用/滑点由确定性引擎锁死；信号代码仅接收截至 `t` 日切片并运行于 `SandboxRunner`；ML 滚动重训严格满足 `max_label_date <= signal_date` 且仅折内拟合标准化器，缺失/零方差截面真实返回 `null`；必须过 **Walk-Forward + 参数±10%稳健性** 门禁才允许晋升 `PAPER_ACTIVE`；入库强制数据质量门禁。 |
 | 存储与锁纪律 | 每个 DuckDB 行情文件由单个 FastAPI 进程持有，写入通过进程内单线程队列串行；SQLite 开启 WAL 存交易账本。 |
 | 精度与时区 | 资金/价格/份额/费用账本严禁裸浮点累加（统一 `Decimal`）；时间戳存 UTC，交易日按市场自然日 `YYYY-MM-DD`（A 股 `Asia/Shanghai`）。 |
 | 幂等与测试接缝 | 日终批处理 `run-eod` 与同步写入口强制 `Idempotency-Key` 幂等；主测试接缝统一为 FastAPI HTTP+SSE 入口（仅外缘 Stub 行情与 LLM）。 |
