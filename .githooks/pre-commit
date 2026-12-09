@@ -4,6 +4,20 @@ set -eu
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "$REPO_ROOT"
 
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR)
+if printf '%s\n' "$STAGED_FILES" | grep -E '\.env\.local"?$' >/dev/null; then
+  echo "pre-commit: staged .env.local files are forbidden." >&2
+  exit 1
+fi
+
+STAGED_DIFF=$(git diff --cached --no-color --no-ext-diff --no-textconv -U0 --diff-filter=ACMR)
+SECRET_PATTERN='(^|[^A-Za-z0-9_-])sk-''[A-Za-z0-9]{20,}'
+if printf '%s\n' "$STAGED_DIFF" | sed -n '/^@@ /,/^diff --git /{s/^+//p;}' |
+  LC_ALL=C grep -E "$SECRET_PATTERN" >/dev/null; then
+  echo "pre-commit: possible secret in staged additions. Remove it before committing." >&2
+  exit 1
+fi
+
 STAGED_DOCS=$(git diff --cached --name-only --diff-filter=ACMR -- 'docs/*.md')
 
 if [ -z "$STAGED_DOCS" ]; then
