@@ -7,13 +7,21 @@
 | 阶段 | 阶段目录 | 业务目标 | 状态 | 前置依赖 |
 | --- | --- | --- | --- | --- |
 | `Phase 01` | `.archive/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台（含 Wave 4.5） | `verified` | 无 |
-| `Phase 02` | `.planning/phases/02-alpha-and-wheels/` | 经典无量纲安全因子库 + 统一单步引擎 + 跨运行假设记忆池 + 多专家风控辩论引证 + 财搭子异动雷达与自然语言复盘（Spec `0003`） | `in_planning` | `Phase 01` |
+| `Phase 02` | `.planning/phases/02-alpha-and-wheels/` | 经典无量纲安全因子库 + 统一单步引擎 + 跨运行假设记忆池 + 多专家风控辩论引证 + 财搭子异动雷达与自然语言复盘（Spec `0003`） | `verified` | `Phase 01` |
 | `Phase 03` | `.planning/backlog/` | 沪深 300/中证 500 个股池、美股 `MarketAdapter`、飞书/邮件定时日报与实盘桥接 | `pending` | `Phase 02` |
 
 ## Dependency Wave 排期规则
 
 - **串行原则**：存在共享表结构迁移、公共路由/配置文件修改或上下游数据依赖的切片，必须划入不同 Wave 串行合入。
 - **并行原则**：仅当两个切片的修改文件、端口、测试库与迁移编号完全正交时，才允许在同一 Wave 并行派发。
+
+### Phase 02 Wave 划分（`02-alpha-and-wheels`，3-Wave 高并发 DAG）
+
+| Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
+| --- | --- | --- | --- | --- |
+| `Wave 1` | `01-factor-library-and-stepper` / `02-market-anomaly-radar` / `03-research-knowledge-memory` | **三路并行**（目录与迁移零重叠） | `01` 独占 `backend/quant/` + `18006` + `app.py` 因子路由；`02` 独占 `backend/market/` + `18007` + `app.py` 异动路由；`03` 独占 `backend/agent/` + Migration `006` + `18008`（不改 `app.py`） | `verified` |
+| `Wave 2` | `04-multi-expert-risk-debate` / `05-workbench-phase2-ux` | **双路并行**（前后端物理隔离） | `04` 独占 `backend/agent/` 风控/引证 + Migration `007` + `18009`；`05` 独占 `frontend/` + `15173`（严格按 `API_CONTRACT.md` 开发） | `verified` |
+| `Wave 3` | `06-paper-stepper-overlay-and-reviews`（模拟盘单步同源、风控叠加与复盘归因） | 串行收官 | 独占 `backend/paper/` + Migration `008` + `18010`，全栈同源与真实行情联调收官 | `verified` |
 
 ### Phase 01 Wave 划分（`01-quant-agent-mvp`，高并发 3-Wave 优化 DAG）
 

@@ -1,5 +1,7 @@
-import { researchEvents } from './contract';
+import { researchEvents, riskDebateEvents } from './contract';
 import type {
+  AnomaliesResponse, AttributionReview, FactorCatalogItem, LatestOverlayResponse, ResearchMemoryItem,
+  RiskDebateEvent, RiskDebateRequest, RiskDebateRun,
   BacktestReport, BacktestRequest, BarsQuery, BarsResponse, CreatedStrategy, CreatedVersion,
   CreateStrategyRequest, CreateVersionRequest, Dashboard, EodRequest, EodResponse, ErrorBody,
   MarketSyncRequest, MarketSyncResponse, PortfolioItem, PromoteRequest, PromoteResponse,
@@ -53,6 +55,27 @@ export function createApi(transport: Transport = (path, init) => fetch(path, ini
     return json<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
   }
 
+  async function stream(
+    path: string, consume: (name: string, payload: string) => boolean, label: string, signal?: AbortSignal,
+  ) {
+    const { response, requestId } = await request(path, {
+      signal, headers: { Accept: 'text/event-stream' },
+    });
+    const streamError = (message: string) => new ApiError(response.status, requestId, {
+      code: 'INVALID_EVENT_STREAM', message, details: [],
+    });
+    if (!response.body || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
+      throw streamError('服务未返回 SSE 事件流');
+    }
+    try {
+      await readEvents(response.body, consume, label);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw streamError(error instanceof Error ? error.message : '读取事件流失败');
+    }
+    return { requestId };
+  }
+
   const strategyPath = (id: string) => '/strategies/' + encodeURIComponent(id);
   const paperPath = (id: string) => '/paper/portfolios/' + encodeURIComponent(id);
   return {
@@ -65,48 +88,85 @@ export function createApi(transport: Transport = (path, init) => fetch(path, ini
     backtest: (id: string, body: BacktestRequest) => post<BacktestReport>(strategyPath(id) + '/backtest', body),
     promote: (id: string, body: PromoteRequest, key: string) => post<PromoteResponse>(strategyPath(id) + '/promote', body, key),
     research: (body: ResearchRequest) => post<ResearchRun>('/research/runs', body),
-    async stream(runId: string, onEvent: (event: ResearchEvent) => void, signal?: AbortSignal) {
-      const { response, requestId } = await request('/research/runs/' + encodeURIComponent(runId) + '/stream', {
-        signal, headers: { Accept: 'text/event-stream' },
-      });
-      const streamError = (message: string) => new ApiError(response.status, requestId, {
-        code: 'INVALID_EVENT_STREAM', message, details: [],
-      });
-      if (!response.body || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
-        throw streamError('服务未返回 SSE 事件流');
-      }
-      try {
-        await readResearchEvents(response.body, runId, onEvent);
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        throw streamError(error instanceof Error ? error.message : '读取事件流失败');
-      }
-      return { requestId };
-    },
+    stream: (runId: string, onEvent: (event: ResearchEvent) => void, signal?: AbortSignal) =>
+      stream('/research/runs/' + encodeURIComponent(runId) + '/stream',
+        eventConsumer(researchEvents, ['run_completed', 'run_failed'],
+          (data): data is ResearchEvent['data'] => isResearchData(data) && data.run_id === runId, onEvent, '研发'), '研发', signal),
+    factorsCatalog: (family?: FactorCatalogItem['family']) =>
+      json<{ items: FactorCatalogItem[] }>(withQuery('/factors/catalog', { family })),
+    marketAnomalies: (params?: { symbols?: string; as_of_date?: string; portfolio_id?: string }) =>
+      json<AnomaliesResponse>(withQuery('/market/anomalies', params)),
+    researchMemory: (params?: { sota_only?: boolean; limit?: number }) =>
+      json<{ items: ResearchMemoryItem[] }>(withQuery('/research/memory', params)),
+    startRiskDebate: (body: RiskDebateRequest, key: string) => post<RiskDebateRun>('/risk/debates', body, key),
+    streamRiskDebate: (debateId: string, onEvent: (event: RiskDebateEvent) => void, signal?: AbortSignal) =>
+      stream('/risk/debates/' + encodeURIComponent(debateId) + '/stream',
+        eventConsumer(riskDebateEvents, ['debate_completed', 'debate_failed'],
+          (data): data is RiskDebateEvent['data'] => isRiskData(data) && data.debate_id === debateId, onEvent, '风控'), '风控', signal),
+    latestRiskOverlay: (params?: { symbol?: string; as_of_date?: string }) =>
+      json<LatestOverlayResponse>(withQuery('/risk/overlays/latest', params)),
     portfolios: () => json<{ items: PortfolioItem[] }>('/paper/portfolios'),
     dashboard: (id: string) => json<Dashboard>(paperPath(id) + '/dashboard'),
     runEod: (id: string, body: EodRequest, key: string) => post<EodResponse>(paperPath(id) + '/run-eod', body, key),
+    paperReviews: (id: string, limit?: number) =>
+      json<{ items: AttributionReview[] }>(withQuery(paperPath(id) + '/reviews', { limit })),
   };
 }
 
 export type Api = ReturnType<typeof createApi>;
 
-function isResearchData(data: unknown): data is ResearchEvent['data'] {
-  if (!data || typeof data !== 'object') return false;
-  const fields = data as Record<string, unknown>;
-  const strings = ['event_id', 'run_id', 'node', 'timestamp', 'summary', 'estimated_cost_usd'];
+function withQuery(path: string, params?: Record<string, string | number | boolean | undefined>) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return query.size ? path + '?' + query : path;
+}
+
+function hasEventFields(fields: Record<string, unknown>, extraStrings: string[]) {
+  const strings = ['event_id', 'timestamp', 'summary', 'estimated_cost_usd', ...extraStrings];
   const usage = fields.token_usage as Record<string, unknown> | null | undefined;
-  return strings.every((field) => typeof fields[field] === 'string') && Number.isInteger(fields.iteration)
+  return strings.every((field) => typeof fields[field] === 'string')
     && fields.payload !== null && typeof fields.payload === 'object' && !Array.isArray(fields.payload)
     && !!usage && ['prompt_tokens', 'completion_tokens', 'total_tokens'].every((field) => Number.isInteger(usage[field]));
 }
 
-async function readResearchEvents(
-  body: ReadableStream<Uint8Array>, runId: string, onEvent: (event: ResearchEvent) => void,
+function isResearchData(data: unknown): data is ResearchEvent['data'] {
+  if (!data || typeof data !== 'object') return false;
+  const fields = data as Record<string, unknown>;
+  return hasEventFields(fields, ['run_id', 'node']) && Number.isInteger(fields.iteration);
+}
+
+function isRiskData(data: unknown): data is RiskDebateEvent['data'] {
+  if (!data || typeof data !== 'object') return false;
+  const fields = data as Record<string, unknown>;
+  return hasEventFields(fields, ['debate_id']) &&
+    (fields.role === null || typeof fields.role === 'string') &&
+    Array.isArray(fields.evidence_ids) && fields.evidence_ids.every((id) => typeof id === 'string');
+}
+
+function eventConsumer<Name extends string, Data extends { event_id: string }>(
+  names: readonly Name[], terminal: readonly Name[],
+  matches: (data: unknown) => data is Data, onEvent: (event: { event: Name; data: Data }) => void, label: string,
+) {
+  const seen = new Set<string>();
+  return (name: string, payload: string) => {
+    const event = names.find((candidate) => candidate === name);
+    if (!event || !payload) return false;
+    const data: unknown = JSON.parse(payload);
+    if (!matches(data)) throw new Error(label + '事件格式或运行编号不匹配');
+    if (seen.has(data.event_id)) return false;
+    seen.add(data.event_id);
+    onEvent({ event, data });
+    return terminal.includes(event);
+  };
+}
+
+async function readEvents(
+  body: ReadableStream<Uint8Array>, consume: (name: string, payload: string) => boolean, label: string,
 ) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  const seen = new Set<string>();
   let pending = '';
   let skipLeadingLf = false;
   let eventName = '';
@@ -114,17 +174,11 @@ async function readResearchEvents(
 
   function readLine(line: string) {
     if (!line) {
-      const event = researchEvents.find((name) => name === eventName);
+      const name = eventName;
       const payload = dataLines.join('\n');
       eventName = '';
       dataLines = [];
-      if (!event || !payload) return false;
-      const data: unknown = JSON.parse(payload);
-      if (!isResearchData(data) || data.run_id !== runId) throw new Error('研发事件格式或运行编号不匹配');
-      if (seen.has(data.event_id)) return false;
-      seen.add(data.event_id);
-      onEvent({ event, data });
-      return event === 'run_completed' || event === 'run_failed';
+      return consume(name, payload);
     }
     const separator = line.indexOf(':');
     const field = separator < 0 ? line : line.slice(0, separator);
@@ -144,7 +198,7 @@ async function readResearchEvents(
       const lines = pending.split(/\r\n|\n|\r/);
       pending = lines.pop() ?? '';
       if (lines.some(readLine)) return;
-      if (done) throw new Error('研发事件流在运行结束前断开');
+      if (done) throw new Error(label + '事件流在运行结束前断开');
     }
   } finally {
     void reader.cancel().catch(() => undefined);

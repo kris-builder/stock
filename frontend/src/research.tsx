@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api } from './api';
-import type { ResearchEvent, ResearchRequest, StrategyItem } from './contract';
-import { formatInteger, formatUsd } from './format';
+import type { ResearchEvent, ResearchMemoryItem, ResearchRequest, StrategyItem } from './contract';
+import { formatDrawdown, formatInteger, formatRatio, formatUsd } from './format';
 import { DecimalValue, ErrorNotice, Metric, Panel, RequestId, useTask } from './ui';
 import { etfs } from './universe';
 
@@ -28,11 +28,46 @@ export function buildPromptSuggestions(strategies: StrategyItem[], demo: boolean
   ];
 }
 
-export function Research({ api, demo, strategies, onComplete }: {
-  api: Api; demo: boolean; strategies: StrategyItem[]; onComplete: (strategyId: string | null) => void;
+export function MemoryPool({ items, onPromptChange, busy }: {
+  items: ResearchMemoryItem[]; onPromptChange: (prompt: string) => void; busy?: boolean;
+}) {
+  if (!items.length) return <p className="empty">暂无已保存的研发经验。</p>;
+  return <ul className="feature-grid">{items.map((item) => <li className="feature-card" key={item.memory_id}>
+    <div className="timeline-heading"><strong>{item.hypothesis}</strong>{item.is_sota && <span className="tag positive">SOTA</span>}</div>
+    <p>{item.concise_knowledge}</p>
+    <p className="muted">OOS 夏普 <DecimalValue raw={item.metrics_vector.oos_sharpe} formatted={formatRatio(item.metrics_vector.oos_sharpe)} />
+      {' · 最大回撤 '}<DecimalValue raw={item.metrics_vector.max_drawdown} formatted={formatDrawdown(item.metrics_vector.max_drawdown)} /></p>
+    <button className="button secondary" type="button" disabled={busy}
+      onClick={() => onPromptChange(item.concise_knowledge)}>参考此经验</button>
+  </li>)}</ul>;
+}
+
+function ResearchReferences({ api, busy, onUseMemory }: { api: Api; busy: boolean; onUseMemory: (knowledge: string) => void }) {
+  const [memory, setMemory] = useState<{ items: ResearchMemoryItem[]; requestId: string | null } | null>(null);
+  const [memoryError, setMemoryError] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (busy) return;
+    let current = true;
+    setMemoryError(null);
+    api.researchMemory().then(({ data, requestId }) => { if (current) setMemory({ items: data.items, requestId }); },
+      (error: unknown) => { if (current) setMemoryError(error); });
+    return () => { current = false; };
+  }, [api, busy]);
+
+  return <Panel title="跨轮研究记忆池 (RD-Agent)">
+    {memory && <MemoryPool items={memory.items} onPromptChange={onUseMemory} busy={busy} />}
+    {!memory && !memoryError && <p className="empty" role="status">正在加载研发经验…</p>}
+    <ErrorNotice error={memoryError} />
+    <RequestId id={memory?.requestId ?? null} />
+  </Panel>;
+}
+
+export function Research({ api, demo, strategies, prompt, onPromptChange: setPrompt, onComplete }: {
+  api: Api; demo: boolean; strategies: StrategyItem[]; prompt: string; onPromptChange: (prompt: string) => void;
+  onComplete: (strategyId: string | null) => void;
 }) {
   const task = useTask();
-  const [prompt, setPrompt] = useState(demo ? '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。' : '');
   const [events, setEvents] = useState<ResearchEvent[]>([]);
   const [runInfo, setRunInfo] = useState<{ id: string; status: string; requestId: string | null } | null>(null);
   const [strategyId, setStrategyId] = useState<string | null>(null);
@@ -125,5 +160,7 @@ export function Research({ api, demo, strategies, onComplete }: {
         <RequestId id={task.requestId} />
       </Panel>
     </div>
+    <ResearchReferences api={api} busy={task.busy} onUseMemory={(knowledge) =>
+      setPrompt([prompt.trim(), '历史研发经验：' + knowledge].filter(Boolean).join('\n\n'))} />
   </div>;
 }

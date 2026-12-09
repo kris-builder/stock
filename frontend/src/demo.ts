@@ -1,16 +1,53 @@
 import type { Transport } from './api';
 import type {
+  AnomaliesResponse, AttributionReview, EvidenceRecord, FactorCatalogItem, LatestOverlayResponse,
+  ResearchMemoryItem, RiskDebateEvent, RiskDebateRequest, RiskDebateRun, RiskOverlay,
   BacktestReport, Bar, Dashboard, EodResponse, Metrics, ResearchEvent, ResearchRequest, StrategyDetail, TradeRecord,
 } from './contract';
 import { etfs } from './universe';
 
 const createdAt = '2026-12-08T07:00:00Z';
 const benchmark = '510300.SH';
+const factors: FactorCatalogItem[] = [
+  { name: 'KMID', family: 'kbar', default_window: 1, min_warmup_days: 1,
+    formula: '(close - open) / open', description: '相对开盘价的蜡烛实体幅度' },
+  { name: 'ROC_20', family: 'rolling', default_window: 20, min_warmup_days: 21,
+    formula: 'close / shift(close, 20) - 1', description: '20 日区间动量收益率' },
+];
+
+const memory: ResearchMemoryItem = {
+  memory_id: 'demo-memory', run_id: 'demo-memory-run', strategy_id: 'demo-momentum', version_id: 'demo-momentum-v1',
+  hypothesis: '双均线叠加低波过滤可以减轻宽基 ETF 回撤', reason: '降低震荡期的无效换手',
+  concise_observation: '样本外夏普改善，参数扰动通过。',
+  concise_knowledge: '在不同市况下对比双均线与低波过滤，再决定是否提高慢均线窗口。',
+  metrics_vector: { oos_sharpe: '1.321901', oos_annualized_return: '0.1792', oos_excess_return: '0.0950',
+    max_drawdown: '0.051719', win_rate: '0.54', turnover: '0.62', robustness_passed: true, gate_passed: true },
+  is_sota: true, created_at: createdAt,
+};
+
+const anomalyThresholds = { pct_chg_abs: '0.02', volume_ratio: '1.8', drawdown_alert: '0.10' };
 const dates = [
   '2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04', '2026-09-07', '2026-09-08',
   '2026-09-09', '2026-09-10', '2026-09-11', '2026-09-14', '2026-09-15', '2026-09-16',
   '2026-09-17', '2026-09-18', '2026-09-21', '2026-09-22', '2026-09-23', '2026-09-24',
 ] as const;
+const anomalies: AnomaliesResponse = {
+  as_of_date: dates[17], thresholds: anomalyThresholds,
+  items: [
+    { symbol: '518880.SH', portfolio_id: null, trade_date: dates[17], anomaly_type: 'PRICE_SPIKE', severity: 'MEDIUM',
+      metric_value: '0.025871', threshold: anomalyThresholds.pct_chg_abs, summary: '黄金 ETF 单日涨幅越过预警阈值。',
+      suggested_prompt: '验证黄金 ETF 上涨后的趋势延续，并评估权重上限。' },
+    { symbol: '159915.SZ', portfolio_id: null, trade_date: dates[17], anomaly_type: 'PRICE_DROP', severity: 'HIGH',
+      metric_value: '-0.047381', threshold: anomalyThresholds.pct_chg_abs, summary: '创业板 ETF 单日下跌触发预警。',
+      suggested_prompt: '检验创业板 ETF 急跌时低波动过滤能否减轻回撤。' },
+    { symbol: '510500.SH', portfolio_id: null, trade_date: dates[17], anomaly_type: 'VOLUME_SURGE', severity: 'MEDIUM',
+      metric_value: '2.153901', threshold: anomalyThresholds.volume_ratio, summary: '中证 500 ETF 成交量高于近 20 日均量。',
+      suggested_prompt: '检查 510500.SH 的放量突破是否伴随有效趋势。' },
+    { symbol: null, portfolio_id: 'demo-paper', trade_date: dates[17], anomaly_type: 'DRAWDOWN_ALERT', severity: 'HIGH',
+      metric_value: '0.123579', threshold: anomalyThresholds.drawdown_alert, summary: '宽基轮动模拟账户触发回撤预警。',
+      suggested_prompt: '回放模拟账户回撤区间，评估趋势退出与跨资产分散。' },
+  ],
+};
 const candles = [
   ['4.205', '4.263', '4.167', '4.242'], ['4.241', '4.310', '4.223', '4.285'],
   ['4.278', '4.319', '4.231', '4.254'], ['4.262', '4.348', '4.248', '4.333'],
@@ -102,6 +139,22 @@ function demoStream(runId: string, iterations: number, requestId: string, signal
     if (iteration < iterations) steps.push({ event: 'reflection_triggered', node: 'Reflector', summary: '调整参数并进入下一轮验证。', iteration });
   }
   steps.push({ event: 'run_completed', node: 'BacktestEvaluator', summary: '策略已通过晋升门禁，可以查看诊断。', iteration: iterations });
+  const events = steps.map((step, index) => (): ResearchEvent => {
+    const terminal = step.event === 'run_completed';
+    return { event: step.event, data: {
+      event_id: runId + '-' + (index + 1), run_id: runId, node: step.node, iteration: step.iteration,
+      timestamp: new Date().toISOString(), summary: step.summary,
+      payload: terminal ? { strategy_id: report.strategy_id, report_id: report.report_id } : {},
+      token_usage: terminal ? { prompt_tokens: 1850, completion_tokens: 713, total_tokens: 2563 }
+        : { prompt_tokens: 640, completion_tokens: 221, total_tokens: 861 },
+      estimated_cost_usd: terminal ? '0.003180' : '0.001120',
+    } };
+  });
+  return streamEvents(events, requestId, signal);
+}
+
+function streamEvents(events: Array<() => ResearchEvent | RiskDebateEvent>, requestId: string, signal?: AbortSignal | null,
+  onEnd?: () => void) {
   const encoder = new TextEncoder();
   let index = 0;
   let timer: ReturnType<typeof setTimeout>;
@@ -115,18 +168,10 @@ function demoStream(runId: string, iterations: number, requestId: string, signal
       if (signal?.aborted) return abort();
       signal?.addEventListener('abort', abort, { once: true });
       function tick() {
-        const step = steps[index++];
-        const terminal = step.event === 'run_completed';
-        const data: ResearchEvent['data'] = {
-          event_id: runId + '-' + index, run_id: runId, node: step.node, iteration: step.iteration,
-          timestamp: new Date().toISOString(), summary: step.summary,
-          payload: terminal ? { strategy_id: report.strategy_id, report_id: report.report_id } : {},
-          token_usage: terminal ? { prompt_tokens: 1850, completion_tokens: 713, total_tokens: 2563 }
-            : { prompt_tokens: 640, completion_tokens: 221, total_tokens: 861 },
-          estimated_cost_usd: terminal ? '0.003180' : '0.001120',
-        };
-        controller.enqueue(encoder.encode('event: ' + step.event + '\ndata: ' + JSON.stringify(data) + '\n\n'));
-        if (terminal) {
+        const { event, data } = events[index++]();
+        if (index === events.length) onEnd?.();
+        controller.enqueue(encoder.encode('id: ' + data.event_id + '\nevent: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'));
+        if (index === events.length) {
           signal?.removeEventListener('abort', abort);
           controller.close();
         } else timer = setTimeout(tick, 340);
@@ -139,6 +184,51 @@ function demoStream(runId: string, iterations: number, requestId: string, signal
     },
   });
   return new Response(body, { headers: { 'Content-Type': 'text/event-stream', 'X-Request-Id': requestId } });
+}
+
+function demoDebate(debate_id: string, { symbols, as_of_date }: RiskDebateRequest) {
+  const created_at = new Date().toISOString();
+  const expires_at = new Date(Date.now() + 86400000).toISOString();
+  const evidence: EvidenceRecord[] = [
+    { evidence_id: debate_id + '-bars', source: 'market_bars', title: 'ETF 日线量价摘要',
+      summary: '演示日线显示近期成交量放大，部分标的波动高于前一观察窗口。',
+      published_at: as_of_date + 'T07:00:00Z', symbols, content_hash: 'demo-bars' },
+    { evidence_id: debate_id + '-notice', source: 'exchange_notice', title: 'ETF 交易风险提示样本',
+      summary: '演示公告提示关注份额净值与二级市场价格的偏离。',
+      published_at: as_of_date + 'T07:30:00Z', symbols, url: 'https://example.invalid/notices/etf', content_hash: 'demo-notice' },
+  ];
+  const overlay: RiskOverlay = {
+    overlay_id: debate_id + '-overlay', debate_id, as_of_date, exposure_scale: '0.600000',
+    symbol_caps: Object.fromEntries(symbols.map((symbol) => [symbol, '0.2500'])),
+    rationale: '近期波动与量价分化扩大，建议收敛整体敞口和单标的权重。',
+    evidence_ids: evidence.map(({ evidence_id }) => evidence_id), created_at, expires_at,
+  };
+  const events: RiskDebateEvent[] = [];
+  function emit(event: RiskDebateEvent['event'], role: RiskDebateEvent['data']['role'], summary: string, records: EvidenceRecord[] = [],
+    payload: Record<string, unknown> = {}) {
+    const opinion = event === 'expert_opinion' || event === 'overlay_decided';
+    events.push({ event, data: {
+      event_id: debate_id + '-' + (events.length + 1), debate_id, role, timestamp: created_at, summary,
+      evidence_ids: records.map(({ evidence_id }) => evidence_id), payload,
+      token_usage: opinion ? { prompt_tokens: 320, completion_tokens: 110, total_tokens: 430 }
+        : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      estimated_cost_usd: opinion ? '0.000800' : '0.000000',
+    } });
+  }
+  const experts = [
+    ['QuantFactorAnalyst', '波动升高，短期趋势信号的稳定性下降。', evidence[0]],
+    ['MacroSentimentAnalyst', '量价分化明显，建议降低整体风险暴露。', evidence[0]],
+    ['AnnouncementRiskAnalyst', '应跟踪偏离净值的标的和相关公告。', evidence[1]],
+    ['ChiefRiskOfficer', overlay.rationale, evidence[1]],
+  ] as const;
+  for (const [role, summary, record] of experts) {
+    emit('expert_started', role, '开始核对证据。');
+    emit('evidence_fetched', null, record.title, [record]);
+    emit('expert_opinion', role, summary, [record]);
+  }
+  emit('overlay_decided', 'ChiefRiskOfficer', overlay.rationale, evidence, { overlay });
+  emit('debate_completed', 'ChiefRiskOfficer', '风控建议已保存。', evidence);
+  return { overlay, evidence, events, completed: false };
 }
 
 export function createDemoTransport(): Transport {
@@ -159,6 +249,7 @@ export function createDemoTransport(): Transport {
   let lastTradeDate: string | null = null;
   let nextId = 0;
   const runs = new Map<string, number>();
+  const debates = new Map<string, ReturnType<typeof demoDebate>>();
   const settlements = new Map<string, EodResponse>();
   const receipts = new Map<string, { signature: string; data: unknown }>();
 
@@ -171,17 +262,64 @@ export function createDemoTransport(): Transport {
     const respond = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'X-Request-Id': requestId } });
     const fail = (status: number, code: string, message: string, details: unknown[] = []) => respond({ code, message, details }, status);
 
-    function write(action: () => unknown | Response) {
+    function write(action: () => unknown | Response, status = 200) {
       const key = new Headers(init?.headers).get('Idempotency-Key');
       if (!key) return fail(400, 'MISSING_IDEMPOTENCY_KEY', '缺少幂等键');
       const signature = JSON.stringify([path, body]);
       const receipt = receipts.get(key);
-      if (receipt) return receipt.signature === signature ? respond(receipt.data) :
+      if (receipt) return receipt.signature === signature ? respond(receipt.data, status) :
         fail(409, 'IDEMPOTENCY_KEY_CONFLICT', '幂等键已用于不同请求');
       const data = action();
       if (data instanceof Response) return data;
       receipts.set(key, { signature, data });
-      return respond(data);
+      return respond(data, status);
+    }
+
+    const query = url.searchParams;
+    const latestDebate = (day: string | null, symbol?: string | null) => [...debates.values()]
+      .filter(({ completed, overlay }) => completed && overlay.expires_at > new Date().toISOString()
+        && (!day || overlay.as_of_date <= day) && (!symbol || symbol in overlay.symbol_caps))
+      .reverse().sort((a, b) => b.overlay.as_of_date.localeCompare(a.overlay.as_of_date))[0];
+
+    if (path === '/factors/catalog' && method === 'GET') {
+      const family = query.get('family');
+      return respond({ items: factors.filter((factor) => !family || factor.family === family) });
+    }
+    if (path === '/market/anomalies' && method === 'GET') {
+      const symbols = query.get('symbols')?.split(',');
+      const portfolio = query.get('portfolio_id');
+      const day = query.get('as_of_date') ?? anomalies.as_of_date;
+      const items = anomalies.items.filter((item) => day === item.trade_date &&
+        (!symbols || (item.symbol !== null && symbols.includes(item.symbol))) &&
+        (!portfolio || !item.portfolio_id || item.portfolio_id === portfolio));
+      return respond({ ...anomalies, as_of_date: day, items });
+    }
+    if (path === '/research/memory' && method === 'GET') {
+      const items = [memory, { ...memory, memory_id: 'demo-memory-previous', is_sota: false,
+        concise_knowledge: '缩短换仓间隔会增加震荡市换手，比较周频和月频策略的样本外表现。',
+        created_at: '2026-12-07T07:00:00Z' }];
+      return respond({ items: items.filter((item) => query.get('sota_only') !== 'true' || item.is_sota)
+        .slice(0, Number(query.get('limit') ?? 20)) });
+    }
+    if (path === '/risk/debates' && method === 'POST') return write(() => {
+      const input: RiskDebateRequest = body;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.as_of_date) || !Array.isArray(input.symbols) || !input.symbols.length
+        || input.symbols.some((symbol) => !etfs.some(([known]) => known === symbol))) {
+        return fail(422, 'VALIDATION_ERROR', '请选择交易日和已支持的 ETF');
+      }
+      const debate_id = 'demo-debate-' + nextId;
+      debates.set(debate_id, demoDebate(debate_id, input));
+      return { debate_id, status: 'PENDING', overlay: null } satisfies RiskDebateRun;
+    }, 202);
+    const debateStream = /^\/risk\/debates\/([^/]+)\/stream$/.exec(path);
+    if (debateStream && method === 'GET') {
+      const debate = debates.get(decodeURIComponent(debateStream[1]));
+      return debate ? streamEvents(debate.events.map((event) => () => event), requestId, init?.signal, () => { debate.completed = true; })
+        : fail(404, 'DEBATE_NOT_FOUND', '风控辩论不存在');
+    }
+    if (path === '/risk/overlays/latest' && method === 'GET') {
+      const debate = latestDebate(query.get('as_of_date'), query.get('symbol'));
+      return respond({ overlay: debate?.overlay ?? null, evidence: debate?.evidence ?? [] } satisfies LatestOverlayResponse);
     }
 
     if (path === '/market/sync') return write(() => body.start_date > body.end_date
@@ -189,7 +327,6 @@ export function createDemoTransport(): Transport {
       : { market: 'CN_ETF', synced_symbols: body.symbols ?? etfs.map(([symbol]) => symbol), inserted_rows: 18,
           updated_rows: 0, latest_trade_date: dates.at(-1), source_used: 'contract-demo' });
     if (path === '/market/bars') {
-      const query = url.searchParams;
       const symbol = query.get('symbol');
       const start = query.get('start_date') ?? '';
       const end = query.get('end_date') ?? '';
@@ -281,12 +418,16 @@ export function createDemoTransport(): Transport {
         strategy_name: strategies.find((strategy) => strategy.strategy_id === dashboard?.strategy_id)?.name,
       }] : [],
     });
-    const paperRoute = /^\/paper\/portfolios\/([^/]+)\/(dashboard|run-eod)$/.exec(path);
+    const paperRoute = /^\/paper\/portfolios\/([^/]+)\/(dashboard|run-eod|reviews)$/.exec(path);
     if (paperRoute) {
       if (!dashboard || decodeURIComponent(paperRoute[1]) !== dashboard.portfolio_id) {
         return fail(404, 'PORTFOLIO_NOT_FOUND', '模拟账户不存在');
       }
       if (paperRoute[2] === 'dashboard') return respond(dashboard);
+      if (paperRoute[2] === 'reviews') return respond({
+        items: [...settlements.values()].flatMap(({ attribution_summary }) => attribution_summary ? [attribution_summary] : [])
+          .sort((a, b) => b.trade_date.localeCompare(a.trade_date)).slice(0, Number(query.get('limit') ?? 20)),
+      });
       const account = dashboard;
       return write(() => {
         const day = body.as_of_date;
@@ -304,7 +445,19 @@ export function createDemoTransport(): Transport {
           nav_curve: [...account.nav_curve, { trade_date: day, equity: snapshot.total_equity,
             drawdown: snapshot.drawdown, benchmark_equity: snapshot.benchmark_equity }].sort((a, b) => a.trade_date.localeCompare(b.trade_date)),
         };
-        const result = { portfolio_id: account.portfolio_id, as_of_date: day, settled: true, orders, snapshot };
+        const applied_overlay = body.apply_risk_overlay ? latestDebate(day, benchmark)?.overlay ?? null : null;
+        const attribution_summary: AttributionReview = {
+          review_id: 'demo-review-' + day, portfolio_id: account.portfolio_id, trade_date: day,
+          headline: '模拟账户权益 ¥99,974.81，沪深 300 ETF 是当日主要持仓。',
+          summary: applied_overlay ? '本次结算使用风控叠加层。成交仍受模拟盘撮合规则约束。'
+            : '本次结算未应用风控叠加层。账户变动主要来自手续费和撮合滑点。',
+          top_contributors: [], top_detractors: [{ symbol: benchmark, pnl: '-7.140000' }],
+          commission_total: '5.000000', slippage_total: '2.140000', overlay_applied: Boolean(applied_overlay),
+          suggested_prompts: ['比较沪深 300 ETF 的换仓频率对费用和回撤的影响。'],
+          created_at: day + 'T08:05:00Z',
+        };
+        const result = { portfolio_id: account.portfolio_id, as_of_date: day, settled: true, orders, snapshot,
+          applied_overlay, attribution_summary };
         settlements.set(day, result);
         return result;
       });

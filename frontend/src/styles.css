@@ -105,6 +105,14 @@ textarea { @apply w-full resize-y; }
 .pills button[aria-pressed="true"] { color: var(--accent); background: #17322f; border-color: #2a5249; }
 .pills button:disabled { opacity: .45; }
 .prompt-suggestions button { text-align: left; }
+.feature-grid { @apply grid gap-3; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); }
+.feature-grid:not(:empty) { @apply mt-3; }
+.feature-card { @apply grid min-w-0 content-start gap-2 rounded-lg border p-3 text-sm; border-color: var(--border); background: #152236; overflow-wrap: anywhere; }
+.feature-details summary { @apply cursor-pointer font-semibold; }
+.feature-details[open] > summary { @apply mb-3; }
+.source-link { @apply underline; color: var(--accent); }
+.eod-overlay-option { @apply min-h-10; }
+.receipt-overlay { @apply ml-2; }
 .chart-canvas { @apply mt-2 w-full; height: 320px; }
 .chart-canvas.tall { height: 440px; }
 .chart-canvas.short { height: 190px; }
@@ -131,7 +139,7 @@ tr:last-child td { border-bottom: 0; }
 @media (max-width: 650px) {
   .app-shell { @apply block; }
   .sidebar { @apply static h-auto gap-3 px-3 py-3; border-right: 0; border-bottom: 1px solid var(--border); }
-  .sidebar nav { @apply grid-cols-4 gap-1; }
+  .sidebar nav { @apply grid-cols-5 gap-1; }
   .sidebar nav button { @apply justify-center gap-1 px-1 py-2 text-xs whitespace-nowrap; }
   .sidebar nav button span { display: none; }
   .main { @apply py-5; }

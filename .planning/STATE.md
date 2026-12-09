@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 1` 与前端专业图表/财搭子交互升级（`Wave 4.5`）已全部合入 `main`；`Phase 2 (02-alpha-and-wheels)` 静态规格说明书 `docs/specs/0003-alpha-wheels-and-agent-loop.md` 已就绪，待确认合并后执行 `/to-tickets` 拆票派工。
-- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待 `/to-tickets` 建票）
-- **基线版本 / 迁移水位**：`main` 基线含 Migrations `001`–`005`；前端 27/27、后端 65/65 全绿；Phase 2 新迁移号须自 `006+` 串行递增。
+- **当前里程碑**：`Phase 2 (02-alpha-and-wheels)` **全部 3 个 Wave 已完成集中验证并开 PR #10**（待批准合并 `main` 后可启动 Phase 3：美股 Adapter / 沪深300-中证500个股 / 日报推送）。
+- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待合并后归档）
+- **基线版本 / 迁移水位**：含 Migrations `001`–`008`（后端 125/125、前端 40/40、构建与文档 TOC 全绿）；新增 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` Fail-Loud 与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
 

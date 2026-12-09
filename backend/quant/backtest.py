@@ -8,6 +8,7 @@ from ..market.models import MarketError
 from ..market.store import MarketStore
 from .matching import ExecutionTerms, Portfolio, ZERO
 from .sandbox import SandboxRunner
+from .stepper import step_session
 
 
 @dataclass(frozen=True)
@@ -84,26 +85,23 @@ class BasicBacktestEvaluator:
         with self.sandbox.open(inputs.code, inputs.universe) as signal:
             account = Portfolio(cash, inputs.universe, inputs.terms)
             history, curve, trades = [], [], []
-            weights, peak = {}, cash
+            peak = cash
             for index, day in enumerate(market.days):
                 if index >= first_trade_index:
-                    account.start_day(day)
-                    bars = market.execution[day]
-                    trades.extend(account.rebalance(weights, bars))
-                    equity = account.equity(bars, "close")
+                    result = step_session(
+                        account, day, market.execution[day], signal=signal if index else None,
+                        history=history, params=inputs.params,
+                    )
+                    trades.extend(result.orders)
+                    equity = result.snapshot["equity"]
                     peak = max(peak, equity)
                     curve.append({
-                        "trade_date": day.isoformat(), "equity": equity, "cash": account.cash,
+                        **result.snapshot,
                         "benchmark_equity": cash * market.benchmark[day] / benchmark_start,
                         "drawdown": (peak - equity) / peak,
                     })
                 if day != market.days[-1]:
                     history.extend(_signal_rows(market.adjusted[day]))
-                    if index + 1 >= first_trade_index:
-                        weights = signal.weights(
-                            history, {symbol: position.total for symbol, position in account.positions.items()},
-                            inputs.params,
-                        )
             return curve, trades
 
 

@@ -5,7 +5,7 @@ from time import monotonic
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field, StringConstraints, field_validator
@@ -47,12 +47,15 @@ class ResearchService:
         self.workers.submit(self.graph.run, {"run_id": run_id, **fields})
         return run_id
 
-    async def stream(self, run_id, cursor):
+
+def event_stream(page, run_id, cursor):
+    async def frames():
+        next_sequence = cursor
         last_message = monotonic()
         while True:
-            rows, terminal = await run_in_threadpool(self.store.page, run_id, cursor)
+            rows, terminal = await run_in_threadpool(page, run_id, next_sequence)
             for row in rows:
-                cursor = row["sequence"]
+                next_sequence = row["sequence"]
                 yield f'id: {row["id"]}\nevent: {row["event_type"]}\ndata: {row["data_json"]}\n\n'
                 last_message = monotonic()
             if rows:
@@ -63,6 +66,11 @@ class ResearchService:
                 yield ": keep-alive\n\n"
                 last_message = monotonic()
             await asyncio.sleep(0.15)
+
+    return StreamingResponse(
+        frames(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @contextmanager
@@ -84,22 +92,23 @@ def open_research_service(
 
 
 def create_research_router() -> APIRouter:
-    router = APIRouter(prefix="/api/v1/research/runs")
+    router = APIRouter(prefix="/api/v1/research")
 
-    @router.post("", status_code=202)
+    @router.post("/runs", status_code=202)
     def start(payload: ResearchRequest, request: Request):
         run_id = request.app.state.research.start(payload)
         return {"run_id": run_id, "status": "PENDING"}
 
-    @router.get("/{run_id}/stream")
+    @router.get("/runs/{run_id}/stream")
     def stream(
         run_id: str, request: Request, last_event_id: Annotated[str | None, Header()] = None,
     ):
         service = request.app.state.research
         cursor = service.store.cursor(run_id, last_event_id)
-        return StreamingResponse(
-            service.stream(run_id, cursor), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return event_stream(service.store.page, run_id, cursor)
+
+    @router.get("/memory")
+    def memory(request: Request, sota_only: bool = False, limit: int = Query(default=20, ge=1, le=100)):
+        return {"items": request.app.state.research.store.list_memory(sota_only=sota_only, limit=limit)}
 
     return router

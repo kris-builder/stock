@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, Request
@@ -16,7 +16,9 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from .agent.api import create_research_router, open_research_service
+from .agent.evidence import EvidenceProvider
 from .agent.llm import LLMProvider
+from .agent.risk_api import create_risk_router, open_risk_service
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
@@ -25,6 +27,7 @@ from .market.store import MarketStore
 from .paper.api import create_paper_router
 from .paper.service import PaperTradingService
 from .quant.backtest import BacktestEvaluator, EvaluationInput, WalkForwardBacktestEvaluator, load_history
+from .quant.factors import list_factor_catalog
 from .quant.matching import ExecutionTerms
 from .quant.requests import BacktestRequest, PromoteRequest, StrategyRequest, StrategyVersionRequest
 from .quant.sandbox import SubprocessSandbox
@@ -59,6 +62,7 @@ def create_app(
     *,
     backtest_evaluator: BacktestEvaluator | None = None,
     llm_provider: LLMProvider | None = None,
+    evidence_provider: EvidenceProvider | None = None,
     paper_execution_terms: ExecutionTerms = ExecutionTerms(),
 ) -> FastAPI:
     @asynccontextmanager
@@ -85,14 +89,17 @@ def create_app(
                 ),
                 UnitedStatesAdapter(),
             ))
-            with open_research_service(
-                store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider,
-            ) as research:
+            with (
+                open_research_service(store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider) as research,
+                open_risk_service(store, writer, evidence_provider, llm_provider) as risk,
+            ):
                 app.state.research = research
+                app.state.risk = risk
                 yield
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
     app.include_router(create_research_router())
+    app.include_router(create_risk_router())
     app.include_router(create_paper_router())
 
     @app.middleware("http")
@@ -147,6 +154,22 @@ def create_app(
             "bars": request.app.state.store.bars("CN_ETF", symbol, adjust, first, last),
         }
 
+    @app.get("/api/v1/market/anomalies")
+    async def anomalies(
+        request: Request,
+        symbols: str | None = None,
+        as_of_date: str | None = None,
+        portfolio_id: str | None = None,
+    ):
+        from .market.anomalies import scan_anomalies
+
+        target = date_range(as_of_date, as_of_date)[0] if as_of_date is not None else None
+        selected = symbols.split(",") if symbols is not None else None
+        state = request.app.state
+        return await asyncio.get_running_loop().run_in_executor(
+            state.writer, scan_anomalies, state.store, selected, target, portfolio_id,
+        )
+
     @app.post("/api/v1/strategies", status_code=201)
     def create_strategy(payload: StrategyRequest, request: Request):
         return request.app.state.strategies.create(
@@ -198,6 +221,10 @@ def create_app(
                 raise
 
         return await run_in_threadpool(evaluate_and_save)
+
+    @app.get("/api/v1/factors/catalog")
+    def factor_catalog(family: Literal["kbar", "rolling"] | None = None):
+        return {"items": list_factor_catalog(family)}
 
     @app.post("/api/v1/strategies/{strategy_id}/promote")
     def promote(

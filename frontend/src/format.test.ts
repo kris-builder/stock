@@ -162,7 +162,7 @@ describe('workbench summary and research UX', () => {
     expect(html).toContain('T+1 冻结份额');
   });
 
-  it('renders four suggestions informed by the strategy list and keeps the demo starter prompt', async () => {
+  it('renders four suggestions informed by the strategy list and keeps the prefilled prompt', async () => {
     const api = createApi(createDemoTransport());
     const { data: { items } } = await api.strategies();
     const failed = items.find((item) => item.status === 'GATE_FAILED')!;
@@ -172,16 +172,20 @@ describe('workbench summary and research UX', () => {
     expect(suggestions[0]).toContain(failed.name);
     expect(suggestions[1]).toContain('中证 500 ETF');
     expect(buildPromptSuggestions([], true)).not.toEqual(buildPromptSuggestions([], false));
-    const html = renderToStaticMarkup(createElement(Research, { api, strategies, demo: true, onComplete: () => undefined }));
+    const prompt = '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。';
+    const html = renderToStaticMarkup(createElement(Research, {
+      api, strategies, demo: true, prompt, onPromptChange: () => undefined, onComplete: () => undefined,
+    }));
     for (const suggestion of suggestions) expect(html).toContain(suggestion);
-    expect(html).toContain('验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。');
+    expect(html).toContain(prompt);
   });
 
   it('prefills the market date range for live and demo sessions', () => {
     const api = createApi(createDemoTransport());
     const keys = createIdempotencyKeys();
-    const live = renderToStaticMarkup(createElement(Market, { api, keys, demo: false }));
-    const demo = renderToStaticMarkup(createElement(Market, { api, keys, demo: true }));
+    const onResearch = () => undefined;
+    const live = renderToStaticMarkup(createElement(Market, { api, keys, demo: false, onResearch }));
+    const demo = renderToStaticMarkup(createElement(Market, { api, keys, demo: true, onResearch }));
     for (const date of ['2024-01-01', '2025-12-31']) expect(live).toContain('value="' + date + '"');
     for (const date of ['2026-09-01', '2026-09-24']) expect(demo).toContain('value="' + date + '"');
   });
