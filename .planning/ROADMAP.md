@@ -20,8 +20,8 @@
 | Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
 | --- | --- | --- | --- | --- |
 | `Wave 1` | `01-factor-library-and-stepper` / `02-market-anomaly-radar` / `03-research-knowledge-memory` | **三路并行**（目录与迁移零重叠） | `01` 独占 `backend/quant/` + `18006` + `app.py` 因子路由；`02` 独占 `backend/market/` + `18007` + `app.py` 异动路由；`03` 独占 `backend/agent/` + Migration `006` + `18008`（不改 `app.py`） | `verified` |
-| `Wave 2` | `04-multi-expert-risk-debate` / `05-workbench-phase2-ux` | **双路并行**（前后端物理隔离） | `04` 独占 `backend/agent/` 风控/引证 + Migration `007` + `18009`；`05` 独占 `frontend/` + `15173`（严格按 `API_CONTRACT.md` 开发） | `in_progress` |
-| `Wave 3` | `06-paper-stepper-overlay-and-reviews`（模拟盘单步同源、风控叠加与复盘归因） | 串行收官 | 独占 `backend/paper/` + Migration `008` + `18010`，全栈同源与真实行情联调收官 | `pending` |
+| `Wave 2` | `04-multi-expert-risk-debate` / `05-workbench-phase2-ux` | **双路并行**（前后端物理隔离） | `04` 独占 `backend/agent/` 风控/引证 + Migration `007` + `18009`；`05` 独占 `frontend/` + `15173`（严格按 `API_CONTRACT.md` 开发） | `verified` |
+| `Wave 3` | `06-paper-stepper-overlay-and-reviews`（模拟盘单步同源、风控叠加与复盘归因） | 串行收官 | 独占 `backend/paper/` + Migration `008` + `18010`，全栈同源与真实行情联调收官 | `in_progress` |
 
 ### Phase 01 Wave 划分（`01-quant-agent-mvp`，高并发 3-Wave 优化 DAG）
 

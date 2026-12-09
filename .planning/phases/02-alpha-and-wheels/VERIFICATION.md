@@ -13,7 +13,10 @@
 
 ## 2. Wave 2 独立审查与跨切片 DTO 核对记录
 
-- 待 Wave 2 开发完成后写入。
+- **审查对象**：`04-multi-expert-risk-debate`、`05-workbench-phase2-ux`
+- **审查者模型**：`antigravity / gemini-4-hydrogen (thought_level=medium)`（严格只读）
+- **首轮发现与返修**：发现 `05` 前端校验风控 SSE `role` 字段不允许 `null` 导致系统/证据事件断流；接续原前端线程修复为 `role: string | null` 并补齐可空字段与回归用例后，原审查者定向复审 **APPROVED**。
+- **集中门禁**：后端 `119/119`、前端 `40/40`、TypeScript 与生产构建全绿、Migration `007` 双模式通过。
 
 ## 3. Wave 3 独立审查与收官门禁记录
 

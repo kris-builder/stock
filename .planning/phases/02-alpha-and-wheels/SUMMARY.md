@@ -1,7 +1,7 @@
 # Phase 02 SUMMARY — 交付与验证总览
 
 - **所属阶段**：`.planning/phases/02-alpha-and-wheels/`
-- **当前状态**：`Wave 1 已验证并开 PR #8；Wave 2 派工中`
+- **当前状态**：`Wave 2 已验证并开 PR #9；Wave 3 收官派工中`
 
 ## Wave 交付汇总
 
@@ -10,8 +10,8 @@
 | Wave 1 | `01-factor-library-and-stepper` | `verified` | `logs/p2-w1-pytest.log` | 27 个无前视因子 + 沙箱 + `step_session` |
 | Wave 1 | `02-market-anomaly-radar` | `verified` | `logs/p2-w1-pytest.log` | `/api/v1/market/anomalies` |
 | Wave 1 | `03-research-knowledge-memory` | `verified` | `logs/p2-w1-pytest.log` | Migration `006` + SOTA 记忆注入 |
-| Wave 2 | `04-multi-expert-risk-debate` | `pending` | — | — |
-| Wave 2 | `05-workbench-phase2-ux` | `pending` | — | — |
+| Wave 2 | `04-multi-expert-risk-debate` | `verified` | `logs/p2-w2-pytest.log` | Migration `007` + 四专家风控 + 强制引证 |
+| Wave 2 | `05-workbench-phase2-ux` | `verified` | `logs/p2-w2-fe-test.log` | 异动联动/因子/记忆/风控/复盘工作台 |
 | Wave 3 | `06-paper-stepper-overlay-and-reviews` | `pending` | — | — |
 
 ## 偏差登记与知识晋升（Deviations & Promotion）
