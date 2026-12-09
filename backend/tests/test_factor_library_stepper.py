@@ -102,6 +102,17 @@ def test_factor_imports_drive_next_day_backtest(tmp_path):
         assert (fill["trade_date"], fill["side"], fill["status"]) == (str(DAYS[-1]), "BUY", "FILLED")
 
 
+@pytest.mark.parametrize("code", [
+    "from quant_factors import FACTOR_CATALOG\n" + SIGNATURE + "    return {}\n",
+    "import quant_factors\n" + SIGNATURE + "    catalog = quant_factors.FACTOR_CATALOG\n    return {}\n",
+])
+def test_sandbox_rejects_unexported_factor_catalog(tmp_path, code):
+    source = Source()
+    with TestClient(create_app(tmp_path, source, source)) as client:
+        sync(client)
+        error(backtest(client, strategy(client, code)), 400, "SANDBOX_VIOLATION")
+
+
 def test_step_session_accepts_weights_or_prior_history_signal():
     second = "510500.SH"
     account = Portfolio(Decimal("10000"), [SYMBOL, second], ExecutionTerms(slippage_bps=0))

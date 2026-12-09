@@ -42,6 +42,11 @@ _INFINITIES = [np.inf, -np.inf]
 
 
 def list_factor_catalog(family: str | None = None) -> list[dict]:
+    """List metadata with warmup lengths for the raw factor values.
+
+    Standardization also needs at least two finite factor observations and
+    nonzero variance to produce a defined Z-score.
+    """
     return [item.copy() for item in FACTOR_CATALOG if family is None or item["family"] == family]
 
 
