@@ -1,5 +1,6 @@
 import type { Transport } from './api';
 import type {
+  CreateMLModelRequest, MLModelDetail, MLModelSummary, MLPromoteResponse,
   AnomaliesResponse, AttributionReview, EvidenceRecord, FactorCatalogItem, LatestOverlayResponse,
   ResearchMemoryItem, RiskDebateEvent, RiskDebateRequest, RiskDebateRun, RiskOverlay,
   BacktestReport, Bar, Dashboard, EodResponse, Metrics, ResearchEvent, ResearchRequest, StrategyDetail, TradeRecord,
@@ -231,6 +232,51 @@ function demoDebate(debate_id: string, { symbols, as_of_date }: RiskDebateReques
   return { overlay, evidence, events, completed: false };
 }
 
+const demoMlRequest: CreateMLModelRequest = {
+  name: '宽基 ETF 岭回归', model_type: 'ridge', universe: etfs.map(([symbol]) => symbol),
+  start_date: '2024-01-02', end_date: dates[17],
+};
+
+function demoMlModel(model_id: string, request: CreateMLModelRequest): MLModelDetail {
+  const { name, model_type, universe, start_date, end_date, benchmark_symbol = benchmark, ...options } = request;
+  const ridge = model_type === 'ridge';
+  return {
+    model_id, name, model_type, universe, start_date, end_date, benchmark_symbol,
+    status: 'TRAINED', strategy_id: null, version_id: null, created_at: createdAt,
+    config: {
+      horizon_days: 5, retrain_every_days: 20, window_mode: 'expanding', train_window_days: 120,
+      top_k: 2, max_weight: '0.40', initial_cash: '100000.00',
+      commission_rate: '0.0003', min_commission: '5.00', slippage_bps: 5, ...options,
+      min_score: String(options.min_score ?? '0.0'),
+      hyperparams: {
+        ...(ridge ? { alpha: 1 } : { n_estimators: 60, learning_rate: 0.05, max_depth: 3, num_leaves: 7, min_child_samples: 10 }),
+        ...options.hyperparams,
+      },
+    },
+    oos_summary: { total_return: '0.10846', annualized_return: '0.1290', sharpe_ratio: '1.18', max_drawdown: '0.0115' },
+    diagnostics: {
+      oos_ic_mean: ridge ? '0.0842' : null, oos_rank_ic_mean: ridge ? '0.1050' : null,
+      oos_icir: ridge ? '0.42' : null, oos_rank_icir: ridge ? '0.51' : null,
+      is_ic_mean: '0.1820', ic_decay: ridge ? '0.0978' : null, valid_ic_days: ridge ? dates.length : 0, refit_count: 1,
+      top_features: [
+        { feature_name: 'ROC_20', label: '20 日区间动量收益率', importance: '0.1850' },
+        { feature_name: 'STD_20', label: '20 日收益波动率', importance: '0.1470' },
+      ],
+    },
+    equity_curve: report.equity_curve.map((point, index) => ({ ...point, cash: index === 0 ? '100000.00' : '60000.00' })),
+    refit_audit: [{ signal_date: '2026-08-31', train_start_date: '2024-01-02', train_end_date: '2026-08-24',
+      max_label_date: '2026-08-31', train_samples: 575 }],
+    gate: null,
+  };
+}
+
+function mlSummary(model: MLModelDetail): MLModelSummary {
+  const { model_id, name, model_type, status, universe, start_date, end_date, oos_summary, strategy_id, version_id, created_at } = model;
+  const { oos_rank_ic_mean, oos_rank_icir } = model.diagnostics;
+  return { model_id, name, model_type, status, universe, start_date, end_date, oos_summary, oos_rank_ic_mean,
+    oos_rank_icir, strategy_id, version_id, created_at };
+}
+
 export function createDemoTransport(): Transport {
   const rejected: BacktestReport = {
     ...report, report_id: 'demo-gate-failed', strategy_id: 'demo-reversal', version_id: 'demo-reversal-v1',
@@ -245,12 +291,26 @@ export function createDemoTransport(): Transport {
     versions: [{ version_id: item.version_id, version_no: 1, code: '', params: { lookback: 20 }, created_at: createdAt }],
     latest_report: item,
   }));
-  let dashboard: Dashboard | null = null;
-  let lastTradeDate: string | null = null;
+  const models = new Map([
+    ['demo-ml-ridge', demoMlModel('demo-ml-ridge', demoMlRequest)],
+    ['demo-ml-lightgbm', demoMlModel('demo-ml-lightgbm', {
+      ...demoMlRequest, name: '行业轮动 LightGBM', model_type: 'lightgbm', window_mode: 'rolling',
+    })],
+  ]);
+  const accounts = new Map<string, {
+    dashboard: Dashboard; name: string; lastTradeDate: string | null; settlements: Map<string, EodResponse>;
+  }>();
+
+  function openAccount(portfolio_id: string, strategy_id: string, version_id: string, cash: string, name: string) {
+    accounts.set(portfolio_id, {
+      name, lastTradeDate: null, settlements: new Map(),
+      dashboard: { portfolio_id, strategy_id, version_id, status: 'PAPER_ACTIVE', cash, total_equity: cash,
+        total_return: '0.0000', max_drawdown: '0.0000', positions: [], nav_curve: [], monthly_returns: [], orders: [] },
+    });
+  }
   let nextId = 0;
   const runs = new Map<string, number>();
   const debates = new Map<string, ReturnType<typeof demoDebate>>();
-  const settlements = new Map<string, EodResponse>();
   const receipts = new Map<string, { signature: string; data: unknown }>();
 
   return async (input, init) => {
@@ -273,6 +333,59 @@ export function createDemoTransport(): Transport {
       if (data instanceof Response) return data;
       receipts.set(key, { signature, data });
       return respond(data, status);
+    }
+
+    if (path === '/ml/models') {
+      if (method === 'GET') return respond({ items: [...models.values()].map(mlSummary).reverse() });
+      if (method === 'POST') return write(() => {
+        const request: CreateMLModelRequest = body;
+        if (!request.name?.trim() || !['ridge', 'lightgbm'].includes(request.model_type)
+          || !Array.isArray(request.universe) || new Set(request.universe).size < 3
+          || new Set(request.universe).size !== request.universe.length
+          || !request.start_date || !request.end_date || request.start_date >= request.end_date) {
+          return fail(422, 'VALIDATION_ERROR', '请填写有效的模型名称、类型、日期范围和至少 3 只不同的 ETF');
+        }
+        if (request.start_date > demoMlRequest.start_date || request.end_date < demoMlRequest.end_date) {
+          return fail(422, 'INSUFFICIENT_MARKET_DATA',
+            '演示训练需要覆盖 2024-01-02 至 2026-09-24 的固定样本区间。');
+        }
+        const modelId = 'demo-ml-' + requestId;
+        const model = demoMlModel(modelId, { ...request, name: request.name.trim() });
+        models.set(modelId, model);
+        return model;
+      }, 201);
+    }
+    const mlRoute = /^\/ml\/models\/([^/]+)(?:\/(evaluate|promote))?$/.exec(path);
+    if (mlRoute) {
+      const id = decodeURIComponent(mlRoute[1]);
+      const model = models.get(id);
+      if (!model) return fail(404, 'ML_MODEL_NOT_FOUND', '模型不存在');
+      if (!mlRoute[2] && method === 'GET') return respond(model);
+      if (mlRoute[2] === 'evaluate' && method === 'POST') {
+        if (model.status === 'PAPER_ACTIVE') return fail(409, 'ALREADY_ACTIVE', '模型已晋升模拟盘');
+        const passed = model.diagnostics.oos_rank_ic_mean !== null;
+        const result: MLModelDetail = { ...model, status: passed ? 'VERIFIED' : 'GATE_FAILED', gate: {
+          passed, reasons: passed ? [] : ['有效截面不足，无法验证样本外预测质量。'],
+          robustness: { variants: [{ param: 'retrain_every_days', factor: '0.9', value: '18',
+            sharpe_ratio: '1.12', total_return: '0.0960', passed }] },
+        } };
+        models.set(id, result);
+        return respond(result);
+      }
+      if (mlRoute[2] === 'promote' && method === 'POST') return write(() => {
+        if (model.status === 'PAPER_ACTIVE') return fail(409, 'ALREADY_ACTIVE', '模型已晋升模拟盘');
+        if (model.status !== 'VERIFIED') return fail(422, 'GATE_NOT_PASSED', '模型未通过稳健性门禁', model.gate?.reasons);
+        if (typeof body.initial_cash !== 'string' || !Number.isFinite(Number(body.initial_cash)) || Number(body.initial_cash) <= 0) {
+          return fail(422, 'VALIDATION_ERROR', '初始资金必须大于 0');
+        }
+        const result: MLPromoteResponse = {
+          portfolio_id: id + '-paper', strategy_id: id + '-strategy', version_id: id + '-v1', model_id: id, status: 'PAPER_ACTIVE',
+        };
+        const { strategy_id, version_id, status, portfolio_id } = result;
+        openAccount(portfolio_id, strategy_id, version_id, body.initial_cash, model.name);
+        models.set(id, { ...model, strategy_id, version_id, status });
+        return result;
+      });
     }
 
     const query = url.searchParams;
@@ -395,34 +508,32 @@ export function createDemoTransport(): Transport {
         return respond(result);
       }
       return write(() => {
-        if (dashboard?.strategy_id === strategy.strategy_id) return fail(409, 'ALREADY_ACTIVE', '策略已上架');
+        if (accounts.get('demo-paper')?.dashboard.strategy_id === strategy.strategy_id) return fail(409, 'ALREADY_ACTIVE', '策略已上架');
         const candidate = strategy.latest_report;
         if (strategy.status !== 'VERIFIED' || candidate?.version_id !== body.version_id || !candidate?.gate?.passed) {
           return fail(409, 'GATE_NOT_PASSED', '策略未通过晋升门禁', candidate?.gate?.reasons ?? []);
         }
         strategy.status = 'PAPER_ACTIVE';
-        dashboard = {
-          portfolio_id: 'demo-paper', strategy_id: strategy.strategy_id, version_id: body.version_id,
-          status: 'PAPER_ACTIVE', cash: body.initial_cash, total_equity: body.initial_cash, total_return: '0.0000',
-          max_drawdown: '0.0000', positions: [], nav_curve: [], monthly_returns: [], orders: [],
-        };
-        return { portfolio_id: dashboard.portfolio_id, strategy_id: strategy.strategy_id, version_id: body.version_id,
+        openAccount('demo-paper', strategy.strategy_id, body.version_id, body.initial_cash, strategy.name);
+        return { portfolio_id: 'demo-paper', strategy_id: strategy.strategy_id, version_id: body.version_id,
           status: 'PAPER_ACTIVE', initial_cash: body.initial_cash, created_at: createdAt };
       });
     }
     if (path === '/paper/portfolios') return respond({
-      items: dashboard ? [{
+      items: [...accounts.values()].map(({ dashboard, name, lastTradeDate }) => ({
         portfolio_id: dashboard.portfolio_id, strategy_id: dashboard.strategy_id, version_id: dashboard.version_id,
         status: dashboard.status, cash: dashboard.cash, total_equity: dashboard.total_equity,
         total_return: dashboard.total_return, max_drawdown: dashboard.max_drawdown, last_trade_date: lastTradeDate,
-        strategy_name: strategies.find((strategy) => strategy.strategy_id === dashboard?.strategy_id)?.name,
-      }] : [],
+        strategy_name: name,
+      })),
     });
     const paperRoute = /^\/paper\/portfolios\/([^/]+)\/(dashboard|run-eod|reviews)$/.exec(path);
     if (paperRoute) {
-      if (!dashboard || decodeURIComponent(paperRoute[1]) !== dashboard.portfolio_id) {
+      const paper = accounts.get(decodeURIComponent(paperRoute[1]));
+      if (!paper) {
         return fail(404, 'PORTFOLIO_NOT_FOUND', '模拟账户不存在');
       }
+      const { dashboard, settlements, lastTradeDate } = paper;
       if (paperRoute[2] === 'dashboard') return respond(dashboard);
       if (paperRoute[2] === 'reviews') return respond({
         items: [...settlements.values()].flatMap(({ attribution_summary }) => attribution_summary ? [attribution_summary] : [])
@@ -435,10 +546,10 @@ export function createDemoTransport(): Transport {
         if (existing) return existing;
         if (!dates.some((date) => date === day)) return fail(409, 'NOT_TRADING_DAY', '演示交易日限于行情样本中的日期');
         const orders = trades.slice(0, 2).map((trade) => ({ ...trade, order_id: trade.order_id + '-' + day, trade_date: day }));
-        lastTradeDate = !lastTradeDate || day > lastTradeDate ? day : lastTradeDate;
+        paper.lastTradeDate = !lastTradeDate || day > lastTradeDate ? day : lastTradeDate;
         const snapshot = { trade_date: day, cash: '95689.81', market_value: '4285.00',
           total_equity: '99974.81', drawdown: '-0.0003', benchmark_equity: '100120.00' };
-        dashboard = { ...account, cash: snapshot.cash, total_equity: snapshot.total_equity, total_return: '-0.0003',
+        paper.dashboard = { ...account, cash: snapshot.cash, total_equity: snapshot.total_equity, total_return: '-0.0003',
           max_drawdown: snapshot.drawdown, orders: [...account.orders, ...orders], monthly_returns: [{ year: 2026, month: 9, return_pct: '-0.0003' }],
           positions: [{ symbol: benchmark, total_qty: 1000, available_qty: 0, frozen_qty: 1000, avg_cost: '4.285',
             last_price: '4.285', market_value: snapshot.market_value, unrealized_pnl: '0.00' }],
