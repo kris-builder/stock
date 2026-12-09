@@ -22,6 +22,8 @@ from .market.models import Adjustment, MarketError
 from .market.service import MarketService
 from .market.sources import AKShareSource, BaostockSource
 from .market.store import MarketStore
+from .paper.api import create_paper_router
+from .paper.service import PaperTradingService
 from .quant.backtest import BacktestEvaluator, EvaluationInput, WalkForwardBacktestEvaluator, load_history
 from .quant.matching import ExecutionTerms
 from .quant.requests import BacktestRequest, PromoteRequest, StrategyRequest, StrategyVersionRequest
@@ -57,6 +59,7 @@ def create_app(
     *,
     backtest_evaluator: BacktestEvaluator | None = None,
     llm_provider: LLMProvider | None = None,
+    paper_execution_terms: ExecutionTerms = ExecutionTerms(),
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -69,6 +72,9 @@ def create_app(
             app.state.writer = writer
             app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
             sandbox = SubprocessSandbox()
+            app.state.paper = await run_in_threadpool(
+                PaperTradingService, store, writer, sandbox, paper_execution_terms,
+            )
             app.state.backtest = (
                 backtest_evaluator if backtest_evaluator is not None else WalkForwardBacktestEvaluator(sandbox)
             )
@@ -87,6 +93,7 @@ def create_app(
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
     app.include_router(create_research_router())
+    app.include_router(create_paper_router())
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
