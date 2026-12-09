@@ -21,11 +21,11 @@
 
 | 模块 | 职责边界 | 依赖方向 | 对应 Spec |
 | --- | --- | --- | --- |
-| `market` | `MarketAdapter` 抽象（A股 ETF 实现 + 美股契约）、AKShare+Baostock 校验同步、数据质量门禁与 DuckDB 查询 | 不依赖 Agent 或表现层 | `docs/specs/0002-quant-agent-mvp.md` |
-| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、`SandboxRunner` 受控信号沙箱 | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md` |
-| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理 | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md` |
-| `agent` | LangGraph 极薄状态机、OpenAI 兼容多模型路由、试错计数/Token/成本统计、反思闭环 | 调用 `market`、`quant` 与 `paper` 工具 | `docs/specs/0002-quant-agent-mvp.md` |
-| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/买卖点/水下回撤/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md` |
+| `market` | `MarketAdapter` 抽象（A股 ETF 实现 + 美股契约）、AKShare+Baostock 校验同步、数据质量门禁与 DuckDB 查询、量价异动扫描 | 不依赖 Agent 或表现层 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、无量纲安全因子库、统一单步引擎、`SandboxRunner` | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理（支持 `RiskOverlay` 缩放与归因复盘） | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `agent` | LangGraph 极薄状态机、跨运行假设记忆池、多专家风控辩论与 `EvidenceStore`、OpenAI 兼容多模型路由、Token/成本统计 | 调用 `market`、`quant` 与 `paper` 工具 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/因子与风控面板/异动归因/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
 
 ## 事务与并发边界
 

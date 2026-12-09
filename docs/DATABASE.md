@@ -7,8 +7,8 @@
 - 通用建表与类型约定：L13–L18
 - 迁移文件与版本控制：L19–L24
 - 幂等与审计表约定：L25–L29
-- 核心表目录：L30–L44
-- 并发与索引验证要求：L45–L48
+- 核心表目录：L30–L49
+- 并发与索引验证要求：L50–L53
 
 ## 通用建表与类型约定
 
@@ -41,6 +41,11 @@
 | `paper_order` / `paper_fill`（SQLite） | 模拟盘委托单（含拒单原因）与成交明细 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
 | `paper_nav_snapshot`（SQLite） | 模拟盘每日净值、回撤与基准对比快照 | `UNIQUE(portfolio_id, trade_date)` | `paper` |
 | `operation_receipt`（SQLite） | 写操作幂等占位与重放 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
+| `research_memory`（SQLite，Phase 2 规划） | 跨运行策略假设、可复用认知与 SOTA 评价向量 | `PRIMARY KEY(id)`, `INDEX(is_sota, created_at)` | `agent` |
+| `evidence_record`（SQLite，Phase 2 规划） | 多专家检索到的外部资讯/公告证据快照 | `PRIMARY KEY(id)`, `INDEX(published_at)` | `agent` |
+| `risk_debate`（SQLite，Phase 2 规划） | 多专家风控辩论会话与 Token 成本记录 | `PRIMARY KEY(id)`, `INDEX(as_of_date)` | `agent` |
+| `risk_overlay`（SQLite，Phase 2 规划） | 结构化风控缩放因子与强制绑定的 `evidence_ids` | `PRIMARY KEY(id)`, `INDEX(expires_at)` | `quant` / `agent` |
+| `attribution_review`（SQLite，Phase 2 规划） | 模拟盘日终与回测的自然语言归因复盘摘要 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
 
 ## 并发与索引验证要求
 

@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 1 (01-quant-agent-mvp)` 已合入 `main` 并归档至 `.archive/phases/01-quant-agent-mvp/`；待启动 `Phase 2`（Qlib 因子库 + RD-Agent 记忆池 + TradingAgents 风控辩论 + 实盘验证）。
-- **活跃阶段目录**：待启动 `.planning/phases/02-alpha-and-wheels/`
-- **基线版本 / 迁移水位**：`main` 基线含 Migrations `001`–`005`（DuckDB 行情仓 + SQLite WAL 账本/Checkpoint）与 `frontend/` 完整量化工作台（后端 65/65、前端 12/12 全绿）。
+- **当前里程碑**：`Phase 1` 与前端专业图表/财搭子交互升级（`Wave 4.5`）已全部合入 `main`；`Phase 2 (02-alpha-and-wheels)` 静态规格说明书 `docs/specs/0003-alpha-wheels-and-agent-loop.md` 已就绪，待确认合并后执行 `/to-tickets` 拆票派工。
+- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待 `/to-tickets` 建票）
+- **基线版本 / 迁移水位**：`main` 基线含 Migrations `001`–`005`；前端 27/27、后端 65/65 全绿；Phase 2 新迁移号须自 `006+` 串行递增。
 
 ## 已生效的长期决策与隐性约束
 
