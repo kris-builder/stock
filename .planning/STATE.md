@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` Wave 1 与 Wave 2 全部完成独立审查、全量回归与真实 5 只 ETF Smoke 门禁，Phase 3 验收收官待合并。
+- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` 已合入 `main` 并归档至 `.archive/phases/03-rolling-ml-alpha/`；主协调者执行“A+B 融合投资人决策卡”汇报规范，Phase 4 待立项。
 - **基线版本 / 迁移水位**：Migrations `001`–`009`（新增 `ml_model_run`），后端 165/165、前端 46/46。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
