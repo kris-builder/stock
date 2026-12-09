@@ -1,4 +1,5 @@
 import json
+import logging
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
@@ -8,8 +9,10 @@ from pathlib import Path
 from ..market.models import MarketError
 from ..quant.strategy_store import new_id
 from .llm import Completion
+from .memory import format_memory_context, list_memory, persist_memory
 
 
+LOGGER = logging.getLogger(__name__)
 TERMINAL = {"run_completed": "COMPLETED", "run_failed": "FAILED"}
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
@@ -21,9 +24,10 @@ def utc_now() -> str:
 class ResearchStore:
     def __init__(self, ledger: Path):
         self.ledger = ledger
-        migration = Path(__file__).resolve().parents[1] / "migrations" / "005_research_run.sqlite.sql"
+        migrations = Path(__file__).resolve().parents[1] / "migrations"
         with self._db() as db:
-            db.executescript(migration.read_text("utf-8"))
+            for filename in ("005_research_run.sqlite.sql", "006_research_memory.sqlite.sql"):
+                db.executescript((migrations / filename).read_text("utf-8"))
 
     @contextmanager
     def _db(self, *, write=False):
@@ -61,15 +65,18 @@ class ResearchStore:
                  format(cost, "f"), utc_now(), run_id),
             )
 
-    def emit(self, run_id, event_type, node, iteration, summary, payload=None):
+    def emit(self, run_id, event_type, node, iteration, summary, payload=None, *, notes=None):
         with self._db(write=True) as db:
             run = db.execute("SELECT * FROM research_run WHERE id = ?", (run_id,)).fetchone()
             if run["status"] in TERMINAL.values():
                 return
             now, event_id = utc_now(), new_id()
+            payload = payload if payload is not None else {}
+            if event_type in TERMINAL:
+                persist_memory(db, run, event_type == "run_completed", iteration, summary, payload, notes or {}, now)
             data = {
                 "event_id": event_id, "run_id": run_id, "node": node, "iteration": iteration,
-                "timestamp": now, "summary": summary, "payload": payload if payload is not None else {},
+                "timestamp": now, "summary": summary, "payload": payload,
                 "token_usage": {field: run[field] for field in TOKEN_FIELDS},
                 "estimated_cost_usd": run["estimated_cost_usd"],
             }
@@ -81,6 +88,21 @@ class ResearchStore:
                 "UPDATE research_run SET status = ?, updated_at = ? WHERE id = ?",
                 (TERMINAL.get(event_type, run["status"]), now, run_id),
             )
+
+    def list_memory(self, *, sota_only=False, limit=20):
+        with self._db() as db:
+            return list_memory(db, sota_only, limit)
+
+    def build_memory_context(self, max_items=5, max_chars=1800, *, universe=None) -> str:
+        if max_items <= 0 or max_chars <= 0:
+            return ""
+        with self._db() as db:
+            sota = list_memory(db, True, 1)
+            recent = list_memory(db, False, max_items, universe=universe)
+        baseline = sota[0] if sota else None
+        if baseline:
+            recent = [item for item in recent if item["memory_id"] != baseline["memory_id"]][:max_items - 1]
+        return format_memory_context(recent, baseline, max_chars) if recent or baseline else ""
 
     def cursor(self, run_id, last_event_id):
         with self._db() as db:
@@ -111,8 +133,20 @@ class ResearchStore:
                 (run_id,),
             ).fetchone()
         last = json.loads(row[0]) if row else {}
-        self.emit(run_id, "run_failed", last.get("node", "Strategist"), last.get("iteration", 1),
-                  summary, {"code": code})
+        self.finish(run_id, "run_failed", last.get("node", "Strategist"), last.get("iteration", 1),
+                    summary, {"code": code})
+
+    def finish(self, run_id, event_type, node, iteration, summary, payload, *, notes=None):
+        for attempt in range(2):
+            try:
+                self.emit(run_id, event_type, node, iteration, summary, payload, notes=notes)
+                return
+            except sqlite3.Error as error:
+                primary_code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+                if attempt == 0 and primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    continue
+                LOGGER.exception("Could not commit the research outcome and memory for run %s", run_id)
+                raise
 
     def fail_interrupted_runs(self):
         with self._db() as db:
