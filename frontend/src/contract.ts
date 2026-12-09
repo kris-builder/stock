@@ -14,7 +14,7 @@ export type ErrorCode =
   | 'SANDBOX_VIOLATION' | 'SANDBOX_TIMEOUT' | 'INSUFFICIENT_MARKET_DATA'
   | 'GATE_NOT_PASSED' | 'ALREADY_ACTIVE' | 'VALIDATION_ERROR'
   | 'PORTFOLIO_NOT_FOUND' | 'NOT_TRADING_DAY'
-  | 'EVIDENCE_REQUIRED' | 'INVALID_RISK_OVERLAY' | 'EVIDENCE_SOURCE_ERROR' | 'DEBATE_NOT_FOUND';
+  | 'EVIDENCE_REQUIRED' | 'INVALID_RISK_OVERLAY' | 'EVIDENCE_SOURCE_ERROR' | 'DEBATE_NOT_FOUND' | 'ML_MODEL_NOT_FOUND';
 
 export interface ErrorBody {
   code: string;
@@ -395,4 +395,113 @@ export interface AttributionReview {
   overlay_applied: boolean;
   suggested_prompts: string[];
   created_at: string;
+}
+
+export type MLModelType = 'ridge' | 'lightgbm';
+export type MLWindowMode = 'expanding' | 'rolling';
+export type MLModelStatus = 'TRAINED' | 'VERIFIED' | 'GATE_FAILED' | 'PAPER_ACTIVE';
+
+interface MLConfig {
+  horizon_days: number;
+  retrain_every_days: number;
+  window_mode: MLWindowMode;
+  train_window_days: number;
+  top_k: number;
+  max_weight: Decimal;
+  min_score: Decimal;
+  initial_cash: Decimal;
+  commission_rate: Decimal;
+  min_commission: Decimal;
+  slippage_bps: number;
+  hyperparams: Record<string, number>;
+}
+
+export interface CreateMLModelRequest extends DateRange, Partial<Omit<MLConfig, 'min_score'>> {
+  name: string;
+  model_type: MLModelType;
+  universe: string[];
+  benchmark_symbol?: string;
+  min_score?: Decimal | number;
+}
+
+export interface MLTopFeature {
+  feature_name: string;
+  label: string;
+  importance: Decimal;
+}
+
+export interface MLDiagnostics {
+  oos_ic_mean: Decimal | null;
+  oos_rank_ic_mean: Decimal | null;
+  oos_icir: Decimal | null;
+  oos_rank_icir: Decimal | null;
+  is_ic_mean: Decimal | null;
+  ic_decay: Decimal | null;
+  valid_ic_days: number;
+  refit_count: number;
+  top_features: MLTopFeature[];
+}
+
+export interface MLOosSummary {
+  total_return: Decimal;
+  annualized_return: Decimal;
+  sharpe_ratio: Decimal;
+  max_drawdown: Decimal;
+}
+
+export interface MLRefitAuditItem {
+  signal_date: string;
+  train_start_date: string;
+  train_end_date: string;
+  max_label_date: string;
+  train_samples: number;
+}
+
+export interface MLGateReport {
+  passed: boolean;
+  reasons: string[];
+  robustness: {
+    variants: Array<{
+      param: string;
+      factor: Decimal;
+      value: Decimal;
+      sharpe_ratio: Decimal;
+      total_return: Decimal;
+      passed: boolean;
+    }>;
+  };
+}
+
+interface MLModelIdentity extends DateRange {
+  model_id: string;
+  name: string;
+  model_type: MLModelType;
+  status: MLModelStatus;
+  strategy_id: string | null;
+  version_id: string | null;
+  universe: string[];
+  oos_summary: MLOosSummary;
+  created_at: string;
+}
+
+export interface MLModelDetail extends MLModelIdentity {
+  benchmark_symbol: string;
+  config: MLConfig;
+  diagnostics: MLDiagnostics;
+  equity_curve: Array<NavPoint & { cash: Decimal }>;
+  refit_audit: MLRefitAuditItem[];
+  gate: MLGateReport | null;
+}
+
+export interface MLModelSummary extends MLModelIdentity {
+  oos_rank_ic_mean: Decimal | null;
+  oos_rank_icir: Decimal | null;
+}
+
+export interface MLPromoteResponse {
+  portfolio_id: string;
+  strategy_id: string;
+  version_id: string;
+  model_id: string;
+  status: 'PAPER_ACTIVE';
 }

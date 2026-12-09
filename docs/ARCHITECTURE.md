@@ -13,7 +13,7 @@
 ## 系统边界与技术栈
 
 - **服务形态**：单体模块化后端（FastAPI）+ 专业量化 Web 工作台（Vite + React SPA），面向个人本地部署
-- **核心运行时与框架**：Python 3.11+（FastAPI + LangGraph 极薄编排 + pandas/numpy）+ TypeScript（Vite + React + TradingView Lightweight Charts）
+- **核心运行时与框架**：Python 3.11+（FastAPI + LangGraph 极薄编排 + pandas/numpy + scikit-learn/lightgbm）+ TypeScript（Vite + React + TradingView Lightweight Charts）
 - **持久化与中间件**：DuckDB（列式日线行情与因子数仓，收敛为单一写入口避免锁冲突）+ SQLite WAL（策略、回测、模拟盘账本与 LangGraph Checkpoint）
 - **部署与工作树隔离**：每个并行开发工作树使用独立端口、独立本地数据目录（DuckDB/SQLite）与独立环境变量，互不污染。
 
@@ -22,10 +22,10 @@
 | 模块 | 职责边界 | 依赖方向 | 对应 Spec |
 | --- | --- | --- | --- |
 | `market` | `MarketAdapter` 抽象（A股 ETF 实现 + 美股契约）、AKShare+Baostock 校验同步、数据质量门禁与 DuckDB 查询、量价异动扫描 | 不依赖 Agent 或表现层 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
-| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、无量纲安全因子库、统一单步引擎、`SandboxRunner` | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
-| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理（支持 `RiskOverlay` 缩放与归因复盘） | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `quant` | 确定性回测/风控引擎（T+1/涨跌停/费用滑点/Walk-Forward/参数稳健性）、无量纲安全因子库、滚动机器学习多因子引擎、统一单步引擎、`SandboxRunner` | 仅依赖 `market` 只读快照 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
+| `paper` | 纯自动模拟盘账户、订单/成交/净值账本、幂等日终批处理（支持 `RiskOverlay` 缩放、ML 因果重训与归因复盘） | 调用 `market` 与 `quant` 信号/撮合 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
 | `agent` | LangGraph 极薄状态机、跨运行假设记忆池、多专家风控辩论与 `EvidenceStore`、OpenAI 兼容多模型路由、Token/成本统计 | 调用 `market`、`quant` 与 `paper` 工具 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
-| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/因子与风控面板/异动归因/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md` |
+| `api / web` | FastAPI HTTP+SSE 路由校验、Vite+React 专业量化图表/滚动 ML 模型工作台/风控面板/异动归因/Agent 轨迹工作台 | 调用下层领域服务，不含资金计算 | `docs/specs/0002-quant-agent-mvp.md`、`docs/specs/0003-alpha-wheels-and-agent-loop.md`、`docs/specs/0004-rolling-ml-alpha-engine.md` |
 
 ## 事务与并发边界
 

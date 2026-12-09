@@ -148,3 +148,11 @@ tr:last-child td { border-bottom: 0; }
   .chart-canvas { height: 250px; }
   .chart-canvas.tall { height: 320px; }
 }
+
+.ml-fields { @apply grid gap-3; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
+.ml-features { @apply grid gap-4; }
+.ml-features li { @apply grid items-baseline gap-x-3 gap-y-2 text-sm; grid-template-columns: minmax(0, 1fr) auto; }
+.ml-feature-track { @apply col-span-2 h-2 overflow-hidden rounded-full; background: #223249; }
+.ml-feature-track > div { @apply h-full rounded-full; background: var(--accent); }
+.tag[data-status="VERIFIED"], .tag[data-status="PAPER_ACTIVE"] { color: #a4ebd6; background: #204740; }
+.tag[data-status="GATE_FAILED"] { color: #ffc0ca; background: #362234; }

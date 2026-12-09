@@ -1,5 +1,6 @@
 import { researchEvents, riskDebateEvents } from './contract';
 import type {
+  CreateMLModelRequest, MLModelDetail, MLModelSummary, MLPromoteResponse,
   AnomaliesResponse, AttributionReview, FactorCatalogItem, LatestOverlayResponse, ResearchMemoryItem,
   RiskDebateEvent, RiskDebateRequest, RiskDebateRun,
   BacktestReport, BacktestRequest, BarsQuery, BarsResponse, CreatedStrategy, CreatedVersion,
@@ -77,6 +78,7 @@ export function createApi(transport: Transport = (path, init) => fetch(path, ini
   }
 
   const strategyPath = (id: string) => '/strategies/' + encodeURIComponent(id);
+  const mlPath = (id: string) => '/ml/models/' + encodeURIComponent(id);
   const paperPath = (id: string) => '/paper/portfolios/' + encodeURIComponent(id);
   return {
     sync: (body: MarketSyncRequest, key: string) => post<MarketSyncResponse>('/market/sync', body, key),
@@ -105,6 +107,12 @@ export function createApi(transport: Transport = (path, init) => fetch(path, ini
           (data): data is RiskDebateEvent['data'] => isRiskData(data) && data.debate_id === debateId, onEvent, '风控'), '风控', signal),
     latestRiskOverlay: (params?: { symbol?: string; as_of_date?: string }) =>
       json<LatestOverlayResponse>(withQuery('/risk/overlays/latest', params)),
+    mlModels: () => json<{ items: MLModelSummary[] }>('/ml/models'),
+    mlModel: (id: string) => json<MLModelDetail>(mlPath(id)),
+    trainMlModel: (body: CreateMLModelRequest, key: string) => post<MLModelDetail>('/ml/models', body, key),
+    evaluateMlModel: (id: string) => post<MLModelDetail>(mlPath(id) + '/evaluate', {}),
+    promoteMlModel: (id: string, body: { initial_cash: string }, key: string) =>
+      post<MLPromoteResponse>(mlPath(id) + '/promote', body, key),
     portfolios: () => json<{ items: PortfolioItem[] }>('/paper/portfolios'),
     dashboard: (id: string) => json<Dashboard>(paperPath(id) + '/dashboard'),
     runEod: (id: string, body: EodRequest, key: string) => post<EodResponse>(paperPath(id) + '/run-eod', body, key),

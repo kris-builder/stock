@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApi, createIdempotencyKeys } from './api';
 import type { AttributionReview, LatestOverlayResponse } from './contract';
 import { createDemoTransport } from './demo';
 import { Diagnostics } from './diagnostics';
+import { MLModelList, MLModelReport, submitMlTraining } from './ml';
 import { AnomalyRadar } from './market';
 import { AttributionReviewCard, Promote } from './paper';
 import { MemoryPool, Research } from './research';
@@ -163,5 +164,63 @@ describe('Phase 2 workbench markup', () => {
     expectDecimal(html, '-120.504712', '-¥120.50');
     expectDecimal(html, '10.000012', '¥10.00');
     expectDecimal(html, '4.201123', '¥4.20');
+  });
+});
+
+describe('Phase 3 workbench', () => {
+  it('submits the training form payload with three unique ETFs and a fresh key on success', async () => {
+    const transport = vi.fn(createDemoTransport());
+    const api = createApi(transport);
+    const keys = createIdempotencyKeys();
+    const fields = new FormData();
+    const values = {
+      name: ' ETF 树模型 ', model_type: 'lightgbm', benchmark_symbol: '510300.SH',
+      start_date: '2024-01-02', end_date: '2026-09-24', window_mode: 'rolling', train_window_days: '120',
+      horizon_days: '5', retrain_every_days: '20', top_k: '2', max_weight: '0.40',
+    };
+    Object.entries(values).forEach(([name, value]) => fields.set(name, value));
+    const universe = ['510300.SH', '510500.SH', '518880.SH'];
+    for (const symbol of [universe[0], universe[0], universe[1]]) fields.append('universe', symbol);
+    await expect(submitMlTraining(api, keys, fields)).rejects.toThrow('请至少选择 3 只不同的 ETF。');
+    expect(transport).not.toHaveBeenCalled();
+    fields.append('universe', universe[2]);
+    const { data } = await submitMlTraining(api, keys, fields);
+    expect(data).toMatchObject({ name: 'ETF 树模型', universe, status: 'TRAINED' });
+    await submitMlTraining(api, keys, fields);
+    const [[path, first], [, second]] = transport.mock.calls;
+    expect(path).toBe('/api/v1/ml/models');
+    expect(JSON.parse(String(first?.body))).toEqual({
+      ...values, universe, name: 'ETF 树模型', train_window_days: 120, horizon_days: 5, retrain_every_days: 20, top_k: 2,
+    });
+    const key = (init?: RequestInit) => new Headers(init?.headers).get('Idempotency-Key');
+    expect(key(first)).toMatch(/^[0-9a-f]{32}$/);
+    expect(key(second)).not.toBe(key(first));
+  });
+
+  it('renders model names, type, status and supplied list metrics', async () => {
+    const { data: { items } } = await createApi(createDemoTransport()).mlModels();
+    const html = renderToStaticMarkup(<MLModelList items={items} selectedId="demo-ml-ridge" onSelect={() => undefined} />);
+    for (const text of ['宽基 ETF 岭回归', '行业轮动 LightGBM', 'Ridge 线性基准', 'LightGBM 树模型', '已训练', '+12.90%', '0.10', '—']) {
+      expect(html).toContain(text);
+    }
+  });
+
+  it('keeps null IC metrics empty and formats only server-supplied performance and contributions', async () => {
+    const { data } = await createApi(createDemoTransport()).mlModel('demo-ml-lightgbm');
+    const model = {
+      ...data,
+      oos_summary: { total_return: '-0.4321', annualized_return: '0.0276', sharpe_ratio: '-2.345', max_drawdown: '0.2345' },
+      diagnostics: { ...data.diagnostics,
+        top_features: [{ label: '区间动量', importance: '0.1834', feature_name: 'INTERNAL_FEATURE', formula: 'SECRET_FACTOR_FORMULA' }] },
+      config: { ...data.config, scaler_mean: 'SECRET_SCALER' },
+    };
+    const html = renderToStaticMarkup(<MLModelReport model={model} />);
+    for (const text of ['-43.21%', '+2.76%', '-2.35', '-23.45%', '样本外权益与基准曲线', '区间动量', '18.34%']) {
+      expect(html).toContain(text);
+    }
+    expect(html.match(/class="tabular-nums">—<\/span>/g)).toHaveLength(4);
+    expect(html).not.toMatch(/SECRET_|INTERNAL_FEATURE|样本外 IC 较样本内下降/);
+    const ridge = (await createApi(createDemoTransport()).mlModel('demo-ml-ridge')).data;
+    expect(renderToStaticMarkup(<MLModelReport model={ridge} />)).toContain('样本外 IC 较样本内下降 0.10');
   });
 });
