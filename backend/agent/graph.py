@@ -32,9 +32,10 @@ SIGNAL_SANDBOX_GUIDANCE = """Keep signal code under 80 lines. Permitted imports:
 and from quant_factors import compute_factors. compute_factors(history_df, factors=..., normalize=True)
 returns aligned causal factors including ROC_5/10/20/60, MA_RATIO_5/10/20/60, STD_10/20/60,
 BETA_20, RSQR_20, RSV_20, RANK_20/60, CORR_10/20, SUMD_14, VMA_RATIO_5/20, KMID, and KLEN.
-The AST sandbox allows only imports and defs at module scope. No default parameter values,
-*args, **kwargs, decorators, or names starting with _. Do not call pivot, pivot_table, melt,
-stack, unstack, list.sort, apply, bfill, or iterrows. Prefer sorted(...), groupby, sort_values,
+The AST sandbox allows only imports and defs at module scope. Simple lambda expressions are allowed
+inside functions. No default parameter values, *args, **kwargs, decorators, or names starting with _.
+Do not call pivot, pivot_table, melt, stack, unstack, list.sort, apply, bfill, or iterrows.
+Prefer sorted(...), append, astype, groupby, sort_values,
 rolling, ewm, shift, pct_change, fillna, ffill, mean, std, rank, tail, iloc, and loc."""
 
 STRATEGIST_PROMPT = f"""Design a daily A-share ETF signal. Return one raw JSON object without markdown

@@ -238,12 +238,27 @@ def test_sandbox_allows_forward_fill(setup):
     assert response.status_code == 200, response.text
 
 
+def test_sandbox_allows_append_astype_and_simple_lambda(setup):
+    client, _ = setup
+    sync(client)
+    code = SIGNATURE + """    scores = []
+    close = history_df["close"].astype(float).iloc[-1]
+    scores.append(("510300.SH", close))
+    ranked = sorted(scores, key=lambda item: item[1])
+    return {ranked[0][0]: 0.5}
+"""
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("code", [
     "import os\n" + BUY,
     SIGNATURE + '    open("orders.csv")\n    return {}\n',
     SIGNATURE + '    history_df.to_csv("orders.csv")\n    return {}\n',
     SIGNATURE + '    history_df["close"].bfill()\n    return {}\n',
     SIGNATURE + '    history_df.pivot_table(index="trade_date", columns="symbol", values="close")\n    return {}\n',
+    SIGNATURE + "    sorted([1], key=lambda x=1: x)\n    return {}\n",
+    SIGNATURE + "    sorted([1], key=lambda _x: _x)\n    return {}\n",
     SIGNATURE + '    return {"510300.SH": -0.1}\n',
     SIGNATURE + '    return {"510300.SH": 1.01}\n',
     SIGNATURE + '    return {"510500.SH": 0.5}\n',

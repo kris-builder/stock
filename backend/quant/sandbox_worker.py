@@ -35,7 +35,7 @@ ATTRIBUTES = frozenset((
     "at", "columns", "empty", "iat", "iloc", "index", "loc", "shape", "values",
 ))
 METHODS = frozenset((
-    "abs", "all", "any", "clip", "copy", "count", "cumprod", "cumsum", "diff", "dropna",
+    "abs", "all", "any", "append", "astype", "clip", "copy", "count", "cumprod", "cumsum", "diff", "dropna",
     "ewm", "ffill", "fillna", "get", "groupby", "head", "isna", "isin", "items", "keys", "max",
     "mean", "median", "min", "notna", "pct_change", "quantile", "rank", "reset_index",
     "rolling", "round", "shift", "sort_index", "sort_values", "std", "sum", "tail",
@@ -43,7 +43,7 @@ METHODS = frozenset((
 ))
 ATTRIBUTES |= METHODS | frozenset().union(*EXPORTS.values())
 NODES = (
-    ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Return, ast.Assign, ast.AugAssign,
+    ast.Module, ast.FunctionDef, ast.Lambda, ast.arguments, ast.arg, ast.Return, ast.Assign, ast.AugAssign,
     ast.AnnAssign, ast.Expr, ast.If, ast.For, ast.While, ast.Break, ast.Continue, ast.Pass,
     ast.Import, ast.ImportFrom, ast.alias, ast.Name, ast.Load, ast.Store, ast.Constant,
     ast.Attribute, ast.Subscript, ast.Slice, ast.Call, ast.keyword, ast.IfExp, ast.Dict,
@@ -70,11 +70,12 @@ def validate(code):
     for node in ast.walk(tree):
         if not isinstance(node, NODES):
             raise ValueError(f"Signal syntax is not permitted: {type(node).__name__}")
-        if isinstance(node, ast.FunctionDef):
-            args = node.args
-            if (node.name.startswith("_") or node.decorator_list or args.defaults
-                    or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg):
-                raise ValueError("Decorators, private names and extended function signatures are not permitted")
+        if isinstance(node, ast.FunctionDef) and (node.name.startswith("_") or node.decorator_list):
+            raise ValueError("Decorators, private names and extended function signatures are not permitted")
+        if isinstance(node, ast.arguments) and (
+            node.defaults or node.posonlyargs or node.kwonlyargs or node.vararg or node.kwarg
+        ):
+            raise ValueError("Decorators, private names and extended function signatures are not permitted")
         if isinstance(node, (ast.arg, ast.Name)):
             name = node.arg if isinstance(node, ast.arg) else node.id
             if name.startswith("_") or name in {"open", "eval", "exec", "os", "sys", "socket", "subprocess"}:
