@@ -7,8 +7,8 @@
 - 通用建表与类型约定：L13–L18
 - 迁移文件与版本控制：L19–L24
 - 幂等与审计表约定：L25–L29
-- 核心表目录：L30–L49
-- 并发与索引验证要求：L50–L53
+- 核心表目录：L30–L50
+- 并发与索引验证要求：L51–L54
 
 ## 通用建表与类型约定
 
@@ -46,6 +46,7 @@
 | `risk_debate`（SQLite，Phase 2 规划） | 多专家风控辩论会话与 Token 成本记录 | `PRIMARY KEY(id)`, `INDEX(as_of_date)` | `agent` |
 | `risk_overlay`（SQLite，Phase 2 规划） | 结构化风控缩放因子与强制绑定的 `evidence_ids` | `PRIMARY KEY(id)`, `INDEX(expires_at)` | `quant` / `agent` |
 | `attribution_review`（SQLite，Phase 2 规划） | 模拟盘日终与回测的自然语言归因复盘摘要 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
+| `ml_model_run`（SQLite，Phase 3 规划） | 滚动机器学习模型运行配置、OOS IC 诊断、重训审计与门禁状态 | `PRIMARY KEY(id)`, `INDEX(created_at)` | `quant` |
 
 ## 并发与索引验证要求
 

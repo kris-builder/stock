@@ -16,6 +16,13 @@
 - **串行原则**：存在共享表结构迁移、公共路由/配置文件修改或上下游数据依赖的切片，必须划入不同 Wave 串行合入。
 - **并行原则**：仅当两个切片的修改文件、端口、测试库与迁移编号完全正交时，才允许在同一 Wave 并行派发。
 
+### Phase 03 Wave 划分（`03-rolling-ml-alpha`，2-Wave 高并发 DAG）
+
+| Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
+| --- | --- | --- | --- | --- |
+| `Wave 1` | `01-ml-dataset-and-rolling-engine` / `02-ml-alpha-workbench-ui` | **双路并行**（前后端与迁移零重叠） | `01` 独占 `pyproject.toml`、`backend/quant/ml_*`、Migration `009`、`backend/app.py` ML 路由、`18011`；`02` 独占 `frontend/`、`15173`（严格按 `API_CONTRACT.md` 开发） | `ready` |
+| `Wave 2` | `03-ml-walkforward-gate-and-paper-eod`（ML Walk-Forward/稳健性门禁与模拟盘因果重训） | 串行收官（`Blocked by: 01`） | 独占 `backend/paper/` 因果重训接入、ML 门禁与晋升闭环、`18012` | `pending` |
+
 ### Phase 02 Wave 划分（`02-alpha-and-wheels`，3-Wave 高并发 DAG）
 
 | Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
