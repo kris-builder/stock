@@ -7,8 +7,8 @@
 - 通用建表与类型约定：L13–L18
 - 迁移文件与版本控制：L19–L24
 - 幂等与审计表约定：L25–L29
-- 核心表目录：L30–L36
-- 并发与索引验证要求：L37–L40
+- 核心表目录：L30–L44
+- 并发与索引验证要求：L45–L48
 
 ## 通用建表与类型约定
 
@@ -31,8 +31,16 @@
 
 | 表名 | 用途 | 关键索引 / 唯一约束 | 所属模块 |
 | --- | --- | --- | --- |
-| `operation_receipt` | 写操作幂等占位与重放 | `UNIQUE(actor_scope, idempotency_key)` | `<core>` |
-| `<example_entity>` | 核心业务实体示例 | `<PRIMARY KEY (id), ...>` | `<core>` |
+| `market_bars_daily`（DuckDB） | 日线行情（前复权/不复权/涨跌停/停牌） | `PRIMARY KEY(market, symbol, trade_date)` | `market` |
+| `trading_calendar`（DuckDB） | 市场交易日历 | `PRIMARY KEY(market, trade_date)` | `market` |
+| `strategy`（SQLite） | 策略主实体与当前生命周期状态 | `PRIMARY KEY(id)`, `INDEX(status)` | `quant` |
+| `strategy_version`（SQLite） | 不可变策略信号代码版本与参数快照 | `PRIMARY KEY(id)`, `UNIQUE(strategy_id, version_no)` | `quant` |
+| `research_run`（SQLite） | Agent 研发会话、节点轨迹与 Token 成本 | `PRIMARY KEY(id)`, `INDEX(created_at)` | `agent` |
+| `backtest_report`（SQLite） | IS/OOS 回测指标、净值与门禁判定 | `PRIMARY KEY(id)`, `INDEX(strategy_version_id)` | `quant` |
+| `paper_portfolio`（SQLite） | 纯自动模拟盘账户与当前现金 | `PRIMARY KEY(id)`, `UNIQUE(active_strategy_version_id)` | `paper` |
+| `paper_order` / `paper_fill`（SQLite） | 模拟盘委托单（含拒单原因）与成交明细 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
+| `paper_nav_snapshot`（SQLite） | 模拟盘每日净值、回撤与基准对比快照 | `UNIQUE(portfolio_id, trade_date)` | `paper` |
+| `operation_receipt`（SQLite） | 写操作幂等占位与重放 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## 并发与索引验证要求
 

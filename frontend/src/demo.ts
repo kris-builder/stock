@@ -1,0 +1,314 @@
+import type { Transport } from './api';
+import type {
+  BacktestReport, Bar, Dashboard, EodResponse, Metrics, ResearchEvent, ResearchRequest, StrategyDetail, TradeRecord,
+} from './contract';
+import { etfs } from './universe';
+
+const createdAt = '2026-12-08T07:00:00Z';
+const benchmark = '510300.SH';
+const dates = [
+  '2026-09-01', '2026-09-02', '2026-09-03', '2026-09-04', '2026-09-07', '2026-09-08',
+  '2026-09-09', '2026-09-10', '2026-09-11', '2026-09-14', '2026-09-15', '2026-09-16',
+  '2026-09-17', '2026-09-18', '2026-09-21', '2026-09-22', '2026-09-23', '2026-09-24',
+] as const;
+const candles = [
+  ['4.205', '4.263', '4.167', '4.242'], ['4.241', '4.310', '4.223', '4.285'],
+  ['4.278', '4.319', '4.231', '4.254'], ['4.262', '4.348', '4.248', '4.333'],
+  ['4.345', '4.388', '4.324', '4.368'], ['4.365', '4.408', '4.322', '4.354'],
+  ['4.350', '4.367', '4.263', '4.288'], ['4.280', '4.320', '4.238', '4.301'],
+  ['4.304', '4.374', '4.276', '4.352'], ['4.340', '4.440', '4.332', '4.418'],
+  ['4.412', '4.513', '4.392', '4.476'], ['4.479', '4.492', '4.402', '4.426'],
+  ['4.416', '4.477', '4.385', '4.450'], ['4.443', '4.520', '4.420', '4.497'],
+  ['4.494', '4.568', '4.476', '4.544'], ['4.551', '4.581', '4.493', '4.517'],
+  ['4.515', '4.637', '4.490', '4.619'], ['4.615', '4.661', '4.568', '4.628'],
+];
+const bars: Bar[] = candles.map(([open, high, low, close], index) => ({
+  trade_date: dates[index], open, high, low, close, is_suspended: false,
+  volume: null, amount: null, pct_chg: null, upper_limit: null, lower_limit: null,
+}));
+const equity = [
+  ['100000.00', '100000.00', '0.0000'], ['100330.00', '100120.00', '0.0000'],
+  ['100081.00', '99981.00', '-0.0025'], ['101005.00', '100804.00', '0.0000'],
+  ['101628.00', '101221.00', '0.0000'], ['101081.00', '101111.00', '-0.0054'],
+  ['100464.00', '100692.00', '-0.0115'], ['100867.00', '100711.00', '-0.0075'],
+  ['101942.00', '101330.00', '0.0000'], ['103403.00', '101895.00', '0.0000'],
+  ['105680.00', '102400.00', '0.0000'], ['104672.00', '102270.00', '-0.0095'],
+  ['105309.00', '102629.00', '-0.0035'], ['106909.00', '103091.00', '0.0000'],
+  ['108632.00', '104543.00', '0.0000'], ['107384.00', '104212.00', '-0.0115'],
+  ['109965.00', '104696.00', '0.0000'], ['110846.00', '104792.00', '0.0000'],
+];
+const buys: TradeRecord = {
+  order_id: 'demo-buy', trade_date: dates[1], symbol: benchmark, side: 'BUY',
+  requested_qty: 1000, filled_qty: 1000, price: '4.285', commission: '5.00',
+  slippage: '2.14', status: 'FILLED', reject_reason: null,
+};
+const trades: TradeRecord[] = [
+  buys,
+  { ...buys, order_id: 'demo-rejected', trade_date: dates[7], side: 'SELL', filled_qty: 0, status: 'REJECTED',
+    commission: '0.00', slippage: '0.00', price: '4.301', reject_reason: 'T_PLUS_1_FROZEN' },
+  { ...buys, order_id: 'demo-sell', trade_date: dates[15], side: 'SELL', price: '4.517', slippage: '2.26' },
+];
+
+const metrics: Metrics = {
+  total_return: '0.10846', annualized_return: '0.1536', benchmark_annualized_return: '0.0711',
+  excess_annualized_return: '0.0825', sharpe_ratio: '1.34', max_drawdown: '-0.0115',
+  max_underwater_days: 3, win_rate: '0.67', turnover_annualized: '0.42', total_trades: 2,
+  total_commission: '10.00', ending_equity: '110846.00',
+};
+const report: BacktestReport = {
+  report_id: 'demo-report', strategy_id: 'demo-momentum', version_id: 'demo-momentum-v1',
+  status: 'VERIFIED', trials_count: 8, metrics,
+  equity_curve: equity.map(([equity, benchmark_equity, drawdown], index) => ({
+    trade_date: dates[index], equity, benchmark_equity, drawdown, cash: '95689.81',
+  })),
+  trades,
+  monthly_returns: [
+    { year: 2026, month: 7, return_pct: '0.0220' },
+    { year: 2026, month: 8, return_pct: '-0.0090' },
+    { year: 2026, month: 9, return_pct: '0.10846' },
+  ],
+  walk_forward: {
+    folds: [
+      { fold_index: 1, is_start: '2026-03-02', is_end: '2026-05-29', oos_start: '2026-06-01', oos_end: '2026-06-30', oos_sharpe: '1.20', oos_return: '0.0314', oos_max_drawdown: '-0.0431' },
+      { fold_index: 2, is_start: '2026-04-01', is_end: '2026-06-30', oos_start: '2026-07-01', oos_end: '2026-07-31', oos_sharpe: '1.05', oos_return: '0.0220', oos_max_drawdown: '-0.0521' },
+      { fold_index: 3, is_start: '2026-05-06', is_end: '2026-07-31', oos_start: '2026-08-03', oos_end: '2026-09-24', oos_sharpe: '1.38', oos_return: '0.0984', oos_max_drawdown: '-0.0394' },
+    ],
+    oos_metrics: { ...metrics, annualized_return: '0.1321', benchmark_annualized_return: '0.0660', excess_annualized_return: '0.0661', sharpe_ratio: '1.26' },
+    regime_breakdown: [
+      { regime: 'BULL', days: 47, return_pct: '0.1248', max_drawdown: '-0.0231' },
+      { regime: 'BEAR', days: 18, return_pct: '-0.0110', max_drawdown: '-0.0420' },
+      { regime: 'SIDEWAYS', days: 25, return_pct: '0.0204', max_drawdown: '-0.0168' },
+    ],
+  },
+  robustness: {
+    passed: true, baseline_sharpe: '1.26',
+    perturbations: [
+      { param: 'lookback', delta_pct: -10, perturbed_value: '18', oos_sharpe: '1.19', oos_return: '0.1099', sharpe_drop_pct: '0.0556' },
+      { param: 'lookback', delta_pct: 10, perturbed_value: '22', oos_sharpe: '1.23', oos_return: '0.1164', sharpe_drop_pct: '0.0238' },
+    ],
+  },
+  gate: { passed: true, reasons: [] },
+};
+
+function demoStream(runId: string, iterations: number, requestId: string, signal?: AbortSignal | null) {
+  const steps: Array<{ event: ResearchEvent['event']; node: string; summary: string; iteration: number }> = [];
+  for (let iteration = 1; iteration <= iterations; iteration++) {
+    steps.push(
+      { event: 'node_started', node: 'Strategist', summary: '生成 ETF 动量轮动方案。', iteration },
+      { event: 'tool_called', node: 'SandboxValidator', summary: '调用策略沙箱验证信号。', iteration },
+      { event: 'sandbox_result', node: 'SandboxValidator', summary: '策略通过沙箱验证。', iteration },
+      { event: 'backtest_completed', node: 'BacktestEvaluator', summary: '回测及样本外评估已完成。', iteration },
+    );
+    if (iteration < iterations) steps.push({ event: 'reflection_triggered', node: 'Reflector', summary: '调整参数并进入下一轮验证。', iteration });
+  }
+  steps.push({ event: 'run_completed', node: 'BacktestEvaluator', summary: '策略已通过晋升门禁，可以查看诊断。', iteration: iterations });
+  const encoder = new TextEncoder();
+  let index = 0;
+  let timer: ReturnType<typeof setTimeout>;
+  let abort: () => void;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      abort = () => {
+        clearTimeout(timer);
+        controller.error(new DOMException('Aborted', 'AbortError'));
+      };
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      function tick() {
+        const step = steps[index++];
+        const terminal = step.event === 'run_completed';
+        const data: ResearchEvent['data'] = {
+          event_id: runId + '-' + index, run_id: runId, node: step.node, iteration: step.iteration,
+          timestamp: new Date().toISOString(), summary: step.summary,
+          payload: terminal ? { strategy_id: report.strategy_id, report_id: report.report_id } : {},
+          token_usage: terminal ? { prompt_tokens: 1850, completion_tokens: 713, total_tokens: 2563 }
+            : { prompt_tokens: 640, completion_tokens: 221, total_tokens: 861 },
+          estimated_cost_usd: terminal ? '0.003180' : '0.001120',
+        };
+        controller.enqueue(encoder.encode('event: ' + step.event + '\ndata: ' + JSON.stringify(data) + '\n\n'));
+        if (terminal) {
+          signal?.removeEventListener('abort', abort);
+          controller.close();
+        } else timer = setTimeout(tick, 340);
+      }
+      timer = setTimeout(tick, 220);
+    },
+    cancel() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    },
+  });
+  return new Response(body, { headers: { 'Content-Type': 'text/event-stream', 'X-Request-Id': requestId } });
+}
+
+export function createDemoTransport(): Transport {
+  const rejected: BacktestReport = {
+    ...report, report_id: 'demo-gate-failed', strategy_id: 'demo-reversal', version_id: 'demo-reversal-v1',
+    status: 'GATE_FAILED', trials_count: 13,
+    robustness: report.robustness && { ...report.robustness, passed: false },
+    gate: { passed: false, reasons: ['参数扰动后的 OOS 夏普降幅超过门槛。'] },
+  };
+  const strategies: StrategyDetail[] = [report, rejected].map((item) => ({
+    strategy_id: item.strategy_id, name: item === report ? '多窗口 ETF 动量轮动' : '低波动均值回归',
+    description: '契约演示策略', status: item.status === 'VERIFIED' ? 'VERIFIED' : 'GATE_FAILED',
+    universe: [benchmark], benchmark_symbol: benchmark, trials_count: item.trials_count,
+    versions: [{ version_id: item.version_id, version_no: 1, code: '', params: { lookback: 20 }, created_at: createdAt }],
+    latest_report: item,
+  }));
+  let dashboard: Dashboard | null = null;
+  let lastTradeDate: string | null = null;
+  let nextId = 0;
+  const runs = new Map<string, number>();
+  const settlements = new Map<string, EodResponse>();
+  const receipts = new Map<string, { signature: string; data: unknown }>();
+
+  return async (input, init) => {
+    const url = new URL(input, 'http://demo.local');
+    const path = url.pathname.slice('/api/v1'.length);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    const requestId = 'demo-request-' + ++nextId;
+    const respond = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'X-Request-Id': requestId } });
+    const fail = (status: number, code: string, message: string, details: unknown[] = []) => respond({ code, message, details }, status);
+
+    function write(action: () => unknown | Response) {
+      const key = new Headers(init?.headers).get('Idempotency-Key');
+      if (!key) return fail(400, 'MISSING_IDEMPOTENCY_KEY', '缺少幂等键');
+      const signature = JSON.stringify([path, body]);
+      const receipt = receipts.get(key);
+      if (receipt) return receipt.signature === signature ? respond(receipt.data) :
+        fail(409, 'IDEMPOTENCY_KEY_CONFLICT', '幂等键已用于不同请求');
+      const data = action();
+      if (data instanceof Response) return data;
+      receipts.set(key, { signature, data });
+      return respond(data);
+    }
+
+    if (path === '/market/sync') return write(() => body.start_date > body.end_date
+      ? fail(400, 'INVALID_DATE_RANGE', '开始日期晚于结束日期')
+      : { market: 'CN_ETF', synced_symbols: body.symbols ?? etfs.map(([symbol]) => symbol), inserted_rows: 18,
+          updated_rows: 0, latest_trade_date: dates.at(-1), source_used: 'contract-demo' });
+    if (path === '/market/bars') {
+      const query = url.searchParams;
+      const symbol = query.get('symbol');
+      const start = query.get('start_date') ?? '';
+      const end = query.get('end_date') ?? '';
+      if (start > end) return fail(400, 'INVALID_DATE_RANGE', '开始日期晚于结束日期');
+      if (!etfs.some(([value]) => value === symbol)) return fail(404, 'SYMBOL_NOT_FOUND', '标的不存在');
+      return respond({ symbol, market: 'CN_ETF', adjust: query.get('adjust') ?? 'qfq',
+        bars: bars.filter((bar) => bar.trade_date >= start && bar.trade_date <= end) });
+    }
+    if (path === '/research/runs') {
+      const { prompt, universe, max_iterations = 3 }: ResearchRequest = body;
+      if (!prompt?.trim() || !universe?.length || ![1, 2, 3].includes(max_iterations)) {
+        return fail(422, 'VALIDATION_ERROR', '请填写研究想法并选择标的');
+      }
+      const runId = 'demo-run-' + nextId;
+      runs.set(runId, max_iterations);
+      return respond({ run_id: runId, status: 'PENDING' }, 202);
+    }
+    const stream = /^\/research\/runs\/([^/]+)\/stream$/.exec(path);
+    if (stream) {
+      const runId = decodeURIComponent(stream[1]);
+      const iterations = runs.get(runId);
+      return iterations ? demoStream(runId, iterations, requestId, init?.signal)
+        : fail(404, 'HTTP_ERROR', '运行不存在');
+    }
+
+    if (path === '/strategies' && method === 'GET') return respond({
+      items: strategies.map(({ strategy_id, name, status, universe, benchmark_symbol, trials_count, versions }) => ({
+        strategy_id, name, status, universe, benchmark_symbol, trials_count,
+        latest_version_id: versions.at(-1)?.version_id, latest_version_no: versions.at(-1)?.version_no, updated_at: createdAt,
+      })),
+    });
+    if (path === '/strategies' && method === 'POST') {
+      const strategy_id = 'demo-strategy-' + nextId;
+      const version = { version_id: strategy_id + '-v1', version_no: 1, code: body.code, params: body.params ?? {}, created_at: createdAt };
+      const strategy: StrategyDetail = {
+        strategy_id, name: body.name, description: body.description ?? '', universe: body.universe,
+        benchmark_symbol: body.benchmark_symbol ?? benchmark, status: 'DRAFT', trials_count: 0,
+        versions: [version], latest_report: null,
+      };
+      strategies.push(strategy);
+      return respond({ strategy_id, version_id: version.version_id, version_no: 1, name: strategy.name,
+        universe: strategy.universe, benchmark_symbol: strategy.benchmark_symbol, status: 'DRAFT', created_at: createdAt }, 201);
+    }
+    const strategyRoute = /^\/strategies\/([^/]+)(?:\/(versions|backtest|promote))?$/.exec(path);
+    if (strategyRoute) {
+      const strategy = strategies.find(({ strategy_id }) => strategy_id === decodeURIComponent(strategyRoute[1]));
+      if (!strategy) return fail(404, 'STRATEGY_NOT_FOUND', '策略不存在');
+      if (!strategyRoute[2]) return respond(strategy);
+      if (strategyRoute[2] === 'versions') {
+        const version_no = (strategy.versions.at(-1)?.version_no ?? 0) + 1;
+        const version_id = strategy.strategy_id + '-v' + version_no;
+        strategy.versions.push({ version_id, version_no, code: body.code, params: body.params ?? {}, created_at: createdAt });
+        strategy.status = 'DRAFT';
+        return respond({ strategy_id: strategy.strategy_id, version_id, version_no, status: 'DRAFT', created_at: createdAt }, 201);
+      }
+      if (strategyRoute[2] === 'backtest') {
+        if (body.start_date > body.end_date) return fail(400, 'INVALID_DATE_RANGE', '开始日期晚于结束日期');
+        if (!strategy.versions.some(({ version_id }) => version_id === body.version_id)) return fail(404, 'VERSION_NOT_FOUND', '版本不存在');
+        const sample = strategy.strategy_id === rejected.strategy_id ? rejected : report;
+        strategy.trials_count++;
+        const result: BacktestReport = { ...sample, report_id: 'demo-report-' + nextId, strategy_id: strategy.strategy_id,
+          version_id: body.version_id, trials_count: strategy.trials_count };
+        if (!body.walk_forward) Object.assign(result, { status: 'BACKTEST_ONLY', walk_forward: null, robustness: null, gate: null });
+        strategy.latest_report = result;
+        strategy.status = result.status === 'BACKTEST_ONLY' ? 'DRAFT' : result.status;
+        return respond(result);
+      }
+      return write(() => {
+        if (dashboard?.strategy_id === strategy.strategy_id) return fail(409, 'ALREADY_ACTIVE', '策略已上架');
+        const candidate = strategy.latest_report;
+        if (strategy.status !== 'VERIFIED' || candidate?.version_id !== body.version_id || !candidate?.gate?.passed) {
+          return fail(409, 'GATE_NOT_PASSED', '策略未通过晋升门禁', candidate?.gate?.reasons ?? []);
+        }
+        strategy.status = 'PAPER_ACTIVE';
+        dashboard = {
+          portfolio_id: 'demo-paper', strategy_id: strategy.strategy_id, version_id: body.version_id,
+          status: 'PAPER_ACTIVE', cash: body.initial_cash, total_equity: body.initial_cash, total_return: '0.0000',
+          max_drawdown: '0.0000', positions: [], nav_curve: [], monthly_returns: [], orders: [],
+        };
+        return { portfolio_id: dashboard.portfolio_id, strategy_id: strategy.strategy_id, version_id: body.version_id,
+          status: 'PAPER_ACTIVE', initial_cash: body.initial_cash, created_at: createdAt };
+      });
+    }
+    if (path === '/paper/portfolios') return respond({
+      items: dashboard ? [{
+        portfolio_id: dashboard.portfolio_id, strategy_id: dashboard.strategy_id, version_id: dashboard.version_id,
+        status: dashboard.status, cash: dashboard.cash, total_equity: dashboard.total_equity,
+        total_return: dashboard.total_return, max_drawdown: dashboard.max_drawdown, last_trade_date: lastTradeDate,
+        strategy_name: strategies.find((strategy) => strategy.strategy_id === dashboard?.strategy_id)?.name,
+      }] : [],
+    });
+    const paperRoute = /^\/paper\/portfolios\/([^/]+)\/(dashboard|run-eod)$/.exec(path);
+    if (paperRoute) {
+      if (!dashboard || decodeURIComponent(paperRoute[1]) !== dashboard.portfolio_id) {
+        return fail(404, 'PORTFOLIO_NOT_FOUND', '模拟账户不存在');
+      }
+      if (paperRoute[2] === 'dashboard') return respond(dashboard);
+      const account = dashboard;
+      return write(() => {
+        const day = body.as_of_date;
+        const existing = settlements.get(day);
+        if (existing) return existing;
+        if (!dates.some((date) => date === day)) return fail(409, 'NOT_TRADING_DAY', '演示交易日限于行情样本中的日期');
+        const orders = trades.slice(0, 2).map((trade) => ({ ...trade, order_id: trade.order_id + '-' + day, trade_date: day }));
+        lastTradeDate = !lastTradeDate || day > lastTradeDate ? day : lastTradeDate;
+        const snapshot = { trade_date: day, cash: '95689.81', market_value: '4285.00',
+          total_equity: '99974.81', drawdown: '-0.0003', benchmark_equity: '100120.00' };
+        dashboard = { ...account, cash: snapshot.cash, total_equity: snapshot.total_equity, total_return: '-0.0003',
+          max_drawdown: snapshot.drawdown, orders: [...account.orders, ...orders], monthly_returns: [{ year: 2026, month: 9, return_pct: '-0.0003' }],
+          positions: [{ symbol: benchmark, total_qty: 1000, available_qty: 0, frozen_qty: 1000, avg_cost: '4.285',
+            last_price: '4.285', market_value: snapshot.market_value, unrealized_pnl: '0.00' }],
+          nav_curve: [...account.nav_curve, { trade_date: day, equity: snapshot.total_equity,
+            drawdown: snapshot.drawdown, benchmark_equity: snapshot.benchmark_equity }].sort((a, b) => a.trade_date.localeCompare(b.trade_date)),
+        };
+        const result = { portfolio_id: account.portfolio_id, as_of_date: day, settled: true, orders, snapshot };
+        settlements.set(day, result);
+        return result;
+      });
+    }
+    return fail(404, 'HTTP_ERROR', '演示路径不存在');
+  };
+}

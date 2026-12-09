@@ -1,0 +1,178 @@
+import asyncio
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated
+from uuid import uuid4
+
+from fastapi import FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+
+from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
+from .market.models import Adjustment, MarketError
+from .market.service import MarketService
+from .market.sources import AKShareSource, BaostockSource
+from .market.store import MarketStore
+from .quant.backtest import BacktestEvaluator, BasicBacktestEvaluator, EvaluationInput, load_history
+from .quant.matching import ExecutionTerms
+from .quant.requests import BacktestRequest, StrategyRequest, StrategyVersionRequest
+from .quant.sandbox import SubprocessSandbox
+from .quant.strategy_store import StrategyStore
+
+DATE_FORMAT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+class SyncRequest(BaseModel):
+    market: str = "CN_ETF"
+    symbols: list[str] | None = None
+    start_date: str
+    end_date: str
+
+
+def date_range(start: str, end: str) -> tuple[date, date]:
+    if DATE_FORMAT.fullmatch(start) and DATE_FORMAT.fullmatch(end):
+        try:
+            first, last = date.fromisoformat(start), date.fromisoformat(end)
+        except ValueError:
+            pass
+        else:
+            if first <= last:
+                return first, last
+    raise MarketError(400, "INVALID_DATE_RANGE", "Use YYYY-MM-DD with start_date <= end_date")
+
+
+def create_app(
+    data_dir: Path | None = None,
+    primary: MarketDataSource | None = None,
+    fallback: MarketDataSource | None = None,
+    *,
+    backtest_evaluator: BacktestEvaluator | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        workspace = data_dir if data_dir is not None else Path(
+            os.environ.get("QUANT_AGENT_DATA_DIR", ".quant-agent-data")
+        )
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="market-writer") as writer:
+            store = await asyncio.get_running_loop().run_in_executor(writer, MarketStore, workspace)
+            app.state.store = store
+            app.state.writer = writer
+            app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
+            app.state.backtest = (
+                backtest_evaluator if backtest_evaluator is not None else BasicBacktestEvaluator(SubprocessSandbox())
+            )
+            app.state.market = MarketService(store, (
+                ChinaEtfAdapter(
+                    primary if primary is not None else AKShareSource(),
+                    fallback if fallback is not None else BaostockSource(),
+                ),
+                UnitedStatesAdapter(),
+            ))
+            yield
+
+    app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def request_id(request: Request, call_next):
+        request.state.request_id = request.headers.get("X-Request-Id") or uuid4().hex
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request.state.request_id
+        return response
+
+    @app.exception_handler(MarketError)
+    async def market_error(request: Request, error: MarketError):
+        return JSONResponse(
+            {"code": error.code, "message": str(error), "details": error.details}, status_code=error.status,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        return JSONResponse({
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "details": [{"field": list(item["loc"]), "message": item["msg"]} for item in error.errors()],
+        }, status_code=422)
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, error: Exception):
+        return JSONResponse(
+            {"code": "INTERNAL_ERROR", "message": "Market service failed", "details": []},
+            status_code=500,
+            headers={"X-Request-Id": request.state.request_id},
+        )
+
+    @app.post("/api/v1/market/sync")
+    async def sync(
+        payload: SyncRequest,
+        request: Request,
+        key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ):
+        if key is None or not key.strip():
+            raise MarketError(400, "MISSING_IDEMPOTENCY_KEY", "Idempotency-Key is required")
+        first, last = date_range(payload.start_date, payload.end_date)
+        return await asyncio.get_running_loop().run_in_executor(
+            request.app.state.writer, request.app.state.market.sync,
+            payload.market, payload.symbols, first, last, key.strip(), request.state.request_id,
+        )
+
+    @app.get("/api/v1/market/bars")
+    def bars(request: Request, symbol: str, start_date: str, end_date: str, adjust: Adjustment = "qfq"):
+        first, last = date_range(start_date, end_date)
+        symbol = symbol.strip().upper()
+        return {
+            "symbol": symbol, "market": "CN_ETF", "adjust": adjust,
+            "bars": request.app.state.store.bars("CN_ETF", symbol, adjust, first, last),
+        }
+
+    @app.post("/api/v1/strategies", status_code=201)
+    def create_strategy(payload: StrategyRequest, request: Request):
+        return request.app.state.strategies.create(
+            payload.name, payload.description, payload.universe, payload.benchmark_symbol,
+            payload.code, payload.params,
+        )
+
+    @app.get("/api/v1/strategies")
+    def list_strategies(request: Request):
+        return {"items": request.app.state.strategies.list()}
+
+    @app.get("/api/v1/strategies/{strategy_id}")
+    def get_strategy(strategy_id: str, request: Request):
+        return request.app.state.strategies.detail(strategy_id)
+
+    @app.post("/api/v1/strategies/{strategy_id}/versions", status_code=201)
+    def create_strategy_version(strategy_id: str, payload: StrategyVersionRequest, request: Request):
+        return request.app.state.strategies.add_version(strategy_id, payload.code, payload.params)
+
+    @app.post("/api/v1/strategies/{strategy_id}/backtest")
+    async def backtest(strategy_id: str, payload: BacktestRequest, request: Request):
+        first, last = date_range(payload.start_date, payload.end_date)
+        cash = Decimal(payload.initial_cash)
+        rate = Decimal(payload.commission_rate)
+        if cash <= 0 or rate > 1:
+            raise MarketError(422, "VALIDATION_ERROR", "initial_cash must be positive and commission_rate at most one")
+
+        state = request.app.state
+        strategies = state.strategies
+        universe, benchmark, code, params = await run_in_threadpool(
+            strategies.backtest_input, strategy_id, payload.version_id,
+        )
+        market = await asyncio.get_running_loop().run_in_executor(
+            state.writer, load_history, state.store, universe, benchmark, first, last,
+        )
+        trials = await run_in_threadpool(strategies.start_trial, strategy_id)
+        terms = ExecutionTerms(rate, Decimal(payload.min_commission), payload.slippage_bps)
+        inputs = EvaluationInput(code, params, universe, market, cash, terms, walk_forward=payload.walk_forward)
+        result = await run_in_threadpool(state.backtest.evaluate, inputs)
+        return await run_in_threadpool(strategies.save_report, strategy_id, payload.version_id, trials, result)
+
+    return app
+
+
+app = create_app()
