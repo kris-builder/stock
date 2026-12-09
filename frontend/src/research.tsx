@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api } from './api';
-import type { ResearchEvent, ResearchRequest, StrategyItem } from './contract';
-import { formatInteger, formatUsd } from './format';
+import type { FactorCatalogItem, ResearchEvent, ResearchMemoryItem, ResearchRequest, StrategyItem } from './contract';
+import { formatDrawdown, formatInteger, formatRatio, formatUsd } from './format';
 import { DecimalValue, ErrorNotice, Metric, Panel, RequestId, useTask } from './ui';
 import { etfs } from './universe';
 
@@ -28,11 +28,88 @@ export function buildPromptSuggestions(strategies: StrategyItem[], demo: boolean
   ];
 }
 
-export function Research({ api, demo, strategies, onComplete }: {
-  api: Api; demo: boolean; strategies: StrategyItem[]; onComplete: (strategyId: string | null) => void;
+export function FactorCatalog({ items }: { items: FactorCatalogItem[] }) {
+  if (!items.length) return <p className="empty">当前分类暂无因子。</p>;
+  return <ul className="feature-grid">{items.map((factor) => <li className="feature-card" key={factor.family + '/' + factor.name}>
+    <div className="timeline-heading"><strong>{factor.name}</strong><span className="tag">{factor.family}</span></div>
+    <p>{factor.description}</p>
+    <code className="factor-formula">{factor.formula}</code>
+    <p className="muted">默认窗口 <DecimalValue raw={factor.default_window} formatted={formatInteger(factor.default_window)} />
+      {' · 最少预热 '}<DecimalValue raw={factor.min_warmup_days} formatted={formatInteger(factor.min_warmup_days, ' 日')} /></p>
+  </li>)}</ul>;
+}
+
+export function MemoryPool({ items, onPromptChange, busy }: {
+  items: ResearchMemoryItem[]; onPromptChange: (prompt: string) => void; busy?: boolean;
+}) {
+  if (!items.length) return <p className="empty">暂无已保存的研发经验。</p>;
+  return <ul className="feature-grid">{items.map((item) => <li className="feature-card" key={item.memory_id}>
+    <div className="timeline-heading"><strong>{item.hypothesis}</strong>{item.is_sota && <span className="tag positive">SOTA</span>}</div>
+    <p>{item.concise_knowledge}</p>
+    <p className="muted">OOS 夏普 <DecimalValue raw={item.metrics_vector.oos_sharpe} formatted={formatRatio(item.metrics_vector.oos_sharpe)} />
+      {' · 最大回撤 '}<DecimalValue raw={item.metrics_vector.max_drawdown} formatted={formatDrawdown(item.metrics_vector.max_drawdown)} /></p>
+    <button className="button secondary" type="button" disabled={busy}
+      onClick={() => onPromptChange(item.concise_knowledge)}>参考此经验</button>
+  </li>)}</ul>;
+}
+
+function ResearchReferences({ api, busy, onUseMemory }: { api: Api; busy: boolean; onUseMemory: (knowledge: string) => void }) {
+  const [family, setFamily] = useState<FactorCatalogItem['family'] | undefined>();
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalog, setCatalog] = useState<{ items: FactorCatalogItem[]; requestId: string | null } | null>(null);
+  const [memory, setMemory] = useState<{ items: ResearchMemoryItem[]; requestId: string | null } | null>(null);
+  const [catalogError, setCatalogError] = useState<unknown>(null);
+  const [memoryError, setMemoryError] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (!catalogOpen) return;
+    let current = true;
+    setCatalog(null);
+    setCatalogError(null);
+    api.factorsCatalog(family).then(({ data, requestId }) => { if (current) setCatalog({ items: data.items, requestId }); },
+      (error: unknown) => { if (current) setCatalogError(error); });
+    return () => { current = false; };
+  }, [api, catalogOpen, family]);
+
+  useEffect(() => {
+    if (busy) return;
+    let current = true;
+    setMemoryError(null);
+    api.researchMemory().then(({ data, requestId }) => { if (current) setMemory({ items: data.items, requestId }); },
+      (error: unknown) => { if (current) setMemoryError(error); });
+    return () => { current = false; };
+  }, [api, busy]);
+
+  return <>
+    <details className="panel feature-details" onToggle={(event) => setCatalogOpen(event.currentTarget.open)}>
+      <summary>安全因子库 (quant_factors)</summary>
+      <div className="stack">
+        <label className="inline-field">因子分类<select value={family ?? ''} onChange={(event) => {
+          const value = event.target.value;
+          setFamily(value === 'kbar' || value === 'rolling' ? value : undefined);
+        }}>
+          <option value="">全部</option><option value="kbar">K 线 (kbar)</option><option value="rolling">滚动 (rolling)</option>
+        </select></label>
+        {catalog && <FactorCatalog items={catalog.items} />}
+        {!catalog && !catalogError && <p className="empty" role="status">正在加载因子目录…</p>}
+        <ErrorNotice error={catalogError} />
+        <RequestId id={catalog?.requestId ?? null} />
+      </div>
+    </details>
+    <Panel title="跨轮研究记忆池 (RD-Agent)">
+      {memory && <MemoryPool items={memory.items} onPromptChange={onUseMemory} busy={busy} />}
+      {!memory && !memoryError && <p className="empty" role="status">正在加载研发经验…</p>}
+      <ErrorNotice error={memoryError} />
+      <RequestId id={memory?.requestId ?? null} />
+    </Panel>
+  </>;
+}
+
+export function Research({ api, demo, strategies, prompt, onPromptChange: setPrompt, onComplete }: {
+  api: Api; demo: boolean; strategies: StrategyItem[]; prompt: string; onPromptChange: (prompt: string) => void;
+  onComplete: (strategyId: string | null) => void;
 }) {
   const task = useTask();
-  const [prompt, setPrompt] = useState(demo ? '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。' : '');
   const [events, setEvents] = useState<ResearchEvent[]>([]);
   const [runInfo, setRunInfo] = useState<{ id: string; status: string; requestId: string | null } | null>(null);
   const [strategyId, setStrategyId] = useState<string | null>(null);
@@ -125,5 +202,7 @@ export function Research({ api, demo, strategies, onComplete }: {
         <RequestId id={task.requestId} />
       </Panel>
     </div>
+    <ResearchReferences api={api} busy={task.busy} onUseMemory={(knowledge) =>
+      setPrompt([prompt.trim(), '历史研发经验：' + knowledge].filter(Boolean).join('\n\n'))} />
   </div>;
 }
