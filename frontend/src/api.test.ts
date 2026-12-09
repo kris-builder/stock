@@ -285,3 +285,77 @@ describe('contract demo smoke', () => {
     expect((await api.paperReviews(id, 1)).data.items).toEqual([enabled.attribution_summary]);
   });
 });
+
+describe('Phase 3 ML HTTP contract', () => {
+  const body = {
+    ...dates, start_date: '2024-01-02', name: 'ETF 模型', model_type: 'ridge' as const, universe: ['510300.SH', '510500.SH', '518880.SH'],
+    max_weight: '0.400000000000000001',
+  };
+
+  it('serializes all five ML routes with keys only on train and promote', async () => {
+    const transport = vi.fn(async (_path: string, _init?: RequestInit) => json({ status: 'TRAINED' }));
+    const api = createApi(transport);
+    await api.mlModels();
+    await api.mlModel('ml/1');
+    await expect(api.trainMlModel(body, 'train-key')).resolves.toMatchObject({ requestId: 'req-1' });
+    await api.evaluateMlModel('ml/1');
+    const promotion = { initial_cash: '100000.000000000001' };
+    await api.promoteMlModel('ml/1', promotion, 'promote-key');
+    expect(transport.mock.calls.map(([path, init]) => [
+      path, init?.method ?? 'GET', new Headers(init?.headers).get('Idempotency-Key'), init?.body,
+    ])).toEqual([
+      ['/api/v1/ml/models', 'GET', null, undefined],
+      ['/api/v1/ml/models/ml%2F1', 'GET', null, undefined],
+      ['/api/v1/ml/models', 'POST', 'train-key', JSON.stringify(body)],
+      ['/api/v1/ml/models/ml%2F1/evaluate', 'POST', null, '{}'],
+      ['/api/v1/ml/models/ml%2F1/promote', 'POST', 'promote-key', JSON.stringify(promotion)],
+    ]);
+    for (const [, init] of transport.mock.calls.slice(2)) {
+      expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json');
+    }
+  });
+
+  it('preserves missing-model and Wave 2 server error envelopes', async () => {
+    const missing = { code: 'ML_MODEL_NOT_FOUND', message: '模型不存在', details: [] };
+    const unavailable = { code: 'INSUFFICIENT_MARKET_DATA', message: '样本不足', details: ['至少需要三段'] };
+    const api = createApi(async (path) => path.endsWith('/evaluate') ? json(unavailable, 422) : json(missing, 404));
+    await expect(api.mlModel('missing')).rejects.toMatchObject({ status: 404, requestId: 'req-1', body: missing });
+    await expect(api.evaluateMlModel('ml-1')).rejects.toMatchObject({ status: 422, requestId: 'req-1', body: unavailable });
+  });
+
+  it('trains idempotently and walks through failed and successful promotion in demo', async () => {
+    const transport = createDemoTransport();
+    const api = createApi(transport);
+    expect((await api.mlModels()).data.items.map((item) => item.model_type)).toEqual(['lightgbm', 'ridge']);
+    await expect(api.trainMlModel(body, '')).rejects.toMatchObject({
+      status: 400, body: { code: 'MISSING_IDEMPOTENCY_KEY' },
+    });
+    await expect(api.trainMlModel({ ...body, ...dates }, 'short-sample')).rejects.toMatchObject({
+      status: 422, body: { code: 'INSUFFICIENT_MARKET_DATA' },
+    });
+    const { data: trained } = await api.trainMlModel({ ...body, min_score: 0.01 }, 'train');
+    expect(trained.config.min_score).toBe('0.01');
+    expect((await api.trainMlModel({ ...body, min_score: 0.01 }, 'train')).data).toEqual(trained);
+    await expect(api.trainMlModel({ ...body, name: 'different' }, 'train')).rejects.toMatchObject({
+      status: 409, body: { code: 'IDEMPOTENCY_KEY_CONFLICT' },
+    });
+    expect((await api.mlModel(trained.model_id)).data).toEqual(trained);
+    expect((await api.evaluateMlModel('demo-ml-lightgbm')).data.status).toBe('GATE_FAILED');
+    const cash = { initial_cash: '100000.00' };
+    await expect(api.promoteMlModel('demo-ml-lightgbm', cash, 'failed')).rejects.toMatchObject({
+      status: 422, body: { code: 'GATE_NOT_PASSED' },
+    });
+    expect((await api.evaluateMlModel(trained.model_id)).data.status).toBe('VERIFIED');
+    await expect(api.promoteMlModel(trained.model_id, cash, '')).rejects.toMatchObject({
+      status: 400, body: { code: 'MISSING_IDEMPOTENCY_KEY' },
+    });
+    const { data: receipt } = await api.promoteMlModel(trained.model_id, cash, 'promote-ml');
+    expect((await api.promoteMlModel(trained.model_id, cash, 'promote-ml')).data).toEqual(receipt);
+    await expect(api.promoteMlModel(trained.model_id, cash, 'another-key')).rejects.toMatchObject({
+      status: 409, body: { code: 'ALREADY_ACTIVE' },
+    });
+    expect((await api.mlModel(trained.model_id)).data.status).toBe('PAPER_ACTIVE');
+    expect((await api.portfolios()).data.items).toEqual([expect.objectContaining({ portfolio_id: receipt.portfolio_id })]);
+    expect((await api.dashboard(receipt.portfolio_id)).data.cash).toBe(cash.initial_cash);
+  });
+});
