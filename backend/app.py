@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, Request
@@ -25,6 +25,7 @@ from .market.store import MarketStore
 from .paper.api import create_paper_router
 from .paper.service import PaperTradingService
 from .quant.backtest import BacktestEvaluator, EvaluationInput, WalkForwardBacktestEvaluator, load_history
+from .quant.factors import list_factor_catalog
 from .quant.matching import ExecutionTerms
 from .quant.requests import BacktestRequest, PromoteRequest, StrategyRequest, StrategyVersionRequest
 from .quant.sandbox import SubprocessSandbox
@@ -198,6 +199,10 @@ def create_app(
                 raise
 
         return await run_in_threadpool(evaluate_and_save)
+
+    @app.get("/api/v1/factors/catalog")
+    def factor_catalog(family: Literal["kbar", "rolling"] | None = None):
+        return {"items": list_factor_catalog(family)}
 
     @app.post("/api/v1/strategies/{strategy_id}/promote")
     def promote(

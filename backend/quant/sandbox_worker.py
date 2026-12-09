@@ -5,7 +5,9 @@ import builtins
 import json
 import math
 import os
+import runpy
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 
@@ -27,6 +29,7 @@ EXPORTS = {
         "nanmean", "percentile", "sign", "sqrt", "std", "sum", "where",
     )),
     "pandas": frozenset(("DataFrame", "Series", "isna", "notna", "to_datetime", "to_numeric")),
+    "quant_factors": frozenset(("compute_factors",)),
 }
 ATTRIBUTES = frozenset((
     "at", "columns", "empty", "iat", "iloc", "index", "loc", "shape", "values",
@@ -79,7 +82,7 @@ def validate(code):
         if isinstance(node, ast.Attribute) and (node.attr not in ATTRIBUTES or not isinstance(node.ctx, ast.Load)):
             raise ValueError(f"Signal attribute is not permitted: {node.attr}")
         if isinstance(node, ast.Import) and any(alias.name not in EXPORTS for alias in node.names):
-            raise ValueError("Only math, numpy and pandas imports are permitted")
+            raise ValueError("Only math, numpy, pandas and quant_factors imports are permitted")
         if isinstance(node, ast.ImportFrom) and (
             node.level or node.module not in EXPORTS
             or any(alias.name not in EXPORTS[node.module] for alias in node.names)
@@ -158,6 +161,15 @@ def run():
         name: SimpleNamespace(**{key: getattr(module, key) for key in EXPORTS[name]})
         for name, module in modules.items()
     }
+    # Isolated Python omits the script directory from sys.path. Load only the
+    # trusted sibling file, without widening module resolution for strategies.
+    factors = runpy.run_path(str(Path(__file__).with_name("factors.py")))
+
+    class FactorModule:
+        __slots__ = ()
+        compute_factors = staticmethod(factors["compute_factors"])
+
+    restricted["quant_factors"] = FactorModule()
 
     def import_numeric(name, globals=None, locals=None, fromlist=(), level=0):
         return restricted[name]
