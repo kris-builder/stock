@@ -110,7 +110,6 @@ textarea { @apply w-full resize-y; }
 .feature-card { @apply grid min-w-0 content-start gap-2 rounded-lg border p-3 text-sm; border-color: var(--border); background: #152236; overflow-wrap: anywhere; }
 .feature-details summary { @apply cursor-pointer font-semibold; }
 .feature-details[open] > summary { @apply mb-3; }
-.factor-formula { @apply rounded px-2 py-1; color: #a4ebd6; background: #0d1726; }
 .source-link { @apply underline; color: var(--accent); }
 .eod-overlay-option { @apply min-h-10; }
 .receipt-overlay { @apply ml-2; }

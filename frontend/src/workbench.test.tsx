@@ -6,7 +6,7 @@ import { createDemoTransport } from './demo';
 import { Diagnostics } from './diagnostics';
 import { AnomalyRadar } from './market';
 import { AttributionReviewCard, Promote } from './paper';
-import { FactorCatalog, MemoryPool } from './research';
+import { MemoryPool, Research } from './research';
 import { RiskOverlayCard } from './risk';
 
 describe('workbench report markup', () => {
@@ -75,14 +75,12 @@ describe('Phase 2 workbench markup', () => {
     expect(html).not.toContain('>' + raw + '<');
   }
 
-  it('shows the factor family, formula and minimum warmup in the catalog', async () => {
-    const { data } = await api.factorsCatalog('rolling');
-    const html = renderToStaticMarkup(<FactorCatalog items={data.items} />);
-    expect(html).toContain('ROC_20');
-    expect(html).toContain('rolling');
-    expect(html).toContain('close / shift(close, 20) - 1');
-    expectDecimal(html, '21', '21 日');
-    expect(html).not.toContain('KMID');
+  it('shows the research memory pool without the factor catalog', () => {
+    const html = renderToStaticMarkup(
+      <Research api={api} demo strategies={[]} prompt="" onPromptChange={onResearch} onComplete={onResearch} />,
+    );
+    expect(html).toContain('跨轮研究记忆池 (RD-Agent)');
+    expect(html).not.toContain('安全因子库');
   });
 
   it('shows reusable research knowledge, the SOTA badge and formatted OOS metrics', async () => {
