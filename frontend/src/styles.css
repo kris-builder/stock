@@ -65,13 +65,19 @@ textarea { @apply w-full resize-y; }
 .tag { @apply inline-flex items-center rounded-md px-2 py-1 text-xs; color: #bbcbdf; background: #213249; }
 .positive { color: var(--accent); }
 .negative { color: #ffa0ad; }
+.market-up { color: #f87171; }
+.market-down { color: #4ade80; }
+.summary-card { @apply border-l-2 text-sm; border-left-color: var(--accent); }
+.summary-card p + p { @apply mt-2; }
+.summary-card ul { @apply mt-2 list-disc pl-5; }
+.summary-card .tabular-nums { @apply font-semibold; }
 .benchmark { color: #9dbaff; }
 .muted, .empty { color: var(--muted); }
 .empty { @apply rounded-lg border border-dashed px-4 py-7 text-center text-sm; border-color: var(--border); }
 .note { @apply mt-3 text-sm; }
 .metrics-grid { @apply grid grid-cols-4 gap-3; }
 .metric { @apply flex min-w-0 flex-col gap-2 rounded-lg px-4 py-3; background: #152236; border: 1px solid var(--border); }
-.metric span { @apply text-xs; color: var(--muted); }
+.metric > span { @apply text-xs; color: var(--muted); }
 .metric strong { @apply break-words text-lg font-semibold; }
 .inner { @apply mb-4; }
 .split-grid { @apply grid gap-4; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
@@ -85,15 +91,32 @@ textarea { @apply w-full resize-y; }
 .timeline li.failed { border-left-color: #ffa0ad; }
 .timeline-heading { @apply flex flex-wrap items-center justify-between gap-2; }
 .timeline small { color: var(--muted); }
-.chart-legend { @apply flex flex-wrap items-center gap-x-2 gap-y-1 text-xs; color: var(--muted); }
-.chart-legend time { @apply mr-2; }
+.chart-legend { @apply flex items-center gap-3 overflow-x-auto whitespace-nowrap py-2 text-xs; color: var(--muted); }
+.chart-legend > * { flex: none; }
+.candle-chart .chart-legend > span { min-width: 8ch; }
+.candle-chart .chart-legend > span:nth-of-type(5),
+.candle-chart .chart-legend > span:nth-of-type(6) { min-width: 13ch; }
+.chart-legend .tabular-nums { @apply font-semibold; }
+.chart-legend .tabular-nums:not([class*="market-"], .negative, .positive, .benchmark) { color: #e5edf9; }
+.chart-toolbar { @apply mt-1 flex flex-wrap items-center gap-x-4 gap-y-2; }
+.pills { @apply flex flex-wrap items-center gap-1.5; }
+.pills button { @apply min-h-8 rounded-full border px-3 py-1 text-xs; color: var(--muted); border-color: var(--border); }
+.pills button:hover:not(:disabled) { background: #213249; color: #e5edf9; }
+.pills button[aria-pressed="true"] { color: var(--accent); background: #17322f; border-color: #2a5249; }
+.pills button:disabled { opacity: .45; }
+.prompt-suggestions button { text-align: left; }
 .chart-canvas { @apply mt-2 w-full; height: 320px; }
+.chart-canvas.tall { height: 440px; }
 .chart-canvas.short { height: 190px; }
 .table-wrap { @apply overflow-x-auto; }
 table { @apply w-full border-collapse text-left text-sm whitespace-nowrap; }
 th, td { @apply px-3 py-2.5; border-bottom: 1px solid var(--border); }
 th { @apply text-xs font-medium; color: var(--muted); }
 tr:last-child td { border-bottom: 0; }
+.trade-table { @apply grid gap-3; }
+.trade-table tbody tr:nth-child(even) { background: #152236; }
+.trade-table tbody tr:hover { background: #213249; }
+.trade-pagination { @apply justify-end text-xs; color: var(--muted); }
 .heat { @apply inline-block rounded px-2 py-1; background: #223249; }
 .heat.gain { color: #a4ebd6; background: #204740; }
 .heat.loss { color: #ffc0ca; background: #543040; }
@@ -115,4 +138,5 @@ tr:last-child td { border-bottom: 0; }
   .panel { @apply p-3; }
   .metrics-grid { @apply grid-cols-2; }
   .chart-canvas { height: 250px; }
+  .chart-canvas.tall { height: 320px; }
 }

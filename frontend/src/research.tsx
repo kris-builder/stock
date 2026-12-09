@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api } from './api';
-import type { ResearchEvent, ResearchRequest } from './contract';
-import { ErrorNotice, Metric, Panel, RequestId, useTask } from './ui';
+import type { ResearchEvent, ResearchRequest, StrategyItem } from './contract';
+import { formatInteger, formatUsd } from './format';
+import { DecimalValue, ErrorNotice, Metric, Panel, RequestId, useTask } from './ui';
 import { etfs } from './universe';
 
 const labels: Record<ResearchEvent['event'], string> = {
@@ -10,10 +11,28 @@ const labels: Record<ResearchEvent['event'], string> = {
   run_completed: '研发完成', run_failed: '研发失败',
 };
 
-export function Research({ api, demo, onComplete }: {
-  api: Api; demo: boolean; onComplete: (strategyId: string | null) => void;
+export function buildPromptSuggestions(strategies: StrategyItem[], demo: boolean): string[] {
+  const recent = [...strategies].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const failed = recent.find((strategy) => strategy.status === 'GATE_FAILED');
+  const current = failed ?? recent.find((strategy) => strategy.status === 'PAPER_ACTIVE') ?? recent[0];
+  const available = etfs.filter(([symbol]) => current?.universe.includes(symbol));
+  const focus = available[0]?.[1] ?? etfs[0][1];
+  const rotation = available.find(([symbol]) => symbol !== '518880.SH')?.[1] ?? etfs[0][1];
+  return [
+    failed ? `复盘「${failed.name}」，优化回撤和参数稳健性。`
+      : current ? `复盘「${current.name}」，检查样本外表现。`
+        : demo ? '复盘示例动量策略在不同市况中的表现。' : `评估${focus}的趋势信号与样本外回撤。`,
+    `验证${rotation}与黄金 ETF 的跨资产动量轮动。`,
+    `为${focus}验证波动率目标与双均线防守。`,
+    '比较沪深 300、黄金与纳指 ETF 的对冲效果，先核对行情覆盖。',
+  ];
+}
+
+export function Research({ api, demo, strategies, onComplete }: {
+  api: Api; demo: boolean; strategies: StrategyItem[]; onComplete: (strategyId: string | null) => void;
 }) {
   const task = useTask();
+  const [prompt, setPrompt] = useState(demo ? '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。' : '');
   const [events, setEvents] = useState<ResearchEvent[]>([]);
   const [runInfo, setRunInfo] = useState<{ id: string; status: string; requestId: string | null } | null>(null);
   const [strategyId, setStrategyId] = useState<string | null>(null);
@@ -63,8 +82,12 @@ export function Research({ api, demo, onComplete }: {
           });
         }}>
           <fieldset className="stack" disabled={task.busy}>
+            <div className="pills prompt-suggestions" role="group" aria-label="研究建议">
+              {buildPromptSuggestions(strategies, demo).map((suggestion) =>
+                <button key={suggestion} type="button" onClick={() => setPrompt(suggestion)}>{suggestion}</button>)}
+            </div>
             <label>策略想法<textarea name="prompt" rows={5} required placeholder="描述要验证的信号、持仓规则和换仓周期"
-              defaultValue={demo ? '验证沪深 300 ETF 的动量轮动策略，并检查不同市况下的表现。' : ''} /></label>
+              value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
             <fieldset className="universe"><legend>ETF 标的池</legend>
               {etfs.map(([symbol, name], index) => <label className="choice" key={symbol}>
                 <input type="checkbox" name="universe" value={symbol} defaultChecked={index === 0} /> {name} <code>{symbol}</code>
@@ -83,17 +106,19 @@ export function Research({ api, demo, onComplete }: {
       </Panel>
       <Panel title="LangGraph 节点轨迹" beside={task.busy && <span className="tag positive">接收中</span>}>
         <div className="metrics-grid research-metrics">
-          <Metric label="输入 Token" value={latest?.data.token_usage.prompt_tokens ?? '—'} />
-          <Metric label="输出 Token" value={latest?.data.token_usage.completion_tokens ?? '—'} />
-          <Metric label="总 Token" value={latest?.data.token_usage.total_tokens ?? '—'} />
-          <Metric label="估算成本 (USD)" value={latest?.data.estimated_cost_usd ?? '—'} />
+          <Metric label="输入 Token" value={<DecimalValue raw={latest?.data.token_usage.prompt_tokens} formatted={formatInteger(latest?.data.token_usage.prompt_tokens)} />} />
+          <Metric label="输出 Token" value={<DecimalValue raw={latest?.data.token_usage.completion_tokens} formatted={formatInteger(latest?.data.token_usage.completion_tokens)} />} />
+          <Metric label="总 Token" value={<DecimalValue raw={latest?.data.token_usage.total_tokens} formatted={formatInteger(latest?.data.token_usage.total_tokens)} />} />
+          <Metric label="估算成本 (USD)" value={<DecimalValue raw={latest?.data.estimated_cost_usd} formatted={formatUsd(latest?.data.estimated_cost_usd)} />} />
         </div>
         {events.length === 0 && <p className="empty">启动研发后，节点进度与成本将实时显示。</p>}
         <ol className="timeline" aria-live="polite">
           {events.map(({ event, data }) => <li key={data.event_id} className={event === 'run_failed' ? 'failed' : ''}>
             <div className="timeline-heading"><b>{data.node}</b><span className="tag">{labels[event]}</span></div>
             <p>{data.summary}</p>
-            <small>第 {data.iteration} 轮 · <time dateTime={data.timestamp}>{data.timestamp}</time> · {data.token_usage.total_tokens} Token · USD {data.estimated_cost_usd}</small>
+            <small>第 <DecimalValue raw={data.iteration} formatted={formatInteger(data.iteration)} /> 轮 · <time dateTime={data.timestamp}>{data.timestamp}</time>
+              {' · '}<DecimalValue raw={data.token_usage.total_tokens} formatted={formatInteger(data.token_usage.total_tokens)} /> Token
+              {' · '}<DecimalValue raw={data.estimated_cost_usd} formatted={formatUsd(data.estimated_cost_usd)} /></small>
           </li>)}
         </ol>
         {complete && <button className="button secondary" type="button" onClick={() => onComplete(strategyId)}>查看策略诊断</button>}

@@ -42,7 +42,7 @@ export interface Bar {
   close: Decimal;
   volume: number | null;
   amount: Decimal | null;
-  pct_chg: Decimal | null;
+  pct_chg: Decimal | null; // Percentage points from the market feed (1.25 displays as 1.25%).
   upper_limit: Decimal | null;
   lower_limit: Decimal | null;
   is_suspended: boolean | null;
@@ -188,7 +188,7 @@ export interface BacktestReport {
       perturbed_value: Decimal;
       oos_sharpe: Decimal;
       oos_return: Decimal;
-      sharpe_drop_pct: Decimal;
+      sharpe_drop_pct: Decimal; // Percentage points, like delta_pct.
     }>;
   } | null;
   gate: { passed: boolean; reasons: string[] } | null;

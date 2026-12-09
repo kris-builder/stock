@@ -39,7 +39,7 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
   }
 
   useEffect(() => {
-    if (page !== 'diagnostics' && page !== 'paper') return;
+    if (page === 'market') return;
     let current = true;
     setList(null);
     api.strategies().then(({ data, requestId }) => {
@@ -93,7 +93,7 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
       {demo && <div className="notice demo-notice" role="status">契约演示模式 · 使用本地样本，切回 Live API 后连接后端。</div>}
       {page === 'market' && <Market api={api} keys={keys} demo={demo} />}
       {researchVisited && <div hidden={page !== 'research'}>
-        <Research api={api} demo={demo} onComplete={(id) => {
+        <Research api={api} demo={demo} strategies={strategies} onComplete={(id) => {
           setResearchUnlinked(!id);
           setStrategyId(id ?? '');
           navigate('diagnostics');
@@ -114,12 +114,12 @@ function Workbench({ demo, setDemo }: { demo: boolean; setDemo: (value: boolean)
           <RequestId id={detail?.id ?? list?.id ?? null} />
         </Panel>
         {current && <>
-          <Promote key={current.strategy_id} api={api} keys={keys} strategy={current} onPromoted={(portfolioId, requestId) => {
+          <Promote key={'promote-' + current.strategy_id} api={api} keys={keys} strategy={current} onPromoted={(portfolioId, requestId) => {
             setStrategy((item) => item && { ...item, status: 'PAPER_ACTIVE' });
             setPromotion({ portfolioId, requestId });
             navigate('paper');
           }} />
-          <BacktestForm key={current.strategy_id} api={api} strategy={current} onReport={updateReport} />
+          <BacktestForm key={'backtest-' + current.strategy_id} api={api} strategy={current} onReport={updateReport} />
           {current.latest_report
             ? <Diagnostics api={api} strategy={current} report={current.latest_report} />
             : <Panel title="回测诊断"><p className="empty">此策略暂无回测报告。</p></Panel>}

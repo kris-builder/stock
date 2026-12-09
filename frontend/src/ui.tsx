@@ -43,8 +43,14 @@ export function RequestId({ id }: { id: string | null }) {
   return id ? <small className="request-id">X-Request-Id <code>{id}</code></small> : null;
 }
 
-export function Panel({ title, children, beside }: { title: string; children: ReactNode; beside?: ReactNode }) {
-  return <section className="panel"><header className="panel-heading"><h2>{title}</h2>{beside}</header>{children}</section>;
+export function Panel({ title, children, beside, className }: { title: string; children: ReactNode; beside?: ReactNode; className?: string }) {
+  return <section className={className ? 'panel ' + className : 'panel'}><header className="panel-heading"><h2>{title}</h2>{beside}</header>{children}</section>;
+}
+
+export function DecimalValue({ raw, formatted, className }: {
+  raw: string | number | null | undefined; formatted: string; className?: string;
+}) {
+  return <span title={raw != null ? String(raw) : undefined} className={className ? 'tabular-nums ' + className : 'tabular-nums'}>{formatted}</span>;
 }
 
 export function Metric({ label, value }: { label: string; value: ReactNode }) {
@@ -56,7 +62,7 @@ export function Table({ headers, rows, empty = '暂无记录。' }: {
 }) {
   if (!rows.length) return <p className="empty">{empty}</p>;
   return <div className="table-wrap"><table>
-    <thead><tr>{headers.map((name) => <th key={name} scope="col">{name}</th>)}</tr></thead>
-    <tbody>{rows.map(({ id, cells }) => <tr key={id}>{cells.map((cell, index) => <td key={headers[index]}>{cell}</td>)}</tr>)}</tbody>
+    <thead><tr>{headers.map((name, index) => <th key={name + '-' + index} scope="col">{name}</th>)}</tr></thead>
+    <tbody>{rows.map(({ id, cells }) => <tr key={id}>{cells.map((cell, index) => <td key={headers[index] + '-' + index}>{cell}</td>)}</tr>)}</tbody>
   </table></div>;
 }
