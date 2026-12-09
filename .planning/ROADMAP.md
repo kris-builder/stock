@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | `Phase 01` | `.archive/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台（含 Wave 4.5） | `verified` | 无 |
 | `Phase 02` | `.archive/phases/02-alpha-and-wheels/` | 经典无量纲安全因子库 + 统一单步引擎 + 跨运行假设记忆池 + 多专家风控辩论引证 + 财搭子异动雷达与自然语言复盘（Spec `0003`） | `verified` | `Phase 01` |
-| `Phase 03` | `.planning/phases/03-rolling-ml-alpha/` | Python 滚动机器学习多因子引擎（`Ridge` + `LightGBM`、严格标签隔离的 Walk-Forward 滚动训练、OOS IC/RankIC/ICIR 诊断与模拟盘自动重训） | `in_progress` | `Phase 02` |
+| `Phase 03` | `.planning/phases/03-rolling-ml-alpha/` | Python 滚动机器学习多因子引擎（`Ridge` + `LightGBM`、严格标签隔离的 Walk-Forward 滚动训练、OOS IC/RankIC/ICIR 诊断与模拟盘自动重训） | `verified` | `Phase 02` |
 | `Phase 04` | `.planning/backlog/` | 美股 `MarketAdapter`、沪深 300/中证 500 个股池、飞书/邮件定时日报与实盘桥接 | `pending` | `Phase 03` |
 
 ## Dependency Wave 排期规则
@@ -21,7 +21,7 @@
 | Wave | 切片 | 并行性 | 共享资源/端口所有者 | 状态 |
 | --- | --- | --- | --- | --- |
 | `Wave 1` | `01-ml-dataset-and-rolling-engine` / `02-ml-alpha-workbench-ui` | **双路并行**（前后端与迁移零重叠） | `01` 独占 `pyproject.toml`、`backend/quant/ml_*`、Migration `009`、`backend/app.py` ML 路由、`18011`；`02` 独占 `frontend/`、`15173`（严格按 `API_CONTRACT.md` 开发） | `verified` |
-| `Wave 2` | `03-ml-walkforward-gate-and-paper-eod`（ML Walk-Forward/稳健性门禁与模拟盘因果重训） | 串行收官（`Blocked by: 01`） | 独占 `backend/paper/` 因果重训接入、ML 门禁与晋升闭环、`18012` | `ready` |
+| `Wave 2` | `03-ml-walkforward-gate-and-paper-eod`（ML Walk-Forward/稳健性门禁与模拟盘因果重训） | 串行收官（`Blocked by: 01`） | 独占 `backend/paper/` 因果重训接入、ML 门禁与晋升闭环、`18012` | `verified` |
 
 ### Phase 02 Wave 划分（`02-alpha-and-wheels`，3-Wave 高并发 DAG）
 

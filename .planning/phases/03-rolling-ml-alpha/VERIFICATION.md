@@ -9,3 +9,12 @@
   - `SimpleImputer(strategy="median")` 与 `StandardScaler` 仅在折内 `fit`。
   - 全链路接口与前端 DOM 零 `formula` 或缩放器内部参数外泄；前端零账本计算且缺省 IC 正确显示 `—`。
 - **真实 5-ETF 485-Bar Smoke Gate**：`Ridge` 与 `LightGBM` 均在真实日线上完成 18 次严格隔离重训与 360 天样本外净值撮合，输出真实诊断数值并暴露合理风险与过拟合差异。
+
+## Wave 2 独立审查（`APPROVED`）与回归验收
+
+- **跨模型只读审查**：4 项门禁全部通过，确认零修改 `frontend/`、`docs/` 与历史迁移，前后契约（`MLGateReport`、`MLPromoteResponse`）与错误码完全对齐。
+- **因果隔离与事务原子性**：
+  - 模拟盘 `run-eod` 多日连续重训经未来行情扰动对比证实对结算日之后价格逐字节免疫，周期边界（`retrain_every_days`）、`RiskOverlay`、`/reviews` 与同日重放全部通过实测。
+  - `promote` 在 SQLite `BEGIN IMMEDIATE` 内原子校验幂等回执与门禁并并发去重。
+- **真实 5 只 ETF Wave 2 Smoke Gate**：实测 `ridge_default`（6 组扰动）、`lgbm_default`（8 组扰动）与 `ridge_conservative`（6 组扰动）均准确产出 `GATE_FAILED` 与详细原因，并触发 `/promote` `422 GATE_NOT_PASSED` 拦截；全程零 `formula` 或缩放器内部信息外泄。
+- **全量回归水位**：后端 `165 passed`，前端 `46 passed` 且构建通过。

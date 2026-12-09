@@ -4,8 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` Wave 1 已完成独立审查、全量回归与真实 5 只 ETF 485 日线 Smoke 门禁，Wave 2（门禁+模拟盘因果重训）就绪。
-- **基线版本 / 迁移水位**：Migrations `001`–`009`（新增 `ml_model_run`），后端 156/156、前端 46/46。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
+- **当前里程碑**：`Phase 3 (03-rolling-ml-alpha)` Wave 1 与 Wave 2 全部完成独立审查、全量回归与真实 5 只 ETF Smoke 门禁，Phase 3 验收收官待合并。
+- **基线版本 / 迁移水位**：Migrations `001`–`009`（新增 `ml_model_run`），后端 165/165、前端 46/46。CI 启用 `ci.yml` 和 `docs-check.yml`，pre-commit 启用暂存区密钥检查。保留 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` 显式报错与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
 

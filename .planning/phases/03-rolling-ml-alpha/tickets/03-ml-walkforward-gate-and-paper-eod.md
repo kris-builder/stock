@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/03-rolling-ml-alpha/`
 - **关联 Spec**：`docs/specs/0004-rolling-ml-alpha-engine.md`
-- **Status**：`ready-for-agent`
+- **Status**：`verified`
 - **Blocked by**：`01-ml-dataset-and-rolling-engine`
 
 ## 必读文档指针
@@ -28,6 +28,6 @@
 
 ## Acceptance criteria
 
-- [ ] **场景 1（Walk-Forward 与超参稳健性门禁）**：样本不足时被 `422` 拒绝；完整样本评估后正确产出 `VERIFIED` / `GATE_FAILED` 与逐项参数扰动报告。
-- [ ] **场景 2（受控晋升与防越界）**：未过门禁晋升返回 `422 GATE_NOT_PASSED`；过门禁晋升返回 `200 PAPER_ACTIVE` 并支持幂等重放与冲突拦截。
-- [ ] **场景 3（模拟盘因果重训与同日重放）**：连续多日推进 `run-eod` 时模型重训只见结算日前历史行情，与 `RiskOverlay`、归因复盘及同日幂等重放完全兼容。
+- [x] **场景 1（Walk-Forward 与超参稳健性门禁）**：样本不足时被 `422` 拒绝；完整样本评估后正确产出 `VERIFIED` / `GATE_FAILED` 与逐项参数扰动报告。
+- [x] **场景 2（受控晋升与防越界）**：未过门禁晋升返回 `422 GATE_NOT_PASSED`；过门禁晋升返回 `200 PAPER_ACTIVE` 并支持幂等重放与冲突拦截。
+- [x] **场景 3（模拟盘因果重训与同日重放）**：连续多日推进 `run-eod` 时模型重训只见结算日前历史行情，与 `RiskOverlay`、归因复盘及同日幂等重放完全兼容。
