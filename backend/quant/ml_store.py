@@ -5,10 +5,11 @@ from pathlib import Path
 import sqlite3
 
 from ..market.models import MarketError
-from .strategy_store import _json, _now, new_id
+from .strategy_store import StrategyStore, _json, _now, new_id
 
 
 CREATE_SCOPE = "ml.create"
+PROMOTE_SCOPE = "ml.promote"
 IDENTITY_FIELDS = ("name", "model_type", "universe", "benchmark_symbol", "start_date", "end_date")
 JSON_FIELDS = ("universe", "config", "diagnostics", "oos_summary", "equity_curve", "refit_audit", "gate")
 
@@ -34,10 +35,10 @@ class MLStore:
             yield db
 
     @staticmethod
-    def _receipt(db, key, digest):
+    def _receipt(db, key, digest, scope=CREATE_SCOPE):
         receipt = db.execute(
             "SELECT request_hash, response_json FROM operation_receipt "
-            "WHERE actor_scope = ? AND idempotency_key = ?", (CREATE_SCOPE, key),
+            "WHERE actor_scope = ? AND idempotency_key = ?", (scope, key),
         ).fetchone()
         if receipt is None:
             return None
@@ -84,9 +85,17 @@ class MLStore:
 
     def detail(self, model_id):
         with self._db() as db:
-            row = db.execute("SELECT * FROM ml_model_run WHERE id = ?", (model_id,)).fetchone()
+            return self._detail(self._model(db, model_id))
+
+    @staticmethod
+    def _model(db, model_id):
+        row = db.execute("SELECT * FROM ml_model_run WHERE id = ?", (model_id,)).fetchone()
         if row is None:
             raise MarketError(404, "ML_MODEL_NOT_FOUND", "ML model does not exist")
+        return row
+
+    @staticmethod
+    def _detail(row):
         fields = ("name", "model_type", "status", "strategy_id", "version_id",
                   "benchmark_symbol", "start_date", "end_date", "created_at")
         result = {field: row[field] for field in fields}
@@ -95,6 +104,63 @@ class MLStore:
             value = row[f"{field}_json"]
             result[field] = json.loads(value) if value is not None else None
         return result
+
+    def save_gate(self, model_id, gate):
+        with self._db(write=True) as db:
+            model = self._model(db, model_id)
+            if model["status"] == "PAPER_ACTIVE":
+                raise MarketError(409, "ALREADY_ACTIVE", "ML model has already been promoted")
+            status = "VERIFIED" if gate["passed"] else "GATE_FAILED"
+            db.execute("UPDATE ml_model_run SET status = ?, gate_json = ? WHERE id = ?", (
+                status, _json(gate), model_id,
+            ))
+            return self._detail(self._model(db, model_id))
+
+    def promote(self, model_id, initial_cash, key, request_id):
+        digest = create_digest({"model_id": model_id, "initial_cash": initial_cash})
+        with self._db(write=True) as db:
+            if (replayed := self._receipt(db, key, digest, PROMOTE_SCOPE)) is not None:
+                return replayed
+            model = self._model(db, model_id)
+            if model["status"] == "PAPER_ACTIVE" or model["strategy_id"] is not None:
+                raise MarketError(409, "ALREADY_ACTIVE", "ML model has already been promoted")
+            gate = json.loads(model["gate_json"]) if model["gate_json"] else None
+            if model["status"] != "VERIFIED" or not gate or not gate["passed"]:
+                raise MarketError(
+                    422, "GATE_NOT_PASSED", "ML model has not passed the promotion gate",
+                    [{"reason": reason} for reason in gate["reasons"]] if gate else [],
+                )
+
+            now, strategy_id, portfolio_id = _now(), new_id(), new_id()
+            db.execute(
+                """INSERT INTO strategy
+                (id, name, description, universe_json, benchmark_symbol, status, created_at, updated_at)
+                VALUES (?, ?, '', ?, ?, 'PAPER_ACTIVE', ?, ?)""",
+                (strategy_id, model["name"], model["universe_json"], model["benchmark_symbol"], now, now),
+            )
+            params = {"ml_model_id": model_id, "config": json.loads(model["config_json"])}
+            version_id = StrategyStore._insert_version(db, strategy_id, 1, "# ML-backed strategy", params, now)["version_id"]
+            db.execute(
+                """INSERT INTO paper_portfolio
+                (id, strategy_id, active_strategy_version_id, initial_cash, cash, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'PAPER_ACTIVE', ?, ?)""",
+                (portfolio_id, strategy_id, version_id, initial_cash, initial_cash, now, now),
+            )
+            db.execute(
+                "UPDATE ml_model_run SET status = 'PAPER_ACTIVE', strategy_id = ?, version_id = ? WHERE id = ?",
+                (strategy_id, version_id, model_id),
+            )
+            response = {
+                "portfolio_id": portfolio_id, "strategy_id": strategy_id, "version_id": version_id,
+                "model_id": model_id, "status": "PAPER_ACTIVE",
+            }
+            db.execute(
+                """INSERT INTO operation_receipt
+                (actor_scope, idempotency_key, request_hash, request_id, receipt_id, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (PROMOTE_SCOPE, key, digest, request_id, new_id(), _json(response), now),
+            )
+            return response
 
     def list(self):
         with self._db() as db:
