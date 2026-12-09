@@ -1,5 +1,6 @@
 from decimal import Decimal, ROUND_DOWN, localcontext
 from fractions import Fraction
+from itertools import chain
 from math import isfinite
 
 import numpy as np
@@ -11,10 +12,10 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ..market.models import MarketError
-from .backtest import MarketHistory, _metrics
+from .backtest import MarketHistory, WalkForwardBacktestEvaluator, _metrics
 from .factors import FACTOR_CATALOG, compute_factors
 from .matching import ExecutionTerms, Portfolio
-from .ml_requests import MLCreateRequest
+from .ml_requests import MLConfig, MLCreateRequest
 from .stepper import step_session
 
 
@@ -22,17 +23,17 @@ FEATURE_LABELS = {item["name"]: item["description"] for item in FACTOR_CATALOG}
 METRIC_NAMES = ("total_return", "annualized_return", "sharpe_ratio", "max_drawdown")
 
 
-def _dataset(market, universe, horizon):
+def _dataset(days, adjusted, universe, horizon):
     # Row layout is [trading day, symbol, feature]. Only trailing factor
     # operators see the full price array. Forward labels stay separate.
     bars = pd.DataFrame([
-        {"symbol": symbol, **market.adjusted[day][symbol]}
-        for day in market.days for symbol in universe
+        {"symbol": symbol, **adjusted[day][symbol]}
+        for day in days for symbol in universe
     ])
     features = compute_factors(bars, normalize=False).to_numpy()
-    close = bars["close"].to_numpy(dtype=float).reshape(len(market.days), len(universe))
+    close = bars["close"].to_numpy(dtype=float).reshape(len(days), len(universe))
     labels = close[horizon:] / close[:-horizon] - 1
-    return features.reshape(len(market.days), len(universe), -1), labels
+    return features.reshape(len(days), len(universe), -1), labels
 
 
 def _fit(model_type, hyperparams, features, labels):
@@ -47,6 +48,30 @@ def _fit(model_type, hyperparams, features, labels):
         SimpleImputer(strategy="median"), StandardScaler().set_output(transform="pandas"), model,
     )
     return pipeline.fit(features, labels)
+
+
+def _fit_window(model_type, config, features, labels, refit_index):
+    end = refit_index - config.horizon_days + 1
+    first = end - config.train_window_days if config.window_mode == "rolling" else 0
+    train = features[first:end].reshape(-1, features.shape[-1])
+    realized = labels[first:end]
+    pipeline = _fit(model_type, config.hyperparams, train, realized.ravel())
+    return pipeline, first, end, train, realized
+
+
+def paper_target_weights(model_type: str, config: MLConfig, universe, adjusted):
+    days = sorted(adjusted)
+    first_signal = config.train_window_days + config.horizon_days - 1
+    signal_index = len(days) - 1
+    if signal_index < first_signal:
+        return {}
+    refit_index = signal_index - (signal_index - first_signal) % config.retrain_every_days
+    features, labels = _dataset(days, adjusted, universe, config.horizon_days)
+    # A refit may only use labels realized by its scheduled refit day.
+    pipeline, *_ = _fit_window(model_type, config, features, labels, refit_index)
+    return _target_weights(
+        universe, pipeline.predict(features[signal_index]), config.top_k, config.max_weight, config.min_score,
+    )
 
 
 def _target_weights(universe, scores, top_k, max_weight, min_score):
@@ -121,14 +146,31 @@ def _top_features(pipeline):
 
 
 def run_ml_backtest(market: MarketHistory, config: MLCreateRequest) -> dict:
+    metrics, report = _simulate_ml(market, config, collect_diagnostics=True)
+    return {**report, "oos_summary": {name: metrics[name] for name in METRIC_NAMES}}
+
+
+def ml_oos_metrics(market: MarketHistory, config: MLCreateRequest) -> dict:
+    metrics, _ = _simulate_ml(market, config, collect_diagnostics=False)
+    return metrics
+
+
+def _simulate_ml(market, config, *, collect_diagnostics):
     days = market.days
     horizon, window = config.horizon_days, config.train_window_days
     minimum_days = window + horizon + 2
     if len(days) < minimum_days:
         raise MarketError(422, "INSUFFICIENT_MARKET_DATA", f"ML training needs at least {minimum_days} aligned trading days")
 
-    features, labels = _dataset(market, config.universe, horizon)
+    features, labels = _dataset(days, market.adjusted, config.universe, horizon)
     first_signal = window + horizon - 1
+    signal_indices = range(first_signal, len(days) - 1)
+    signals = signal_indices
+    if not collect_diagnostics:
+        # Preserve the model schedule and ledger across the contiguous OOS folds.
+        signals = chain.from_iterable(
+            signal_indices[start:end] for start, end in WalkForwardBacktestEvaluator._fold_ranges(len(signal_indices))
+        )
     benchmark_start = market.benchmark[days[first_signal]]
     cash = Decimal(config.initial_cash)
     terms = ExecutionTerms(Decimal(config.commission_rate), Decimal(config.min_commission), config.slippage_bps)
@@ -137,27 +179,25 @@ def run_ml_backtest(market: MarketHistory, config: MLCreateRequest) -> dict:
     peak = cash
 
     with localcontext(prec=80):
-        for index in range(first_signal, len(days) - 1):
+        for index in signals:
             if (index - first_signal) % config.retrain_every_days == 0:
-                last = index - horizon
-                first = last - window + 1 if config.window_mode == "rolling" else 0
-                train = features[first:last + 1].reshape(-1, features.shape[-1])
-                realized = labels[first:last + 1]
-                pipeline = _fit(config.model_type, config.hyperparams, train, realized.ravel())
-                for scores, actual in zip(pipeline.predict(train).reshape(realized.shape), realized):
-                    if (correlations := _correlations(scores, actual)) is not None:
-                        train_ics.append(correlations[0])
-                audit.append({
-                    "signal_date": days[index].isoformat(),
-                    "train_start_date": days[first].isoformat(),
-                    "train_end_date": days[last].isoformat(),
-                    "max_label_date": days[last + horizon].isoformat(),
-                    "train_samples": realized.size,
-                })
+                pipeline, first, end, train, realized = _fit_window(config.model_type, config, features, labels, index)
+                if collect_diagnostics:
+                    for scores, actual in zip(pipeline.predict(train).reshape(realized.shape), realized):
+                        if (correlations := _correlations(scores, actual)) is not None:
+                            train_ics.append(correlations[0])
+                    audit.append({
+                        "signal_date": days[index].isoformat(),
+                        "train_start_date": days[first].isoformat(),
+                        "train_end_date": days[end - 1].isoformat(),
+                        "max_label_date": days[index].isoformat(),
+                        "train_samples": realized.size,
+                    })
 
             scores = pipeline.predict(features[index])
-            if index < len(labels) and (correlations := _correlations(scores, labels[index])) is not None:
-                oos_ics.append(correlations)
+            if collect_diagnostics and index < len(labels):
+                if (correlations := _correlations(scores, labels[index])) is not None:
+                    oos_ics.append(correlations)
 
             targets = _target_weights(config.universe, scores, config.top_k, config.max_weight, config.min_score)
             day = days[index + 1]
@@ -172,12 +212,14 @@ def run_ml_backtest(market: MarketHistory, config: MLCreateRequest) -> dict:
             })
         metrics = _metrics(curve, trades, cash, include_first=True)
 
+    if not collect_diagnostics:
+        return metrics, None
     ics, rank_ics = zip(*oos_ics) if oos_ics else ((), ())
     ic_mean, icir = _mean_and_ir(ics)
     rank_ic_mean, rank_icir = _mean_and_ir(rank_ics)
     # Each refit contributes its valid daily training cross sections.
     is_ic = np.mean(train_ics) if train_ics else None
-    return {
+    return metrics, {
         "diagnostics": {
             "oos_ic_mean": _number(ic_mean), "oos_rank_ic_mean": _number(rank_ic_mean),
             "oos_icir": _number(icir), "oos_rank_icir": _number(rank_icir),
@@ -186,7 +228,6 @@ def run_ml_backtest(market: MarketHistory, config: MLCreateRequest) -> dict:
             "valid_ic_days": len(oos_ics), "refit_count": len(audit),
             "top_features": _top_features(pipeline),
         },
-        "oos_summary": {name: metrics[name] for name in METRIC_NAMES},
         "equity_curve": curve,
         "refit_audit": audit,
     }

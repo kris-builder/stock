@@ -41,7 +41,9 @@ class PaperTradingService:
         self.sandbox = sandbox
         self.terms = replace(terms, fill_on="open")
         with closing(sqlite3.connect(store.ledger)) as db:
-            for migration in ("004_paper_trading.sqlite.sql", "008_attribution_review.sqlite.sql"):
+            for migration in (
+                "004_paper_trading.sqlite.sql", "008_attribution_review.sqlite.sql", "009_ml_model.sqlite.sql",
+            ):
                 db.executescript((MIGRATIONS / migration).read_text("utf-8"))
 
     @contextmanager
@@ -248,7 +250,11 @@ class PaperTradingService:
                     """, (portfolio_id,)).fetchone()
                     positions = self._positions(db, portfolio_id)
                     strategy = db.execute(
-                        "SELECT code, params_json FROM strategy_version WHERE id = ?", (account["version_id"],),
+                        """SELECT v.code, v.params_json, m.model_type AS ml_model_type, m.config_json AS ml_config
+                        FROM strategy_version v LEFT JOIN ml_model_run m
+                          ON m.version_id = v.id AND m.strategy_id = v.strategy_id
+                        WHERE v.id = ? AND v.strategy_id = ?""",
+                        (account["version_id"], account["strategy_id"]),
                     ).fetchone()
                     overlay = self._active_overlay(db, trade_date, account["universe_json"]) if apply_risk_overlay else None
             if replay is None:
@@ -290,7 +296,18 @@ class PaperTradingService:
             costs[symbol] = Decimal(row["cost_basis"])
         quantities = {symbol: position.total for symbol, position in portfolio.positions.items()}
         weights = {}
-        if prior_bars:
+        if strategy["ml_model_type"] is not None:
+            from ..quant.ml_engine import paper_target_weights
+            from ..quant.ml_requests import MLConfig
+
+            adjusted = {}
+            for trade_date, rows in groupby(prior_bars, key=lambda row: row[0]):
+                daily = {symbol: bar for _, symbol, bar in rows}
+                if len(daily) == len(universe):
+                    adjusted[trade_date] = daily
+            config = MLConfig.model_validate_json(strategy["ml_config"])
+            weights = paper_target_weights(strategy["ml_model_type"], config, universe, adjusted)
+        elif prior_bars:
             history = []
             for trade_date, rows in groupby(prior_bars, key=lambda row: row[0]):
                 daily = {symbol: bar for _, symbol, bar in rows}
