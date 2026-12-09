@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 1（`01-quant-agent-mvp` Waves 1–4 全部 6 切片）已通过异构审查与全栈集中验证，待人类批准合入 `main` 并实盘环境联调；Phase 2 已登记可复用开源轮子清单。
-- **活跃阶段目录**：`.planning/phases/01-quant-agent-mvp/`
-- **基线版本 / 迁移水位**：集成分支含 Migrations `001`–`005` 与 `frontend/` 完整工作台（后端 65/65、前端 12/12 + 构建全绿）。
+- **当前里程碑**：`Phase 1 (01-quant-agent-mvp)` 已合入 `main` 并归档至 `.archive/phases/01-quant-agent-mvp/`；待启动 `Phase 2`（Qlib 因子库 + RD-Agent 记忆池 + TradingAgents 风控辩论 + 实盘验证）。
+- **活跃阶段目录**：待启动 `.planning/phases/02-alpha-and-wheels/`
+- **基线版本 / 迁移水位**：`main` 基线含 Migrations `001`–`005`（DuckDB 行情仓 + SQLite WAL 账本/Checkpoint）与 `frontend/` 完整量化工作台（后端 65/65、前端 12/12 全绿）。
 
 ## 已生效的长期决策与隐性约束
 
