@@ -148,6 +148,22 @@ def create_app(
             "bars": request.app.state.store.bars("CN_ETF", symbol, adjust, first, last),
         }
 
+    @app.get("/api/v1/market/anomalies")
+    async def anomalies(
+        request: Request,
+        symbols: str | None = None,
+        as_of_date: str | None = None,
+        portfolio_id: str | None = None,
+    ):
+        from .market.anomalies import scan_anomalies
+
+        target = date_range(as_of_date, as_of_date)[0] if as_of_date is not None else None
+        selected = symbols.split(",") if symbols is not None else None
+        state = request.app.state
+        return await asyncio.get_running_loop().run_in_executor(
+            state.writer, scan_anomalies, state.store, selected, target, portfolio_id,
+        )
+
     @app.post("/api/v1/strategies", status_code=201)
     def create_strategy(payload: StrategyRequest, request: Request):
         return request.app.state.strategies.create(

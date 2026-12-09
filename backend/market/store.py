@@ -168,3 +168,56 @@ class MarketStore:
                 [adjust, market, symbol, start, end],
             ).fetchall()
         return [{"trade_date": day, **values} for day, values in rows]
+
+    def anomaly_history(
+        self, symbols: list[str] | None, target: date | None,
+    ) -> tuple[date | None, dict[str, list[dict]]]:
+        candidates = """
+            FROM market_bars_daily
+            WHERE market = 'CN_ETF'
+              AND (?::VARCHAR[] IS NULL OR symbol IN (SELECT unnest(?::VARCHAR[])))
+        """
+        with duckdb.connect(str(self.warehouse)) as db:
+            if target is None:
+                target = db.execute(
+                    "SELECT max(trade_date) " + candidates, [symbols, symbols],
+                ).fetchone()[0]
+            if target is None:
+                return None, {}
+            rows = db.execute(
+                "SELECT symbol, trade_date, qfq " + candidates + """
+                AND trade_date <= ?
+                QUALIFY row_number() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= 25
+                ORDER BY symbol, trade_date DESC
+                """,
+                [symbols, symbols, target],
+            ).fetchall()
+        history: dict[str, list[dict]] = {}
+        for symbol, day, values in rows:
+            history.setdefault(symbol, []).append({"trade_date": day, **values})
+        return target, history
+
+    def portfolio_universe(self, portfolio_id: str) -> list[str]:
+        with self._receipt_db() as db:
+            row = db.execute(
+                """
+                SELECT strategy.universe_json
+                FROM paper_portfolio JOIN strategy ON strategy.id = paper_portfolio.strategy_id
+                WHERE paper_portfolio.id = ?
+                """,
+                [portfolio_id],
+            ).fetchone()
+        if row is None:
+            raise MarketError(404, "PORTFOLIO_NOT_FOUND", "Paper portfolio does not exist")
+        return json.loads(row[0])
+
+    def portfolio_drawdown(self, portfolio_id: str, target: date) -> tuple[str, str] | None:
+        with self._receipt_db() as db:
+            return db.execute(
+                """
+                SELECT trade_date, drawdown FROM paper_nav_snapshot
+                WHERE portfolio_id = ? AND trade_date <= ?
+                ORDER BY trade_date DESC LIMIT 1
+                """,
+                [portfolio_id, target.isoformat()],
+            ).fetchone()
