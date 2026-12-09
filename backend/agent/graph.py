@@ -7,7 +7,7 @@ from typing import Annotated, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from pydantic import StringConstraints, ValidationError
+from pydantic import BeforeValidator, StringConstraints, ValidationError
 
 from ..market.models import MarketError
 from ..market.store import MarketStore
@@ -34,16 +34,25 @@ generate_target_weights(history_df, current_positions, params). history_df only 
 available through the signal date, with columns symbol, trade_date, open, high, low, close and volume.
 Return a dict of target weights by supplied symbol with nonnegative weights summing to at most one.
 Use only history, positions and params. Use no external data, I/O or network. Do not implement
-execution or use future observations. Apply any feedback from the previous trial."""
+execution or use future observations. Apply any feedback from the previous trial.
+You may add a short economic reason and tentative concise_knowledge. Use research_memory
+as historical evidence only, and do not claim measured results for the new proposal."""
 
 REFLECTOR_PROMPT = """Diagnose the failure of this ETF signal and give concise instructions for the next
 candidate. Use the supplied sandbox or out-of-sample gate feedback. Preserve the universe and
-signal interface. Do not bypass execution constraints, the sandbox, or the gate."""
+signal interface. Use research_memory as historical evidence only. Do not bypass
+execution constraints, the sandbox, or the gate."""
+
+
+OptionalNote = Annotated[str, BeforeValidator(lambda value: value if isinstance(value, str) else "")]
 
 
 class Proposal(StrategyVersionRequest):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    reason: OptionalNote = ""
+    concise_observation: OptionalNote = ""
+    concise_knowledge: OptionalNote = ""
 
 
 class ResearchState(TypedDict, total=False):
@@ -65,6 +74,8 @@ class ResearchState(TypedDict, total=False):
     retryable: bool
     passed: bool
     outcome: str
+    research_memory: str
+    memory_notes: dict[str, str]
 
 
 class ResearchGraph:
@@ -103,28 +114,36 @@ class ResearchGraph:
         if not self.research.claim(run_id):
             return
         try:
+            initial = {
+                **initial, "research_memory": self.research.build_memory_context(universe=initial["universe"]),
+            }
             state = self.graph.invoke(
                 initial, {"configurable": {"thread_id": run_id}, "recursion_limit": 16}, durability="sync",
             )
-            ids = {field: state.get(field) for field in ("strategy_id", "version_id", "report_id")}
-            if state["outcome"] == "completed":
-                self.emit(state, "run_completed", REFLECTOR, "Strategy passed the research gate", {
-                    **ids, "status": "VERIFIED",
-                })
-            else:
-                code = "MAX_ITERATIONS_REACHED" if state["retryable"] else state["failure_code"]
-                self.emit(state, "run_failed", REFLECTOR, state["failure"], {
-                    **ids, "code": code, "last_failure_code": state["failure_code"],
-                })
         except Exception:
             LOGGER.exception("Research graph failed for run %s", run_id)
             self.research.fail(run_id, "RESEARCH_EXECUTION_ERROR", "Research execution failed")
+            return
+
+        ids = {field: state.get(field) for field in ("strategy_id", "version_id", "report_id")}
+        if state["outcome"] == "completed":
+            event_type, summary = "run_completed", "Strategy passed the research gate"
+            payload = {**ids, "status": "VERIFIED"}
+        else:
+            code = "MAX_ITERATIONS_REACHED" if state["retryable"] else state["failure_code"]
+            event_type, summary = "run_failed", state["failure"]
+            payload = {**ids, "code": code, "last_failure_code": state["failure_code"]}
+        self.research.finish(
+            run_id, event_type, REFLECTOR, state["iteration"], summary, payload, notes=state.get("memory_notes"),
+        )
 
     def emit(self, state, event_type, node, summary, payload=None):
         self.research.emit(state["run_id"], event_type, node, state["iteration"], summary, payload)
 
     def complete(self, state, node, system, context):
         self.emit(state, "tool_called", node, "Request model completion", {"tool": "LLMProvider"})
+        if state["research_memory"]:
+            context = {**context, "research_memory": state["research_memory"]}
         completion = self.llm.complete(state["model_profile"], system=system, user=json.dumps(context, ensure_ascii=False))
         self.research.add_usage(state["run_id"], completion)
         return completion.content.strip()
@@ -138,7 +157,10 @@ class ResearchGraph:
         })
         if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
             content = content.split("\n", 1)[1][:-3]
-        reset = {"iteration": current["iteration"], "version_id": None, "report_id": None, "passed": False}
+        reset = {
+            "iteration": current["iteration"], "version_id": None, "report_id": None, "passed": False,
+            "memory_notes": {},
+        }
         try:
             proposal = Proposal.model_validate_json(content)
         except ValidationError:
@@ -156,6 +178,7 @@ class ResearchGraph:
         return {
             **reset, "strategy_id": version["strategy_id"], "version_id": version["version_id"], "trials": trials,
             "code": proposal.code, "params": proposal.params, "failure": "", "failure_code": "", "retryable": True,
+            "memory_notes": proposal.model_dump(include={"hypothesis", "reason", "concise_observation", "concise_knowledge"}),
         }
 
     def validate_sandbox(self, state: ResearchState):

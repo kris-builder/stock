@@ -5,7 +5,7 @@ from time import monotonic
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field, StringConstraints, field_validator
@@ -84,14 +84,14 @@ def open_research_service(
 
 
 def create_research_router() -> APIRouter:
-    router = APIRouter(prefix="/api/v1/research/runs")
+    router = APIRouter(prefix="/api/v1/research")
 
-    @router.post("", status_code=202)
+    @router.post("/runs", status_code=202)
     def start(payload: ResearchRequest, request: Request):
         run_id = request.app.state.research.start(payload)
         return {"run_id": run_id, "status": "PENDING"}
 
-    @router.get("/{run_id}/stream")
+    @router.get("/runs/{run_id}/stream")
     def stream(
         run_id: str, request: Request, last_event_id: Annotated[str | None, Header()] = None,
     ):
@@ -101,5 +101,9 @@ def create_research_router() -> APIRouter:
             service.stream(run_id, cursor), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @router.get("/memory")
+    def memory(request: Request, sota_only: bool = False, limit: int = Query(default=20, ge=1, le=100)):
+        return {"items": request.app.state.research.store.list_memory(sota_only=sota_only, limit=limit)}
 
     return router
