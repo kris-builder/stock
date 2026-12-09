@@ -47,12 +47,15 @@ class ResearchService:
         self.workers.submit(self.graph.run, {"run_id": run_id, **fields})
         return run_id
 
-    async def stream(self, run_id, cursor):
+
+def event_stream(page, run_id, cursor):
+    async def frames():
+        next_sequence = cursor
         last_message = monotonic()
         while True:
-            rows, terminal = await run_in_threadpool(self.store.page, run_id, cursor)
+            rows, terminal = await run_in_threadpool(page, run_id, next_sequence)
             for row in rows:
-                cursor = row["sequence"]
+                next_sequence = row["sequence"]
                 yield f'id: {row["id"]}\nevent: {row["event_type"]}\ndata: {row["data_json"]}\n\n'
                 last_message = monotonic()
             if rows:
@@ -63,6 +66,11 @@ class ResearchService:
                 yield ": keep-alive\n\n"
                 last_message = monotonic()
             await asyncio.sleep(0.15)
+
+    return StreamingResponse(
+        frames(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @contextmanager
@@ -97,10 +105,7 @@ def create_research_router() -> APIRouter:
     ):
         service = request.app.state.research
         cursor = service.store.cursor(run_id, last_event_id)
-        return StreamingResponse(
-            service.stream(run_id, cursor), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return event_stream(service.store.page, run_id, cursor)
 
     @router.get("/memory")
     def memory(request: Request, sota_only: bool = False, limit: int = Query(default=20, ge=1, le=100)):

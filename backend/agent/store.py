@@ -21,6 +21,15 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+@contextmanager
+def ledger_transaction(ledger: Path, *, write=False):
+    with closing(sqlite3.connect(ledger)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield db
+
+
 class ResearchStore:
     def __init__(self, ledger: Path):
         self.ledger = ledger
@@ -29,13 +38,8 @@ class ResearchStore:
             for filename in ("005_research_run.sqlite.sql", "006_research_memory.sqlite.sql"):
                 db.executescript((migrations / filename).read_text("utf-8"))
 
-    @contextmanager
     def _db(self, *, write=False):
-        with closing(sqlite3.connect(self.ledger)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys = ON")
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield db
+        return ledger_transaction(self.ledger, write=write)
 
     def create(self, prompt, universe, model_profile, max_iterations):
         run_id, now = new_id(), utc_now()

@@ -27,6 +27,7 @@ class ModelProfile:
     key_env: str
     input_usd_per_million: str
     output_usd_per_million: str
+    completion_limit_parameter: str = "max_tokens"
 
 
 # Flat estimates. Deployments can override rates for their region, model or gateway.
@@ -34,7 +35,7 @@ PROFILES = {
     "deepseek": ModelProfile("https://api.deepseek.com", "deepseek-flash", "DEEPSEEK_API_KEY", "0.30", "1.20"),
     "qwen": ModelProfile("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "DASHSCOPE_API_KEY", "0.40", "1.20"),
     "claude": ModelProfile("https://api.anthropic.com/v1", "claude-sonnet-4-6", "ANTHROPIC_API_KEY", "3", "15"),
-    "gpt": ModelProfile("https://api.openai.com/v1", "gpt-5-mini", "OPENAI_API_KEY", "0.25", "2"),
+    "gpt": ModelProfile("https://api.openai.com/v1", "gpt-5-mini", "OPENAI_API_KEY", "0.25", "2", "max_completion_tokens"),
     "gemini": ModelProfile("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.6-flash", "GEMINI_API_KEY", "1.50", "7.50"),
 }
 
@@ -59,17 +60,29 @@ class _Response(BaseModel):
 
 
 class OpenAICompatibleProvider:
-    def __init__(self, client: httpx.Client):
+    def __init__(self, client: httpx.Client, *, max_tokens: int | None = None):
         self.client = client
+        self.max_tokens = max_tokens
 
-    def complete(self, model_profile: str | None, *, system: str, user: str) -> Completion:
+    @staticmethod
+    def _configuration(model_profile):
         name = model_profile or os.environ.get("RESEARCH_DEFAULT_MODEL_PROFILE", "deepseek")
         profile = PROFILES.get(name.lower())
+        prefix = f"RESEARCH_{name.upper()}_"
+        key = (os.environ.get(prefix + "API_KEY") or os.environ.get(profile.key_env)) if profile else None
+        return profile, prefix, key
+
+    @classmethod
+    def is_configured(cls) -> bool:
+        profile, _, key = cls._configuration(None)
         if profile is None:
             raise ValueError("Unknown research model profile")
+        return bool(key)
 
-        prefix = f"RESEARCH_{name.upper()}_"
-        key = os.environ.get(prefix + "API_KEY") or os.environ.get(profile.key_env)
+    def complete(self, model_profile: str | None, *, system: str, user: str) -> Completion:
+        profile, prefix, key = self._configuration(model_profile)
+        if profile is None:
+            raise ValueError("Unknown research model profile")
         if not key:
             raise ValueError("Research model profile has no API key configured")
         base_url = os.environ.get(prefix + "BASE_URL", profile.base_url)
@@ -78,12 +91,14 @@ class OpenAICompatibleProvider:
         output_rate = Decimal(os.environ.get(prefix + "OUTPUT_USD_PER_MILLION", profile.output_usd_per_million))
         if any(not rate.is_finite() or rate < 0 for rate in (input_rate, output_rate)):
             raise ValueError("Research model profile has invalid token rates")
+        limits = {profile.completion_limit_parameter: self.max_tokens} if self.max_tokens is not None else {}
         response = self.client.post(
             base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
             json={
                 "model": model,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                **limits,
             },
         )
         response.raise_for_status()

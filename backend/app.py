@@ -16,7 +16,9 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from .agent.api import create_research_router, open_research_service
+from .agent.evidence import EvidenceProvider
 from .agent.llm import LLMProvider
+from .agent.risk_api import create_risk_router, open_risk_service
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
@@ -60,6 +62,7 @@ def create_app(
     *,
     backtest_evaluator: BacktestEvaluator | None = None,
     llm_provider: LLMProvider | None = None,
+    evidence_provider: EvidenceProvider | None = None,
     paper_execution_terms: ExecutionTerms = ExecutionTerms(),
 ) -> FastAPI:
     @asynccontextmanager
@@ -86,14 +89,17 @@ def create_app(
                 ),
                 UnitedStatesAdapter(),
             ))
-            with open_research_service(
-                store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider,
-            ) as research:
+            with (
+                open_research_service(store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider) as research,
+                open_risk_service(store, writer, evidence_provider, llm_provider) as risk,
+            ):
                 app.state.research = research
+                app.state.risk = risk
                 yield
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
     app.include_router(create_research_router())
+    app.include_router(create_risk_router())
     app.include_router(create_paper_router())
 
     @app.middleware("http")
