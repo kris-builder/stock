@@ -29,6 +29,8 @@ from .paper.service import PaperTradingService
 from .quant.backtest import BacktestEvaluator, EvaluationInput, WalkForwardBacktestEvaluator, load_history
 from .quant.factors import list_factor_catalog
 from .quant.matching import ExecutionTerms
+from .quant.ml_api import create_ml_router
+from .quant.ml_store import MLStore
 from .quant.requests import BacktestRequest, PromoteRequest, StrategyRequest, StrategyVersionRequest
 from .quant.sandbox import SubprocessSandbox
 from .quant.strategy_store import StrategyStore
@@ -75,6 +77,7 @@ def create_app(
             app.state.store = store
             app.state.writer = writer
             app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
+            app.state.ml = await run_in_threadpool(MLStore, store.ledger)
             sandbox = SubprocessSandbox()
             app.state.paper = await run_in_threadpool(
                 PaperTradingService, store, writer, sandbox, paper_execution_terms,
@@ -241,6 +244,7 @@ def create_app(
             strategy_id, payload.version_id, payload.initial_cash, key.strip(), request.state.request_id,
         )
 
+    app.include_router(create_ml_router(date_range))
     return app
 
 
