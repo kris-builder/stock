@@ -8,7 +8,7 @@
 - 模块划分与依赖方向：L20–L29
 - 事务与并发边界：L30–L35
 - 外部依赖与隔离策略：L36–L40
-- 当前有效架构决策：L41–L44
+- 当前有效架构决策：L41–L45
 
 ## 系统边界与技术栈
 
@@ -41,3 +41,4 @@
 ## 当前有效架构决策
 
 - 重大架构或跨模块契约变更，需按 `.planning/templates/adr.md` 记录决策并同步本节。
+- **Phase 2+ 开源轮子复用边界（不重复造轮子）**：以 Phase 1 确定性撮合/防过拟合底座为核心，后续分别吸收 `microsoft/Qlib`（经典有效因子算子库）、`microsoft/RD-Agent`（Co-STEER 跨运行假设与成败记忆池）与 `TauricResearch/TradingAgents`（多专家辩论提纯为仓位/尾部风控开关），并遵循 `HKUDS/AI-Trader` 无污染样本外评测防线与 QMT/PTrade/QuantConnect 实盘桥接路线（详情见 `.planning/backlog/phase-02-reusable-wheels.md`）。
