@@ -230,10 +230,51 @@ def test_size_and_cash_guards(setup, cash, reason):
     assert Decimal(response.json()["metrics"]["ending_equity"]) == Decimal(cash)
 
 
+def test_sandbox_allows_forward_fill(setup):
+    client, _ = setup
+    sync(client)
+    code = SIGNATURE + '    close = history_df["close"].ffill().iloc[-1]\n    return {"510300.SH": 0.5} if close > 0 else {}\n'
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
+def test_sandbox_allows_append_astype_and_simple_lambda(setup):
+    client, _ = setup
+    sync(client)
+    code = SIGNATURE + """    scores = []
+    close = history_df["close"].astype(float).iloc[-1]
+    scores.append(("510300.SH", close))
+    ranked = sorted(scores, key=lambda item: item[1])
+    return {ranked[0][0]: 0.5}
+"""
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
+def test_sandbox_allows_nan_checks_concat_and_merge(setup):
+    client, _ = setup
+    sync(client)
+    code = "import numpy as np\nimport pandas as pd\n" + SIGNATURE + """    latest = history_df.tail(1)
+    missing = pd.Series([np.nan], index=latest.index, name="factor")
+    factors = pd.concat([latest[["symbol"]], missing], axis=1)
+    merged = latest.merge(factors, on="symbol")
+    if np.isnan(merged["factor"].iloc[0]):
+        return {merged["symbol"].iloc[0]: 0.5}
+    return {}
+"""
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("code", [
     "import os\n" + BUY,
     SIGNATURE + '    open("orders.csv")\n    return {}\n',
     SIGNATURE + '    history_df.to_csv("orders.csv")\n    return {}\n',
+    SIGNATURE + '    history_df["close"].bfill()\n    return {}\n',
+    SIGNATURE + '    history_df.pivot_table(index="trade_date", columns="symbol", values="close")\n    return {}\n',
+    SIGNATURE + "    sorted([1], key=lambda x=1: x)\n    return {}\n",
+    SIGNATURE + "    sorted([1], key=lambda _x: _x)\n    return {}\n",
+    SIGNATURE + "    try:\n        return {}\n    except:\n        return {}\n",
     SIGNATURE + '    return {"510300.SH": -0.1}\n',
     SIGNATURE + '    return {"510300.SH": 1.01}\n',
     SIGNATURE + '    return {"510500.SH": 0.5}\n',

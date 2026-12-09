@@ -28,7 +28,25 @@ REFLECTOR = "Reflector"
 BENCHMARK = "510300.SH"
 SANDBOX_ERRORS = {"SANDBOX_VIOLATION", "SANDBOX_TIMEOUT"}
 
-STRATEGIST_PROMPT = """Design a daily A-share ETF signal. Return one JSON object with name, hypothesis,
+SIGNAL_SANDBOX_GUIDANCE = """Keep signal code under 80 lines. Permitted imports: math, numpy, pandas,
+and from quant_factors import compute_factors. compute_factors(history_df, factors=..., normalize=True)
+returns a DataFrame with only the requested causal factor columns aligned to history_df.index.
+It has no symbol or trade_date columns. Combine with df[col] = fac[col], or use
+pd.concat([history_df[["symbol", "trade_date"]], fac], axis=1).
+With normalize=False, MA_RATIO_N = mean(close, N) / close. A raw ratio below 1 means price
+is above the moving average. With normalize=True, the returned values are expanding Z-scores.
+Available factors include ROC_5/10/20/60, MA_RATIO_5/10/20/60, STD_10/20/60,
+BETA_20, RSQR_20, RSV_20, RANK_20/60, CORR_10/20, SUMD_14, VMA_RATIO_5/20, KMID, and KLEN.
+current_positions maps each symbol to an integer share count, not a weight.
+The AST sandbox allows only imports and defs at module scope. Simple lambda expressions are allowed
+inside functions. No default parameter values, *args, **kwargs, decorators, or names starting with _.
+Do not use try/except, with, class, or raise. Do not call pivot, pivot_table, melt, stack,
+unstack, list.sort, apply, bfill, iterrows, eval, or query.
+Prefer sorted(...), append, extend, astype, assign, drop, merge, groupby, sort_values,
+rolling, ewm, shift, pct_change, fillna, ffill, mean, std, rank, tail, iloc, and loc."""
+
+STRATEGIST_PROMPT = f"""Design a daily A-share ETF signal. Return one raw JSON object without markdown
+fences, with name, hypothesis,
 code and params (an object of scalar values). Code must be valid Python and define
 generate_target_weights(history_df, current_positions, params). history_df only contains bars
 available through the signal date, with columns symbol, trade_date, open, high, low, close and volume.
@@ -36,12 +54,15 @@ Return a dict of target weights by supplied symbol with nonnegative weights summ
 Use only history, positions and params. Use no external data, I/O or network. Do not implement
 execution or use future observations. Apply any feedback from the previous trial.
 You may add a short economic reason and tentative concise_knowledge. Use research_memory
-as historical evidence only, and do not claim measured results for the new proposal."""
+as historical evidence only, and do not claim measured results for the new proposal.
+{SIGNAL_SANDBOX_GUIDANCE}"""
 
-REFLECTOR_PROMPT = """Diagnose the failure of this ETF signal and give concise instructions for the next
+REFLECTOR_PROMPT = f"""Diagnose the failure of this ETF signal and give concise instructions for the next
 candidate. Use the supplied sandbox or out-of-sample gate feedback. Preserve the universe and
 signal interface. Use research_memory as historical evidence only. Do not bypass
-execution constraints, the sandbox, or the gate."""
+execution constraints, the sandbox, or the gate. Return a raw JSON object with a concise feedback
+string, without markdown fences.
+{SIGNAL_SANDBOX_GUIDANCE}"""
 
 
 OptionalNote = Annotated[str, BeforeValidator(lambda value: value if isinstance(value, str) else "")]
@@ -155,6 +176,7 @@ class ResearchGraph:
             "prompt": state["prompt"], "universe": state["universe"], "feedback": state.get("feedback", ""),
             "previous_code": state.get("code"), "previous_params": state.get("params"),
         })
+        content = content.replace("\r\n", "\n")
         if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
             content = content.split("\n", 1)[1][:-3]
         reset = {
