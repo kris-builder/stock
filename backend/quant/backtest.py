@@ -139,13 +139,19 @@ class WalkForwardBacktestEvaluator(BasicBacktestEvaluator):
                 "robustness": robustness, "gate": {"passed": not reasons, "reasons": reasons},
             }
 
+    @classmethod
+    def _fold_ranges(cls, length):
+        fold_size, remainder = divmod(length, cls.fold_count)
+        start = 0
+        for index in range(cls.fold_count):
+            end = start + fold_size + (index < remainder)
+            yield start, end
+            start = end
+
     def _folds(self, days, curve, initial):
-        fold_size, remainder = divmod(len(curve), self.fold_count)
         regimes = {"BULL": [], "BEAR": [], "SIDEWAYS": []}
         folds = []
-        start = 0
-        for index in range(self.fold_count):
-            end = start + fold_size + (index < remainder)
+        for index, (start, end) in enumerate(self._fold_ranges(len(curve))):
             equity = [row["equity"] for row in curve[start:end]]
             initial_equity = curve[start - 1]["equity"] if start else initial
             initial_benchmark = curve[start - 1]["benchmark_equity"] if start else initial
@@ -166,8 +172,6 @@ class WalkForwardBacktestEvaluator(BasicBacktestEvaluator):
                 "oos_return": equity[-1] / initial_equity - 1 if initial_equity else ZERO,
                 "oos_max_drawdown": _max_drawdown([initial_equity, *equity]),
             })
-            start = end
-
         breakdown = []
         for regime, returns in regimes.items():
             nav = [Decimal(1)]
@@ -215,11 +219,12 @@ class WalkForwardBacktestEvaluator(BasicBacktestEvaluator):
                 })
         return {"passed": passed and not incomplete_checks, "baseline_sharpe": sharpe, "perturbations": checks}, incomplete_checks
 
-    def _gate_reasons(self, metrics, robustness):
+    @classmethod
+    def _gate_reasons(cls, metrics, robustness):
         reasons = []
         if metrics["sharpe_ratio"] < Decimal("0.8") and metrics["excess_annualized_return"] <= 0:
             reasons.append("OOS Sharpe < 0.8 and OOS annualized excess return <= 0")
-        if metrics["max_drawdown"] > self.max_drawdown:
+        if metrics["max_drawdown"] > cls.max_drawdown:
             reasons.append("OOS maximum drawdown > 0.15")
         if not robustness["passed"]:
             reasons.append("OOS parameter robustness failed")

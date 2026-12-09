@@ -22,6 +22,23 @@ class LightGBMHyperparams(BaseModel):
     min_child_samples: Annotated[int, Field(strict=True, ge=5, le=100)] = 10
 
 
+class MLEvaluateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class MLPromoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    initial_cash: DecimalString
+
+    @field_validator("initial_cash")
+    @classmethod
+    def positive_cash(cls, value):
+        if Decimal(value) <= 0:
+            raise ValueError("initial_cash must be positive")
+        return value
+
+
 class MLConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
