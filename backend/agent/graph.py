@@ -30,12 +30,19 @@ SANDBOX_ERRORS = {"SANDBOX_VIOLATION", "SANDBOX_TIMEOUT"}
 
 SIGNAL_SANDBOX_GUIDANCE = """Keep signal code under 80 lines. Permitted imports: math, numpy, pandas,
 and from quant_factors import compute_factors. compute_factors(history_df, factors=..., normalize=True)
-returns aligned causal factors including ROC_5/10/20/60, MA_RATIO_5/10/20/60, STD_10/20/60,
+returns a DataFrame with only the requested causal factor columns aligned to history_df.index.
+It has no symbol or trade_date columns. Combine with df[col] = fac[col], or use
+pd.concat([history_df[["symbol", "trade_date"]], fac], axis=1).
+With normalize=False, MA_RATIO_N = mean(close, N) / close. A raw ratio below 1 means price
+is above the moving average. With normalize=True, the returned values are expanding Z-scores.
+Available factors include ROC_5/10/20/60, MA_RATIO_5/10/20/60, STD_10/20/60,
 BETA_20, RSQR_20, RSV_20, RANK_20/60, CORR_10/20, SUMD_14, VMA_RATIO_5/20, KMID, and KLEN.
+current_positions maps each symbol to an integer share count, not a weight.
 The AST sandbox allows only imports and defs at module scope. Simple lambda expressions are allowed
 inside functions. No default parameter values, *args, **kwargs, decorators, or names starting with _.
-Do not call pivot, pivot_table, melt, stack, unstack, list.sort, apply, bfill, or iterrows.
-Prefer sorted(...), append, astype, groupby, sort_values,
+Do not use try/except, with, class, or raise. Do not call pivot, pivot_table, melt, stack,
+unstack, list.sort, apply, bfill, iterrows, eval, or query.
+Prefer sorted(...), append, extend, astype, assign, drop, merge, groupby, sort_values,
 rolling, ewm, shift, pct_change, fillna, ffill, mean, std, rank, tail, iloc, and loc."""
 
 STRATEGIST_PROMPT = f"""Design a daily A-share ETF signal. Return one raw JSON object without markdown

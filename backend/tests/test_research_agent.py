@@ -102,7 +102,8 @@ def test_strategist_prompt_and_crlf_fenced_proposal(tmp_path):
         "from quant_factors import compute_factors", "normalize=True", "AST sandbox",
         "only imports and defs at module scope", "No default parameter values", "**kwargs",
         "decorators", "names starting with _", "pivot_table", "bfill", "ffill",
-        "under 80 lines", "raw JSON",
+        "under 80 lines", "raw JSON", "Do not use try/except",
+        "current_positions maps each symbol to an integer share count",
     ):
         assert guidance in STRATEGIST_PROMPT
 

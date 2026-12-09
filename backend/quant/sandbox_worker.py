@@ -22,22 +22,24 @@ BUILTINS = {
 }
 EXPORTS = {
     "math": frozenset((
-        "ceil", "cos", "exp", "fabs", "floor", "isfinite", "log", "log10", "pi", "sin", "sqrt",
+        "ceil", "cos", "exp", "fabs", "floor", "inf", "isfinite", "isnan", "log", "log10", "nan", "pi", "sin", "sqrt",
     )),
     "numpy": frozenset((
-        "abs", "array", "clip", "diff", "isfinite", "log", "max", "mean", "median", "min",
-        "nanmean", "percentile", "sign", "sqrt", "std", "sum", "where",
+        "abs", "array", "clip", "diff", "inf", "isfinite", "isnan", "log", "log1p",
+        "max", "maximum", "mean", "median", "min", "minimum", "nan", "nanmean",
+        "ones", "percentile", "sign", "sqrt", "std", "sum", "where", "zeros",
     )),
-    "pandas": frozenset(("DataFrame", "Series", "isna", "notna", "to_datetime", "to_numeric")),
+    "pandas": frozenset(("DataFrame", "Series", "concat", "isna", "notna", "to_datetime", "to_numeric")),
     "quant_factors": frozenset(("compute_factors",)),
 }
 ATTRIBUTES = frozenset((
     "at", "columns", "empty", "iat", "iloc", "index", "loc", "shape", "values",
 ))
 METHODS = frozenset((
-    "abs", "all", "any", "append", "astype", "clip", "copy", "count", "cumprod", "cumsum", "diff", "dropna",
-    "ewm", "ffill", "fillna", "get", "groupby", "head", "isna", "isin", "items", "keys", "max",
-    "mean", "median", "min", "notna", "pct_change", "quantile", "rank", "reset_index",
+    "abs", "all", "any", "append", "assign", "astype", "clip", "copy", "count",
+    "cumprod", "cumsum", "diff", "drop", "dropna", "ewm", "extend", "ffill", "fillna",
+    "get", "groupby", "head", "isna", "isin", "items", "keys", "max",
+    "mean", "median", "merge", "min", "notna", "pct_change", "quantile", "rank", "reset_index",
     "rolling", "round", "shift", "sort_index", "sort_values", "std", "sum", "tail",
     "to_dict", "to_list", "to_numpy", "tolist", "unique", "values", "var",
 ))

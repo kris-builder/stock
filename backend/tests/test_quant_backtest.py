@@ -251,6 +251,21 @@ def test_sandbox_allows_append_astype_and_simple_lambda(setup):
     assert response.status_code == 200, response.text
 
 
+def test_sandbox_allows_nan_checks_concat_and_merge(setup):
+    client, _ = setup
+    sync(client)
+    code = "import numpy as np\nimport pandas as pd\n" + SIGNATURE + """    latest = history_df.tail(1)
+    missing = pd.Series([np.nan], index=latest.index, name="factor")
+    factors = pd.concat([latest[["symbol"]], missing], axis=1)
+    merged = latest.merge(factors, on="symbol")
+    if np.isnan(merged["factor"].iloc[0]):
+        return {merged["symbol"].iloc[0]: 0.5}
+    return {}
+"""
+    response = backtest(client, strategy(client, code))
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.parametrize("code", [
     "import os\n" + BUY,
     SIGNATURE + '    open("orders.csv")\n    return {}\n',
@@ -259,6 +274,7 @@ def test_sandbox_allows_append_astype_and_simple_lambda(setup):
     SIGNATURE + '    history_df.pivot_table(index="trade_date", columns="symbol", values="close")\n    return {}\n',
     SIGNATURE + "    sorted([1], key=lambda x=1: x)\n    return {}\n",
     SIGNATURE + "    sorted([1], key=lambda _x: _x)\n    return {}\n",
+    SIGNATURE + "    try:\n        return {}\n    except:\n        return {}\n",
     SIGNATURE + '    return {"510300.SH": -0.1}\n',
     SIGNATURE + '    return {"510300.SH": 1.01}\n',
     SIGNATURE + '    return {"510500.SH": 0.5}\n',
