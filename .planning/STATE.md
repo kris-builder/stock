@@ -4,9 +4,9 @@
 
 ## 当前进度
 
-- **当前里程碑**：`Phase 2 (02-alpha-and-wheels)` **Wave 2（04/05）已验证并开 PR #9**，当前正在推进 **Wave 3（06 模拟盘单步同源、风控叠加与归因复盘）**。
-- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`
-- **基线版本 / 迁移水位**：已合入 Migrations `001`–`007`（后端 119/119、前端 40/40 全绿）；Wave 3 收官分配 Migration `008`。
+- **当前里程碑**：`Phase 2 (02-alpha-and-wheels)` **全部 3 个 Wave 已完成集中验证并开 PR #10**（待批准合并 `main` 后可启动 Phase 3：美股 Adapter / 沪深300-中证500个股 / 日报推送）。
+- **活跃阶段目录**：`.planning/phases/02-alpha-and-wheels/`（待合并后归档）
+- **基线版本 / 迁移水位**：含 Migrations `001`–`008`（后端 125/125、前端 40/40、构建与文档 TOC 全绿）；新增 `RiskOverlay` `[0, 1]` 约束、`EvidenceStore` `502/422` Fail-Loud 与回测/模拟盘共享 `step_session`。
 
 ## 已生效的长期决策与隐性约束
 

@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/02-alpha-and-wheels/`
 - **关联 Spec**：`docs/specs/0003-alpha-wheels-and-agent-loop.md`
-- **Status**：`ready-for-agent`
+- **Status**：`verified`
 - **Blocked by**：`01-factor-library-and-stepper, 04-multi-expert-risk-debate`
 
 ## 必读文档指针

@@ -20,4 +20,7 @@
 
 ## 3. Wave 3 独立审查与收官门禁记录
 
-- 待 Wave 3 开发完成后写入。
+- **审查对象**：`06-paper-stepper-overlay-and-reviews`
+- **审查者模型**：`antigravity / gemini-4-hydrogen (thought_level=medium)`（严格只读）
+- **审查结论**：**APPROVED**（0 阻塞项；回测与模拟盘共用 `step_session` 跨日对照逐字节相等；`apply_risk_overlay=false` 默认向后兼容；`attribution_review` 与幂等回执单事务原子提交，`/reviews` 对齐前端契约；Migration `008` 空库与 `007->008` 增量升级全通过）。
+- **全阶段收官集中门禁**：后端 `125/125`、前端 `40/40`、TypeScript 与生产构建全绿、真实 A 股 ETF 数据集（2,425 条 K 线）全链路冒烟通过。
