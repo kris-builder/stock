@@ -6,8 +6,9 @@
 
 | 阶段 | 阶段目录 | 业务目标 | 状态 | 前置依赖 |
 | --- | --- | --- | --- | --- |
-| `Phase 01` | `.planning/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台 | `verified` | 无 |
-| `Phase 02` | `.planning/phases/02-research-rag-and-us/` | 财搭子式多专家新闻/财报 RAG 投研因子、沪深 300/中证 500 个股池、美股 `MarketAdapter` 与飞书/邮件日报 | `pending` | `Phase 01` |
+| `Phase 01` | `.archive/phases/01-quant-agent-mvp/` | A 股核心 ETF 量化研发（Walk-Forward + 稳健性门禁）+ LangGraph 反思闭环 + 纯自动模拟盘 + 专业量化工作台（含 Wave 4.5） | `verified` | 无 |
+| `Phase 02` | `.planning/phases/02-alpha-and-wheels/` | 经典无量纲安全因子库 + 统一单步引擎 + 跨运行假设记忆池 + 多专家风控辩论引证 + 财搭子异动雷达与自然语言复盘（Spec `0003`） | `in_planning` | `Phase 01` |
+| `Phase 03` | `.planning/backlog/` | 沪深 300/中证 500 个股池、美股 `MarketAdapter`、飞书/邮件定时日报与实盘桥接 | `pending` | `Phase 02` |
 
 ## Dependency Wave 排期规则
 
