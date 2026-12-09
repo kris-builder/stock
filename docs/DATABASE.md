@@ -1,53 +1,42 @@
 # 数据库与迁移规范（DATABASE）
 
-> 本文档为数据模型与迁移的静态真相源，默认只读。读取前先看前 30 行目录再按行号切片；修改后必须运行 `node scripts/sync-doc-toc.mjs`。
+> 本文档为数据模型与缓存的静态真相源，默认只读。读取前先看前 30 行目录再按行号切片；修改后必须运行 `node scripts/sync-doc-toc.mjs`。
 
 ## 快速定位目录
 
-- 通用建表与类型约定：L13–L18
-- 迁移文件与版本控制：L19–L24
-- 幂等与审计表约定：L25–L29
-- 核心表目录：L30–L50
-- 并发与索引验证要求：L51–L54
+- 通用建表与精度约定：L12–L17
+- 迁移文件与版本控制：L18–L22
+- 核心表目录：L23–L37
+- Redis 缓存键与并发边界：L38–L43
 
-## 通用建表与类型约定
+## 通用建表与精度约定
 
-- **主键与标识**：业务对外标识与内部自增/雪花主键分离，避免暴露连续自增 ID。
-- **时间与时区**：全链路统一使用约定基准时区（如 UTC 或 `+08:00`），数据库会话、连接池与应用层时间源保持一致。
-- **字符集与大小写**：精确编码/单号字段使用区分大小写与前导零的排序规则（如 `BINARY` / `utf8mb4_0900_bin` 或等效类型）。
+- **数据库引擎**：统一采用 **`PostgreSQL 16`（启用 `vector` 扩展）** 作为主持久化存储，配合 **`Redis 7`** 作为行情快照与防刷缓存（历史阶段 `SQLite/DuckDB` 迁移保留在归档记录）。
+- **数值精度与时间**：资金、持仓成本、份额、财务比率统一使用 `NUMERIC(20, 6)`（Python 层映射为 `Decimal`），严禁使用浮点近似累计；时间戳统一存 `TIMESTAMPTZ`（UTC），交易日使用 `DATE`（A 股自然日 `Asia/Shanghai`）。
+- **主键策略**：业务表统一使用 UUIDv7 文本或 `UUID` 主键，禁止暴露连续自增数字 ID。
 
 ## 迁移文件与版本控制
 
-- **只增不改原则**：已合入主线的迁移脚本严禁修改或重排，结构演进一律通过新增迁移版本完成。
-- **并行防冲突**：多切片并行时，迁移版本号由主协调者统一分配或按 Wave 串行合入，禁止不同分支抢占同一版本号。
-- **空库与升级双验证**：每次涉及表结构或索引变更，必须同时验证“空库全量初始化”与“已有数据基线增量升级”。
-
-## 幂等与审计表约定
-
-- **幂等占位表**：建议保留统一的 `operation_receipt`（或等效幂等记录表），以 `(actor_scope, idempotency_key)` 为唯一键，持久化 `request_hash`（SHA-256）与响应快照。
-- **状态流转审计**：核心业务实体的关键状态变更需记录操作者、时间戳与关联 `request_id`。
+- **增量只增不改**：V2 PostgreSQL 迁移脚本集中于版本化迁移目录（按 `001_...sql` 递增），已合入主干的迁移禁止修改或重排。
+- **双模式验证**：任何结构变更必须同时在真实 `PostgreSQL + pgvector` 容器上验证空库初始化与增量升级。
 
 ## 核心表目录
 
-| 表名 | 用途 | 关键索引 / 唯一约束 | 所属模块 |
+| 表名 / 结构 | 用途 | 关键索引 / 约束 | 所属层级 |
 | --- | --- | --- | --- |
-| `market_bars_daily`（DuckDB） | 日线行情（前复权/不复权/涨跌停/停牌） | `PRIMARY KEY(market, symbol, trade_date)` | `market` |
-| `trading_calendar`（DuckDB） | 市场交易日历 | `PRIMARY KEY(market, trade_date)` | `market` |
-| `strategy`（SQLite） | 策略主实体与当前生命周期状态 | `PRIMARY KEY(id)`, `INDEX(status)` | `quant` |
-| `strategy_version`（SQLite） | 不可变策略信号代码版本与参数快照 | `PRIMARY KEY(id)`, `UNIQUE(strategy_id, version_no)` | `quant` |
-| `research_run`（SQLite） | Agent 研发会话、节点轨迹与 Token 成本 | `PRIMARY KEY(id)`, `INDEX(created_at)` | `agent` |
-| `backtest_report`（SQLite） | IS/OOS 回测指标、净值与门禁判定 | `PRIMARY KEY(id)`, `INDEX(strategy_version_id)` | `quant` |
-| `paper_portfolio`（SQLite） | 纯自动模拟盘账户与当前现金 | `PRIMARY KEY(id)`, `UNIQUE(active_strategy_version_id)` | `paper` |
-| `paper_order` / `paper_fill`（SQLite） | 模拟盘委托单（含拒单原因）与成交明细 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
-| `paper_nav_snapshot`（SQLite） | 模拟盘每日净值、回撤与基准对比快照 | `UNIQUE(portfolio_id, trade_date)` | `paper` |
-| `operation_receipt`（SQLite） | 写操作幂等占位与重放 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
-| `research_memory`（SQLite，Phase 2 规划） | 跨运行策略假设、可复用认知与 SOTA 评价向量 | `PRIMARY KEY(id)`, `INDEX(is_sota, created_at)` | `agent` |
-| `evidence_record`（SQLite，Phase 2 规划） | 多专家检索到的外部资讯/公告证据快照 | `PRIMARY KEY(id)`, `INDEX(published_at)` | `agent` |
-| `risk_debate`（SQLite，Phase 2 规划） | 多专家风控辩论会话与 Token 成本记录 | `PRIMARY KEY(id)`, `INDEX(as_of_date)` | `agent` |
-| `risk_overlay`（SQLite，Phase 2 规划） | 结构化风控缩放因子与强制绑定的 `evidence_ids` | `PRIMARY KEY(id)`, `INDEX(expires_at)` | `quant` / `agent` |
-| `attribution_review`（SQLite，Phase 2 规划） | 模拟盘日终与回测的自然语言归因复盘摘要 | `PRIMARY KEY(id)`, `INDEX(portfolio_id, trade_date)` | `paper` |
-| `ml_model_run`（SQLite，Phase 3 规划） | 滚动机器学习模型运行配置、OOS IC 诊断、重训审计与门禁状态 | `PRIMARY KEY(id)`, `INDEX(created_at)` | `quant` |
+| `watchlist_item` | 用户自选任意 A 股个股与 ETF 池及分组规则 | `UNIQUE(symbol)`, `INDEX(updated_at)` | `market_data` |
+| `market_bar_cache` | A 股/ETF 前复权与不复权日线缓存 | `PRIMARY KEY(symbol, trade_date, adjust)` | `market_data` |
+| `financial_metric_snapshot` | 结构化财报核心指标（营收、净利、ROE、现金流等） | `UNIQUE(symbol, report_period)` | `market_data` |
+| `announcement_chunk` | 保留 Markdown 表格结构的公告/研报切片、来源 URL、发布时间与向量列 | `HNSW(embedding)`, `GIN(fts_tsv)`, `INDEX(symbol, published_at)` | `rag_memory` |
+| `user_portfolio` | 个人真实/模拟持仓成本、份额、行业标签与预设止盈止损线 | `UNIQUE(symbol)` | `rag_memory` |
+| `trade_journal` | 每次决策的买入逻辑快照、预期假设与 30 天/平仓后复盘报告 | `INDEX(symbol, created_at)` | `rag_memory` |
+| `user_profile` | 个人风险偏好、常犯错误标签与动态系统提示词模板 | `PRIMARY KEY(id)` | `rag_memory` |
+| `debate_session` | 多空 2 轮交叉辩论记录、3 大反证假设、模型路由与耗时/Token 审计 | `INDEX(symbol, created_at)` | `copilot_agent` |
+| `eval_run` | `FinS-Pilot` 风格 50–100 题防幻觉评测执行记录与分项得分 | `INDEX(created_at)` | `copilot_agent` |
+| `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
-## 并发与索引验证要求
+## Redis 缓存键与并发边界
 
-- 涉及锁序、唯一约束冲突、事务回滚与关键查询索引的逻辑，必须在真实数据库引擎（而非仅内存 Mock）上完成并发与回归测试。
+- **行情快照缓存**：`quote:snap:{symbol}`（盘中 TTL `15–60s`，盘后拉长至当日收盘前），命中即直接返回，严禁用户连续刷新穿透到外部爬虫源。
+- **同步单飞锁**：`lock:sync:{symbol}`（短 TTL 分布式锁），防止多个提问并发触发同一标的重复抓取。
+- **每日简报幂等**：`brief:eod:{trade_date}` 标记盘后日报生成状态，避免重复推送。
