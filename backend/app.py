@@ -15,14 +15,18 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from .agent.api import create_research_router, open_research_service
+from .agent.llm import LLMProvider
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
 from .market.sources import AKShareSource, BaostockSource
 from .market.store import MarketStore
-from .quant.backtest import BacktestEvaluator, BasicBacktestEvaluator, EvaluationInput, load_history
+from .paper.api import create_paper_router
+from .paper.service import PaperTradingService
+from .quant.backtest import BacktestEvaluator, EvaluationInput, WalkForwardBacktestEvaluator, load_history
 from .quant.matching import ExecutionTerms
-from .quant.requests import BacktestRequest, StrategyRequest, StrategyVersionRequest
+from .quant.requests import BacktestRequest, PromoteRequest, StrategyRequest, StrategyVersionRequest
 from .quant.sandbox import SubprocessSandbox
 from .quant.strategy_store import StrategyStore
 
@@ -54,6 +58,8 @@ def create_app(
     fallback: MarketDataSource | None = None,
     *,
     backtest_evaluator: BacktestEvaluator | None = None,
+    llm_provider: LLMProvider | None = None,
+    paper_execution_terms: ExecutionTerms = ExecutionTerms(),
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -65,8 +71,12 @@ def create_app(
             app.state.store = store
             app.state.writer = writer
             app.state.strategies = await run_in_threadpool(StrategyStore, store.ledger)
+            sandbox = SubprocessSandbox()
+            app.state.paper = await run_in_threadpool(
+                PaperTradingService, store, writer, sandbox, paper_execution_terms,
+            )
             app.state.backtest = (
-                backtest_evaluator if backtest_evaluator is not None else BasicBacktestEvaluator(SubprocessSandbox())
+                backtest_evaluator if backtest_evaluator is not None else WalkForwardBacktestEvaluator(sandbox)
             )
             app.state.market = MarketService(store, (
                 ChinaEtfAdapter(
@@ -75,9 +85,15 @@ def create_app(
                 ),
                 UnitedStatesAdapter(),
             ))
-            yield
+            with open_research_service(
+                store, writer, app.state.strategies, sandbox, app.state.backtest, llm_provider,
+            ) as research:
+                app.state.research = research
+                yield
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
+    app.include_router(create_research_router())
+    app.include_router(create_paper_router())
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
@@ -166,11 +182,37 @@ def create_app(
         market = await asyncio.get_running_loop().run_in_executor(
             state.writer, load_history, state.store, universe, benchmark, first, last,
         )
-        trials = await run_in_threadpool(strategies.start_trial, strategy_id)
+        if payload.walk_forward:
+            WalkForwardBacktestEvaluator.validate_history(market)
         terms = ExecutionTerms(rate, Decimal(payload.min_commission), payload.slippage_bps)
         inputs = EvaluationInput(code, params, universe, market, cash, terms, walk_forward=payload.walk_forward)
-        result = await run_in_threadpool(state.backtest.evaluate, inputs)
-        return await run_in_threadpool(strategies.save_report, strategy_id, payload.version_id, trials, result)
+
+        def evaluate_and_save():
+            trials = strategies.start_trial(strategy_id, payload.version_id, payload.walk_forward)
+            try:
+                result = state.backtest.evaluate(inputs)
+                return strategies.save_report(strategy_id, payload.version_id, trials, result)
+            except Exception:
+                if payload.walk_forward:
+                    strategies.abort_trial(strategy_id, trials)
+                raise
+
+        return await run_in_threadpool(evaluate_and_save)
+
+    @app.post("/api/v1/strategies/{strategy_id}/promote")
+    def promote(
+        strategy_id: str,
+        payload: PromoteRequest,
+        request: Request,
+        key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ):
+        if key is None or not key.strip():
+            raise MarketError(400, "MISSING_IDEMPOTENCY_KEY", "Idempotency-Key is required")
+        if Decimal(payload.initial_cash) <= 0:
+            raise MarketError(422, "VALIDATION_ERROR", "initial_cash must be positive")
+        return request.app.state.strategies.promote(
+            strategy_id, payload.version_id, payload.initial_cash, key.strip(), request.state.request_id,
+        )
 
     return app
 
