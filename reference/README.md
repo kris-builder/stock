@@ -1,8 +1,8 @@
 # Mature Quant & AI Trading Reference Library (`reference/`)
 
-> 本目录沉淀了对 6 个成熟开源量化与 AI 交易项目的**一手源码实证审阅结论**（而非二手介绍），并与本项目 Phase 1 现状逐项对标，用于指导**立即可做的 UI/图表/精度修复**与 **Phase 2 核心引擎与自进化 Agent 升级**。
+> 本目录沉淀了对 **7 个成熟量化与 AI 交易项目**（6 个开源项目一手源码审阅 + 「财搭子」成功商业产品拆解）的实证结论，并与本项目 Phase 1 现状逐项对标，用于指导**立即可做的 UI/图表/精度修复**与 **Phase 2 核心引擎与自进化 Agent 升级**。
 
-## 1. 已审阅上游项目与核心源码路径
+## 1. 已审阅对标项目与核心路径
 
 | 项目 | 仓库地址 | 本次实证审阅的核心源码路径 | 最值得吸收的长板 | 对应参考文档 |
 | --- | --- | --- | --- | --- |
@@ -12,6 +12,7 @@
 | **`microsoft/RD-Agent`** | https://github.com/microsoft/RD-Agent | `rdagent/scenarios/qlib/proposal/quant_proposal.py`, `bandit.py` | 8 维实验指标 + 汤普森采样 Bandit（`factor` vs `model`）+ 结构化 SOTA 过滤进化记忆 | [02-factors-and-self-evolving-agent.md](02-factors-and-self-evolving-agent.md) |
 | **`TauricResearch/TradingAgents`** | https://github.com/TauricResearch/TradingAgents | `src/engine/engine.ts` | 有序 `EventEnvelope` 事件信封、`EvidenceStore` 证据溯源、跨会话 `Memory`、上下文压缩与调用预算硬限制 | [02-factors-and-self-evolving-agent.md](02-factors-and-self-evolving-agent.md) |
 | **`freqtrade/frequi`** | https://github.com/freqtrade/frequi | `src/components/charts/CandleChart.vue` | 专业多子图 K 线设计（主图 + 成交量子图 + 初始可视蜡烛数 + 右侧留白 + 紧凑信号标记 + `formatDecimal`） | [03-trading-charts-and-ui-standards.md](03-trading-charts-and-ui-standards.md) |
+| **「财搭子」（智策领航）** | https://facaidazi.com | 商业产品拆解（多智能体卡片流、动态提示词、认知复盘闭环） | “卡片摘要 + 对话 + 看板”混合交互、工具优先防幻觉、每日动态提示词、持仓异动雷达与复盘归因 | [04-caidazi-product-and-agent-ux.md](04-caidazi-product-and-agent-ux.md) |
 
 ## 2. 跨项目提炼的 5 条工程共性铁律
 
@@ -27,6 +28,7 @@
 | --- | --- | --- | --- |
 | **K 线与量化图表** | 单栏裸蜡烛图、`fitContent()` 挤压 485 根 K 线、无成交量、无均线、745 个重叠买卖文字标签、水下回撤向上画正值 | 主图 + 成交量副图 + 可开关 MA5/10/20/60 + 默认展示最近 ~100 根 + 范围切换 + 负向水下回撤 + 紧凑买卖标记 | **P0（立即修复）** |
 | **前端数字展示精度** | 直接渲染后端 16~80 位 `Decimal` 原文，导致 KPI 卡片换行、表格出现横向滚动条 | 展示层严格格式化（净值/金额 `2` 位千分位、ETF 价格 `3` 位、收益率/回撤百分比 `2` 位、夏普 `2` 位），鼠标悬浮显示完整精确值 | **P0（立即修复）** |
+| **对话与每日体验（对标财搭子）** | 空白输入框无引导、745 行流水账平铺、缺少持仓异动与人话复盘卡片 | 增加每日动态提示词胶囊、摘要卡片+下钻设计、持仓异动提示与盘后人话归因 | **P0/P1（UI 顺手升级 + Phase 2 深化）** |
 | **Console 规范性** | 诊断页偶发 React `key` 重复告警 | 零控制台报错与警告 | **P0（立即修复）** |
 | **因子武器库** | 由 Agent 手写原生 pandas（且受 AST 白名单限制不能用 `.append`/`.sort`） | 预置 `Qlib Alpha158` 风格标准化量价/动量/波动率/量价相关性因子库与 `ZScore` 处理 | **P1（Phase 2 核心）** |
 | **自进化记忆与多专家** | 单次 `research_run` 内最多 3 轮反思，跨运行无记忆、无新闻/公告基本面风控 | `RD-Agent` 跨运行假设记忆 + 指标向量反馈 + `TradingAgents` 证据溯源与风险开关 | **P1（Phase 2 核心）** |
