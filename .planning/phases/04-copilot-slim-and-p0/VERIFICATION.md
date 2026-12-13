@@ -1,0 +1,21 @@
+# Phase 4 Wave 1 独立审查与集成验证记录（VERIFICATION）
+
+## 1. 独立只读交叉审查结论
+
+- **审查对象**：`feat/p4-01-pg-redis-watchlist`（Ticket `01-pg-redis-infra-and-a-share-watchlist`）
+- **审查结论**：**`APPROVED`**（零阻塞缺陷）
+- **逐项核对结果**：
+  1. **API 契约一致性**：5 个 Wave 1 接口路径、查询参数、状态码、JSON 字段、枚举（`asset_type` / `exchange` / `cache_status`）与错误码（`INVALID_SYMBOL` / `DUPLICATE_WATCHLIST_ITEM` / `IDEMPOTENCY_CONFLICT` / `NOT_FOUND` / `UPSTREAM_RATE_LIMITED` / `DATA_SOURCE_UNAVAILABLE`）与 `API_CONTRACT.md` 100% 一致；`Idempotency-Key` 通过 `operation_receipt` 同事务原子占位，失败回滚、成功重放。
+  2. **数据库与迁移精度**：`001_copilot_p0_core.sql` 启用 `vector` 扩展，价格/金额/比率统一 `NUMERIC(20, 6)`，时间 `TIMESTAMPTZ`，交易日 `DATE`，主键 `UUID`；`announcement_chunk` 预置 `embedding vector(1024)` + HNSW 索引与 `fts_tsv` GIN 索引；迁移通过 `pg_advisory_xact_lock` 串行化幂等执行。
+  3. **Redis 缓存、单飞锁与安全**：`quote:snap:{symbol}` 分交易时段动态 TTL；`lock:sync:{symbol}` 采用 Token 归属锁并叠加 PostgreSQL `pg_advisory_lock` 防 Redis 驱逐并发击穿；全部 SQL 参数化，无密钥泄露，无重型本地 ML 依赖。
+  4. **范围与热记忆同步**：未触碰 `frontend/`、`docs/`、`.env.local`、`reference/` 与历史迁移；`.planning/STATE.md` 29 行（`<= 100`）已同步。
+
+## 2. 协调者集中集成验证（本地真实 Docker + 实时 A 股/ETF Smoke）
+
+- **后端全量回归**（真实 `pgvector/pgvector:pg16` + `redis:7-alpine`）：**`174 passed`**（165 原基线 + 9 新增 V2 真实容器测试，`PYTEST_EXIT=0`）。
+- **前端回归检查**：`npx vitest run` **`46 passed`**（零回归）。
+- **文档目录与编码校验**：`node scripts/sync-doc-toc.mjs --check` 通过（`TOC_EXIT=0`）。
+- **实时 A 股/ETF 端到端 HTTP Smoke**：
+  - 中文与拼音首字母搜索命中：`茅台 -> 600519.SH (贵州茅台)`、`ndsd -> 300750.SZ (宁德时代)`；
+  - `600519.SH`、`300750.SZ`、`510300.SH` 加入自选（`201` + 幂等键）并拉取 10 根真实日线（截至 `2026-12-11`：茅台 `1542.00 / +1.08%`、宁德时代 `206.34 / +2.09%`、沪深 300 ETF `4.067 / -0.64%`）；
+  - 实测期间 AKShare 日线遭遇上游限流，双源适配器自动无感回退 BaoStock 成功入库并二次命中 `redis_cache`。
