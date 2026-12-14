@@ -19,3 +19,8 @@
   - 中文与拼音首字母搜索命中：`茅台 -> 600519.SH (贵州茅台)`、`ndsd -> 300750.SZ (宁德时代)`；
   - `600519.SH`、`300750.SZ`、`510300.SH` 加入自选（`201` + 幂等键）并拉取 10 根真实日线（截至 `2026-12-11`：茅台 `1542.00 / +1.08%`、宁德时代 `206.34 / +2.09%`、沪深 300 ETF `4.067 / -0.64%`）；
   - 实测期间 AKShare 日线遭遇上游限流，双源适配器自动无感回退 BaoStock 成功入库并二次命中 `redis_cache`。
+
+## 3. 生产级松绑升级与定向复核（双 Redis 物理隔离 + BaoStock 主源优先）
+
+- **定向独立复核结论**：**`APPROVED`**（零阻塞缺陷；核对双 Redis `allkeys-lru` / `noeviction` 物理路由隔离、无静默回退、`BaoStock` 主源优先、以及 `STATE.md` / `ARCHITECTURE.md` / `DATABASE.md` 同步）。
+- **协调者本地实测**：真实 `postgres` (`5432`) + `redis` (`6379`, `allkeys-lru`) + `redis-lock` (`6380`, `noeviction`) 三容器全健康；`test_copilot_p4_wave1.py` **`11 passed`**（覆盖跨 Redis 实例隔离断言与默认日线源顺序断言），`node scripts/sync-doc-toc.mjs --check` 通过。
