@@ -1,14 +1,18 @@
 
 import os
 from threading import Lock
+from typing import Any, Callable
 
 from redis import Redis
 
 from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
+from .agent import ChatLLMProtocol, CopilotAgent
 from .announcements import Announcements
 from .breakdown import FinancialBreakdown
+from .brief import EodBriefService
 from .embeddings import Embeddings, OpenAIEmbeddings
+from .mcp_server import CopilotToolbox
 from .reranker import OpenAICompatibleReranker, Reranker
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
@@ -33,6 +37,8 @@ class CopilotService:
         financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
         reranker: Reranker | None = None,
         breakdown_llm: LLMProvider | None = None,
+        chat_llm: ChatLLMProtocol | None = None,
+        tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
     ):
         self.database = CopilotDatabase(database_url)
         self.cache_redis = Redis.from_url(
@@ -57,6 +63,13 @@ class CopilotService:
             reranker if reranker is not None else OpenAICompatibleReranker.from_env(),
         )
         self.breakdown = FinancialBreakdown(self.financials, self.announcements, breakdown_llm)
+        self.brief = EodBriefService(
+            self.database, self.watchlist, self.market, self.announcements, self.cache_redis,
+        )
+        self.toolbox = CopilotToolbox(self)
+        self.agent = CopilotAgent(
+            self.toolbox, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
+        )
         self._initialize = Lock()
         self._ready = False
 
