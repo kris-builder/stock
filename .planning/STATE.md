@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**推进中——Lesson 0/1 与 Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）已合入 `main`；Wave 2（财报确定性计算与混合 RAG `002_copilot_p4_financials_rag.sql` + 前端大瘦身 2 页工作台）已集成待合入，下一步推进 Wave 3（5 工具 MCP + LangGraph SSE + 盘后异动简报）。
+- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**冲刺收官——Lesson 0/1、Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）与 Wave 2（PR #19，财报确定性计算 + 混合 RAG/云端 Rerank/Small-to-Big + 前端大瘦身 2 页工作台）均已合入 `main`；Wave 3（5 工具只读 MCP + `LangGraph` SSE 事件流 + 确定性/合规双层护栏 + `GET /api/copilot/brief/eod` 盘后异动简报）已完成编码、审计与全量验证，待合入与收官共研。
 - **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
 
 ## 已生效的长期决策与隐性约束
@@ -26,4 +26,4 @@
 ## 已知技术债与待决事项
 
 - **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算，公告采用 **Markdown 整表保留分片 (`chunk_index`) + 阿里云百炼 `1024` 维混合 RRF + 云端 `qwen3-rerank` 精排（无 Key/异常降级 RRF）+ Small-to-Big 邻块窗口扩展去重拼接**。
-- **Wave 3 待收口（Phase 4）**：前端已瘦身为 2 页「投研搭子」+「我的自选与持仓」工作台；Wave 3 补齐标准 5 工具 MCP Server、`LangGraph` SSE 事件流、合规护栏与盘后自选异动归因日报接口。
+- **Wave 3 已实现边界（Phase 4）**：`FastMCP` 只读 5 工具（`<= 20KB` 留头留尾截断）与 `ToolCallGuardrail`（`fail_closed=True` + 配对 `tool_call_id` 回执）+ `StreamingComplianceGuardrail`（24 字符留尾窗口 + `replace` 覆写事件）+ `EodBriefService`（`brief:eod:{trade_date}` Redis 缓存与自选/公告写时失效）已接入 `POST /api/copilot/chat/stream` 与 `GET /api/copilot/brief/eod`；无外部 LLM Key 时自动走确定性编排降级路径。

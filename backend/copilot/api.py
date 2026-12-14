@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, HttpUrl, StringConstraints
 from redis.exceptions import RedisError
@@ -34,6 +34,12 @@ class WatchlistRequest(BaseModel):
     name: DisplayText | None = None
     asset_type: Literal["stock", "etf", "auto"] = "auto"
     group_name: DisplayText = "默认自选"
+
+
+class ChatStreamRequest(BaseModel):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000, pattern=r"^[^\x00]+$")]
+    symbol: str | None = None
+    session_id: str | None = None
 
 
 def error_response(status, code, message, details=None):
@@ -105,11 +111,14 @@ def create_copilot_router() -> APIRouter:
         )
         if listing is not None:
             tasks.add_task(service.market.warm, listing)
+        service.brief.invalidate()
         return result
 
     @router.delete("/watchlist/{symbol}")
     def remove_item(symbol: str, service: Service, key: IdempotencyKey = None):
-        return service.watchlist.delete(canonical_symbol(symbol), idempotency_key(key))
+        result = service.watchlist.delete(canonical_symbol(symbol), idempotency_key(key))
+        service.brief.invalidate()
+        return result
 
     @router.get("/market/bars/{symbol}")
     def bars(
@@ -130,10 +139,12 @@ def create_copilot_router() -> APIRouter:
         symbol = canonical_symbol(payload.symbol)
         if not payload.content_markdown.strip() or "\x00" in payload.content_markdown:
             raise MarketError(400, "INVALID_REQUEST", "Provide non-empty Markdown without NUL characters")
-        return service.announcements.ingest(
+        result = service.announcements.ingest(
             symbol, payload.title, payload.published_at, payload.source_name, str(payload.source_url),
             payload.content_markdown, idempotency_key(key),
         )
+        service.brief.invalidate()
+        return result
 
     @router.get("/announcements/search")
     def search_announcements(
@@ -145,5 +156,18 @@ def create_copilot_router() -> APIRouter:
     @router.get("/financials/{symbol}/breakdown")
     def breakdown(symbol: str, service: Service):
         return service.breakdown.read(canonical_symbol(symbol))
+
+    @router.get("/brief/eod")
+    def eod_brief(service: Service, trade_date: str | None = None):
+        return service.brief.get_brief(trade_date)
+
+    @router.post("/chat/stream")
+    def chat_stream(payload: ChatStreamRequest, service: Service):
+        symbol = canonical_symbol(payload.symbol) if payload.symbol is not None else None
+        return StreamingResponse(
+            service.agent.stream_chat(payload.message, symbol, payload.session_id),
+            media_type="text/event-stream; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return router
