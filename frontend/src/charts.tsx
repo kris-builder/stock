@@ -55,11 +55,13 @@ function thinMarkerLabels(markers: SeriesMarker<Time>[], dates: string[], spacin
   });
 }
 
+type CandleBar = Pick<Bar, 'trade_date' | 'open' | 'high' | 'low' | 'close' | 'volume' | 'pct_chg'>;
+
 function sortByDate<T extends { trade_date: string }>(rows: T[]): T[] {
   return [...rows].sort((a, b) => a.trade_date.localeCompare(b.trade_date));
 }
 
-export function computeMA(bars: Bar[], period: number): Array<{ time: string; value: number }> {
+export function computeMA(bars: CandleBar[], period: number): Array<{ time: string; value: number }> {
   if (!Number.isInteger(period) || period < 1) return [];
   const sorted = sortByDate(bars);
   const averages = [];
@@ -84,7 +86,7 @@ const candleRanges: DateRange[] = ['1M', '3M', '6M', '1Y', 'ALL'];
 const navRanges: DateRange[] = ['3M', '6M', '1Y', 'ALL'];
 const markerModes = { filled: '仅成交', all: '含拒单', hidden: '隐藏' };
 const noTrades: TradeRecord[] = [];
-type ChartData = { kind: 'candles'; bars: Bar[] } | { kind: 'nav' | 'drawdown'; points: NavPoint[]; benchmark?: string };
+type ChartData = { kind: 'candles'; bars: CandleBar[] } | { kind: 'nav' | 'drawdown'; points: NavPoint[]; benchmark?: string };
 type ChartProps = { data: ChartData; trades?: TradeRecord[]; label: string };
 
 function showRange(chart: IChartApi, length: number, count: number, candles: boolean) {
