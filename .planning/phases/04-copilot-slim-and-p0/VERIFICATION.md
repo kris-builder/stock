@@ -33,3 +33,10 @@
   - 后端 V2 容器测试（`test_copilot_p4_wave1.py` + `test_copilot_p4_wave2.py`）：**`21 passed`**（真实 PG 16 + 双 Redis）；
   - 前端四项门禁：`npm ci` / `typecheck` / `vitest`（**`55 passed`**）/ `build` 全部通过；
   - 真实阿里云百炼 `text-embedding-v3`（1024 维）混合 RAG + 真实贵州茅台三季报 Smoke：`INGEST 200`（3 切片，Markdown 财务表完整保留 `has_table=True`），`SEARCH_MODE=hybrid` 命中 3 条，`FIN_STATUS=OK`（`computed_by=deterministic_python`，4 期真实指标，截至 `2026-09-30` 营收同比 `1.96%`、净利同比 `-0.25%`、ROE `25.00%`），`BREAKDOWN=OK`（2 亮点、1 风险、2 条可追溯出处）。
+
+## 5. Wave 2 顶配 RAG 升级审查与实测（Small-to-Big 邻块扩展 + 云端 `qwen3-rerank` 精排）
+
+- **全量 Diff 审查结论**：通过（零缺陷；核对 `003_copilot_p4_rag_window.sql`、`unnest` 单次批量邻块查询零 N+1、`stitch_chunks` 重叠去重与表格保持、以及 `OpenAICompatibleReranker` 严格响应校验与异常优雅降级回 RRF）。
+- **本地实测结果**：
+  - 真实 PG16 + 双 Redis 测试（`test_copilot_p4_wave1.py` + `test_copilot_p4_wave2.py`）：**`24 passed`**（新增断章取义邻块扩展、Reranker 精排/降级、表格拼接 3 项硬核测试全过）；
+  - 真实阿里云百炼 **`text-embedding-v3` (1024 维) + `qwen3-rerank`** 端到端实测：`MODE=hybrid`、`RERANKED=True`，精排将核心现金流说明块以 `0.9027` 分顶至首位（无关续租公告 `0.5116`）；`chunk 0 (1000字)` 与 `chunk 1 (233字)` 经 `stitch_chunks` 邻块扩展后合并为 `1113` 字（精确去除中间 `120` 字重叠尾巴），无论命中哪块均完整保留前后转折句，彻底根治断章取义。

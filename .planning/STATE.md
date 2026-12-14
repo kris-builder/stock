@@ -25,5 +25,5 @@
 
 ## 已知技术债与待决事项
 
-- **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算，公告采用 Markdown 整表保留分片 + OpenAI 兼容 1024 维云端 Embedding（阿里云百炼 `text-embedding-v3`，无 Key 自动降级 FTS）。
+- **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算，公告采用 **Markdown 整表保留分片 (`chunk_index`) + 阿里云百炼 `1024` 维混合 RRF + 云端 `qwen3-rerank` 精排（无 Key/异常降级 RRF）+ Small-to-Big 邻块窗口扩展去重拼接**。
 - **Wave 3 待收口（Phase 4）**：前端已瘦身为 2 页「投研搭子」+「我的自选与持仓」工作台；Wave 3 补齐标准 5 工具 MCP Server、`LangGraph` SSE 事件流、合规护栏与盘后自选异动归因日报接口。
