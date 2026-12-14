@@ -33,6 +33,35 @@ def bars(akshare, symbol, asset_type, start, end, adjust):
     return frame.to_dict("records")
 
 
+def financials(akshare, ticker):
+    from akshare.utils import http
+
+    sheets = {"income": [], "balance": [], "cashflow": []}
+    statements = (("income", "利润表", "lrb"), ("balance", "资产负债表", "fzb"),
+                  ("cashflow", "现金流量表", "llb"))
+    for name, indicator, source in statements:
+        try:
+            frame = akshare.stock_financial_report_sina(symbol=ticker, indicator=indicator)
+            sheets[name] = frame.to_dict("records")
+        except TypeError:
+            # AKShare dereferences result.data even for Sina's successful empty envelope.
+            response = http.get(
+                "https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022",
+                params={"paperCode": ticker, "source": source, "type": "0", "page": "1", "num": "1000"},
+            )
+            response.raise_for_status()
+            result = response.json().get("result") or {}
+            if result.get("status", {}).get("code") != 0 or "data" not in result or result["data"] is not None:
+                raise
+        if name == "income" and not sheets[name]:
+            break
+    return sheets
+
+
+def valuation(akshare, ticker):
+    return akshare.stock_value_em(symbol=ticker[2:]).to_dict("records")
+
+
 def main():
     import akshare
     from akshare.utils import http
@@ -41,7 +70,7 @@ def main():
     action = request.pop("action")
     try:
         with redirect_stdout(sys.stderr):
-            result = {"catalog": catalog, "bars": bars}[action](akshare, **request)
+            result = {"catalog": catalog, "bars": bars, "financials": financials, "valuation": valuation}[action](akshare, **request)
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if status == 429 or isinstance(exc, getattr(http, "Push2RateLimitError", ())):

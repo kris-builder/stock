@@ -145,16 +145,19 @@
     "status": "OK",
     "symbol": "600519.SH",
     "retrieval_mode": "hybrid",
+    "reranked": true,
     "items": [
       {
         "chunk_id": "0194...",
+        "chunk_index": 1,
         "title": "贵州茅台2026年第三季度报告",
         "published_at": "2026-10-26T00:00:00Z",
         "source_name": "巨潮资讯/公开公告",
         "source_url": "https://...",
         "has_table": true,
         "excerpt": "| 指标 | 本期 | 同比 | ...",
-        "score": 0.87
+        "context_excerpt": "拼接同文档相邻块(N-1,N,N+1)并去重重叠尾巴后的完整上下文",
+        "score": 0.9027
       }
     ]
   }
