@@ -144,6 +144,21 @@ def test_chunks_preserve_large_table_and_prose_overlap():
     assert not any(chunk.has_table for chunk in chunk_markdown(f"```md\n{table}\n```"))
 
 
+def test_chunks_prefer_chinese_sentence_boundary_and_keep_decimals_intact():
+    # Sentence punctuation ("。") takes priority over a later ASCII space inside Chinese prose.
+    chinese = "报告期内公司主营业务收入稳步提升，核心渠道动销良好。预计 2026 年归母净利润继续保持稳健增长，分红比例维持高位。"
+    chunks = chunk_markdown(chinese, chunk_size=40, chunk_overlap=8)
+    assert chunks[0].markdown.endswith("。")
+    assert "预计 2026 年" not in chunks[0].markdown
+
+    # English dots inside decimals (25.00%) and tickers (600519.SH) must never trigger sentence splits.
+    numeric = "本期600519.SH实现净资产收益率25.00%且净利率达到49.22%持续领先同业表现稳健"
+    num_chunks = chunk_markdown(numeric, chunk_size=36, chunk_overlap=6)
+    assert not num_chunks[0].markdown.endswith(".")
+    assert "25.00%" in num_chunks[0].markdown
+    assert "600519.SH" in num_chunks[0].markdown
+
+
 def test_akshare_successful_empty_envelope(monkeypatch):
     from akshare.utils import http
 
@@ -373,10 +388,10 @@ def test_hybrid_cosine_rrf_and_gateway_failure(stack):
 
 def test_small_to_big_neighbor_window_eliminates_fragmentation(stack):
     client, _, _ = stack
-    part_a = "公司年度经营回顾报告。" + ("业务板块稳步推进，" * 80)
-    overlap_anchor = "根据三季度公开披露信息显示，目前市场担忧公司现金流恶化"
+    part_a = "公司年度经营回顾报告。" + ("业务板块稳步推进，" * 105)
+    overlap_anchor = "根据三季度公开披露信息显示，目前市场担忧公司现金流恶化。"
     turn_around = "但实际上本季度经营活动现金流净额同比大幅改善25%，远超市场预期。"
-    markdown = part_a + overlap_anchor + " " + turn_around + ("补充说明财务稳健，" * 30)
+    markdown = part_a + overlap_anchor + turn_around + ("补充说明财务稳健，" * 30)
     res = ingest(client, "三季度现金流说明", markdown)
     assert res.status_code == 200 and res.json()["chunks_ingested"] == 2
 

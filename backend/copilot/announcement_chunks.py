@@ -34,17 +34,41 @@ def starts_table(header: str, rule: str) -> bool:
     )
 
 
+SENTENCE_END_ZH = ("。", "！", "？", "；")
+SENTENCE_END_EN = (". ", "! ", "? ")
+CLAUSE_BREAK = ("，", " ")
+
+
+def _find_boundary(prose: str, floor: int, end: int) -> int:
+    """Choose the highest-priority natural split boundary within [floor, end)."""
+    newline = prose.rfind("\n", floor, end)
+    if newline >= 0:
+        return newline + 1
+
+    sentence_end = max((prose.rfind(mark, floor, end) for mark in SENTENCE_END_ZH), default=-1)
+    cut = sentence_end + 1 if sentence_end >= 0 else -1
+    for mark in SENTENCE_END_EN:
+        pos = prose.rfind(mark, floor, end)
+        if pos >= 0:
+            cut = max(cut, pos + len(mark))
+    if cut >= 0:
+        return cut
+
+    clause = max((prose.rfind(mark, floor, end) for mark in CLAUSE_BREAK), default=-1)
+    if clause >= 0:
+        return clause + 1
+    return end
+
+
 def prose_chunks(lines: list[str], size: int, overlap: int):
     prose = "\n".join(lines).strip()
     start = 0
     while start < len(prose):
         end = min(start + size, len(prose))
         if end < len(prose):
-            # Prefer a nearby paragraph or word boundary while guaranteeing progress.
+            # Prefer paragraph > sentence > clause/word boundary while guaranteeing progress.
             floor = max(start + size // 2, start + overlap)
-            boundary = max(prose.rfind("\n", floor, end), prose.rfind(" ", floor, end))
-            if boundary >= 0:
-                end = boundary + 1
+            end = _find_boundary(prose, floor, end)
         yield Chunk(prose[start:end])
         if end == len(prose):
             break
