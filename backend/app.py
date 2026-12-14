@@ -101,7 +101,7 @@ def create_app(
             ):
                 app.state.research = research
                 app.state.risk = risk
-                app.state.copilot = copilot or CopilotService.from_environment()
+                app.state.copilot = copilot if copilot is not None else CopilotService.from_environment()
                 try:
                     yield
                 finally:

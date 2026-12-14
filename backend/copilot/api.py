@@ -55,7 +55,7 @@ class CopilotRoute(APIRoute):
 def get_service(request: Request) -> CopilotService:
     service = request.app.state.copilot
     if service is None:
-        raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Configure DATABASE_URL and REDIS_URL for Copilot")
+        raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Configure DATABASE_URL for Copilot")
     return service.ready()
 
 
