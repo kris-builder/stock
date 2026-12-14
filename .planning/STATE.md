@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**推进中——Lesson 0/1 与 Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）已合入 `main`；Wave 2（财报确定性计算与混合 RAG `002_copilot_p4_financials_rag.sql` + 前端大瘦身 2 页工作台）与 Wave 3（5 工具只读 MCP + `LangGraph` SSE 事件流 + 确定性/合规双层护栏 + `GET /api/copilot/brief/eod` 盘后异动简报）已完成编码与本地验证，待独立审查与合入。
+- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**冲刺收官——Lesson 0/1、Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）与 Wave 2（PR #19，财报确定性计算 + 混合 RAG/云端 Rerank/Small-to-Big + 前端大瘦身 2 页工作台）均已合入 `main`；Wave 3（5 工具只读 MCP + `LangGraph` SSE 事件流 + 确定性/合规双层护栏 + `GET /api/copilot/brief/eod` 盘后异动简报）已完成编码、审计与全量验证，待合入与收官共研。
 - **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
 
 ## 已生效的长期决策与隐性约束

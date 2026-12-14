@@ -147,7 +147,7 @@ class _DeepSeekChatClient:
             "temperature": 0.2,
         }
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        with httpx.Client(timeout=25) as client:
+        with httpx.Client(timeout=45) as client:
             resp = client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -235,9 +235,22 @@ class CopilotAgent:
         client = _DeepSeekChatClient()
         return client if client.is_configured else None
 
+    def _resolve_symbol_deterministic(self, message: str) -> str | None:
+        extracted = _extract_symbol_from_text(message)
+        if extracted is not None:
+            return extracted
+        try:
+            for item in self.toolbox.service.watchlist.list().get("items") or []:
+                name = item.get("name") or ""
+                if name and (name in message or (len(name) >= 2 and name[-2:] in message)):
+                    return item["symbol"]
+        except Exception:
+            logger.debug("Watchlist lookup skipped during deterministic symbol resolution")
+        return None
+
     def _plan_deterministic(self, state: AgentState) -> list[dict[str, Any]]:
         message = state["message"]
-        symbol = state.get("symbol") or _extract_symbol_from_text(message)
+        symbol = state.get("symbol") or self._resolve_symbol_deterministic(message)
         lowered = message.lower()
 
         calls: list[dict[str, Any]] = []
@@ -583,10 +596,17 @@ class CopilotAgent:
             "step": 0,
             "mode": "deterministic",
         }
-        final_state = graph.invoke(initial_state)
-
-        for item in final_state.get("tool_events") or []:
-            yield _sse_frame(item["event"], item["data"])
+        final_state: dict[str, Any] = dict(initial_state)
+        emitted_tool_events = 0
+        for update in graph.stream(initial_state, stream_mode="updates"):
+            for node_delta in update.values():
+                if isinstance(node_delta, dict):
+                    final_state.update(node_delta)
+            current_events = final_state.get("tool_events") or []
+            while emitted_tool_events < len(current_events):
+                item = current_events[emitted_tool_events]
+                emitted_tool_events += 1
+                yield _sse_frame(item["event"], item["data"])
 
         evidence = final_state.get("evidence") or []
         chunks = final_state.get("draft_chunks")
