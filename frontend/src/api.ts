@@ -170,7 +170,7 @@ function eventConsumer<Name extends string, Data extends { event_id: string }>(
   };
 }
 
-async function readEvents(
+export async function readEvents(
   body: ReadableStream<Uint8Array>, consume: (name: string, payload: string) => boolean, label: string,
 ) {
   const reader = body.getReader();

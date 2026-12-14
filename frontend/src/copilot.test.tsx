@@ -1,0 +1,367 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createCopilotApi } from './copilot-api';
+import type { Breakdown, EodBrief, SymbolListing, WatchlistItem } from './copilot-contract';
+import { RESEARCH_DISCLAIMER } from './copilot-ui';
+import { Workbench } from './copilot-workbench';
+
+vi.mock('./charts', () => ({
+  Chart: ({ label, data }: { label: string; data: { bars: Array<{ close: string }> } }) =>
+    <div aria-label={label}>{data.bars[0].close}</div>,
+}));
+
+const citation = {
+  title: '季度报告原文', source_name: '巨潮资讯', source_url: 'https://example.invalid/report',
+  published_at: '2026-10-26',
+};
+
+const stock: SymbolListing = {
+  symbol: '830799.BJ', code: '830799', name: '艾融软件', asset_type: 'stock', exchange: 'BJ', industry: '软件',
+};
+const etf: SymbolListing = {
+  symbol: '159915.SZ', code: '159915', name: '创业板 ETF', asset_type: 'etf', exchange: 'SZ', industry: null,
+};
+
+function watchItem(item: SymbolListing, overrides?: Partial<WatchlistItem>): WatchlistItem {
+  return {
+    id: item.symbol, symbol: item.symbol, name: item.name, asset_type: item.asset_type, group_name: '默认自选',
+    latest_close: null, pct_chg: null, volume: null, amount: null, trade_date: null, is_anomaly: false,
+    cache_status: 'empty', created_at: '2026-12-13T08:00:00Z', ...overrides,
+  };
+}
+
+const brief: EodBrief = {
+  trade_date: '2026-12-12', generated_at: '2026-12-13T08:00:00Z', watchlist_count: 1, anomaly_count: 1,
+  prompt_chips: ['这只 ETF 为什么放量？', '看看最新财报', '还有哪些风险？'],
+  items: [{
+    symbol: etf.symbol, name: etf.name, close: '2.231', pct_chg: '4.253', volume_ratio: '2.151',
+    anomaly_tags: ['涨幅超3%', '放量异动'], attribution: '暂未查到直接公开公告催化', citations: [citation],
+  }],
+  disclaimer: RESEARCH_DISCLAIMER,
+};
+
+const breakdown: Breakdown = {
+  status: 'OK', symbol: stock.symbol, name: stock.name, summary: '收入同比增长，现金流承压。',
+  beats: ['收入增长 16.91%'], risks: ['经营现金流缩减'],
+  metrics: [{
+    report_period: '2026-09-30', report_type: 'Q3', revenue: '123123000000.00', revenue_yoy_pct: '16.91',
+    net_profit: '60828000000.00', net_profit_yoy_pct: '15.04', roe_pct: '26.15', gross_margin_pct: '91.53',
+    operating_cashflow: '44421000000.00', pe_ttm: '21.30', pb: null,
+  }],
+  citations: [citation, { ...citation, source_url: 'javascript:alert(1)' }], disclaimer: RESEARCH_DISCLAIMER,
+};
+
+function json(data: unknown, status = 200) {
+  return Response.json(data, { status });
+}
+
+let root: Root;
+let host: HTMLDivElement;
+const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+
+beforeEach(() => {
+  actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  actEnvironment.IS_REACT_ACT_ENVIRONMENT = undefined;
+  vi.useRealTimers();
+});
+
+async function mount(transport: Parameters<typeof createCopilotApi>[0]) {
+  await act(async () => root.render(<Workbench api={createCopilotApi(transport)} />));
+}
+
+function button(label: string, container: ParentNode = host) {
+  const found = [...container.querySelectorAll('button')].find((node) =>
+    !node.closest('[hidden]') && (node.getAttribute('aria-label') ?? node.textContent?.trim()) === label);
+  if (!found) throw new Error('找不到按钮 ' + label);
+  return found;
+}
+
+async function click(label: string) {
+  await act(async () => button(label).click());
+}
+
+async function type(selector: string, value: string) {
+  await act(async () => {
+    const input = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+    const prototype = input instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+describe('投研搭子工作台', () => {
+  it('defaults to research and shows only two navigation entries with an empty-watchlist link', async () => {
+    const transport = vi.fn(async (path: string) => path === '/api/copilot/brief/eod'
+      ? json({ ...brief, watchlist_count: 0, anomaly_count: 0, items: [], prompt_chips: [] })
+      : json({ items: [], as_of: brief.generated_at }));
+    await mount(transport);
+    const nav = host.querySelector('nav')!;
+    expect([...nav.querySelectorAll('button')].map((node) => node.textContent)).toEqual(['投研搭子', '我的自选与持仓']);
+    expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('投研搭子');
+    expect(host.querySelector('main h1')?.textContent).toBe('投研搭子');
+    expect(host.textContent).toContain('加入关注的 A 股或 ETF');
+    expect(host.textContent).not.toMatch(/量化模型|因子库|模拟盘|量化风控|量化诊断|行情数仓|策略研发/);
+    expect(transport.mock.calls).toEqual([['/api/copilot/brief/eod', expect.objectContaining({ signal: expect.any(AbortSignal) })]]);
+    await click('添加自选');
+    expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('我的自选与持仓');
+    expect(host.querySelector('main h1')?.textContent).toBe('我的自选与持仓');
+    expect(host.textContent).toContain('还没有自选');
+  });
+
+  it('shows loading and a recoverable fallback when the brief endpoint is unavailable', async () => {
+    let resolve!: (response: Response) => void;
+    const first = new Promise<Response>((fulfill) => { resolve = fulfill; });
+    const transport = vi.fn().mockReturnValueOnce(first).mockImplementation(async () => json(brief));
+    await mount(transport);
+    expect(host.textContent).toContain('正在读取异动简报');
+    await act(async () => resolve(json({ error: { code: 'DATA_SOURCE_UNAVAILABLE', message: '暂不可用', details: [] } }, 503)));
+    expect(host.textContent).toContain('异动简报暂不可用');
+    expect(button('管理自选')).toBeTruthy();
+    await click('重试简报');
+    expect(host.textContent).toContain('+4.25%');
+    expect(host.textContent).toContain('2.15 倍');
+    expect(host.textContent).toContain(brief.items[0].attribution);
+    expect(host.querySelector('a')?.href).toBe(citation.source_url);
+    const chips = host.querySelector('[aria-label="快捷提问"]')!;
+    expect([...chips.querySelectorAll('button')].map((node) => node.textContent)).toEqual(brief.prompt_chips);
+  });
+
+  it('searches Beijing A-shares and ETFs and persists watchlist add and remove through the contract', async () => {
+    vi.useFakeTimers();
+    const negative = watchItem(stock, { latest_close: '11.234', pct_chg: '-3.218', is_anomaly: true, cache_status: 'stale' });
+    const positive = watchItem(etf, { latest_close: '2.153', pct_chg: '1.823', cache_status: 'fresh' });
+    const transport = vi.fn(async (path: string, options?: RequestInit) => {
+      if (path === '/api/copilot/brief/eod') return json(brief);
+      if (path === '/api/copilot/watchlist' && options?.method === 'POST') return json(positive, 201);
+      if (path === '/api/copilot/watchlist') return json({ items: [negative], as_of: brief.generated_at });
+      if (path === '/api/copilot/watchlist/' + etf.symbol && options?.method === 'DELETE') return json({ deleted: true, symbol: etf.symbol });
+      const query = new URL(path, 'https://example.invalid').searchParams.get('q');
+      return json({ items: query === '8307' ? [stock] : [etf], source: 'catalog_cache', as_of: brief.generated_at });
+    });
+    await mount(transport);
+    await click('我的自选与持仓');
+    expect(host.querySelector('.market-down')?.textContent).toBe('-3.22%');
+    expect(host.textContent).toContain('行情待更新');
+    expect(host.textContent).toContain('盘后异动');
+    await type('#symbol-query', '8307');
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(button('艾融软件已自选').disabled).toBe(true);
+    expect(transport).toHaveBeenCalledWith('/api/copilot/symbols/search?q=8307&limit=10', expect.anything());
+    await type('#symbol-query', ' 创业板 ');
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(transport).toHaveBeenCalledWith('/api/copilot/symbols/search?q=%E5%88%9B%E4%B8%9A%E6%9D%BF&limit=10', expect.anything());
+    await click('添加创业板 ETF');
+    const post = transport.mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(post[0]).toBe('/api/copilot/watchlist');
+    expect(JSON.parse(post[1]?.body as string)).toEqual({
+      symbol: etf.symbol, name: etf.name, asset_type: 'etf', group_name: '默认自选',
+    });
+    expect(host.querySelector('.cp-watchlist .market-up')?.textContent).toBe('+1.82%');
+    expect(button('创业板 ETF已自选').disabled).toBe(true);
+    await click('移除创业板 ETF');
+    expect(transport).toHaveBeenCalledWith('/api/copilot/watchlist/159915.SZ', expect.objectContaining({ method: 'DELETE' }));
+    expect(host.querySelector('.cp-watchlist')?.textContent).not.toContain(etf.symbol);
+    expect(button('添加创业板 ETF').disabled).toBe(false);
+  });
+
+  it('ignores out-of-order symbol lookups and clears results when the search is emptied', async () => {
+    vi.useFakeTimers();
+    let oldResponse!: (value: Response) => void;
+    let oldSignal: AbortSignal | null | undefined;
+    await mount(async (path, options) => {
+      if (path === '/api/copilot/brief/eod') return json(brief);
+      if (path === '/api/copilot/watchlist') return json({ items: [], as_of: brief.generated_at });
+      if (path.includes('q=ar')) {
+        oldSignal = options?.signal;
+        return new Promise((resolve) => { oldResponse = resolve; });
+      }
+      return json({ items: [etf], source: 'catalog_cache', as_of: brief.generated_at });
+    });
+    await click('我的自选与持仓');
+    await type('#symbol-query', 'ar');
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    await type('#symbol-query', 'cyb');
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => oldResponse(json({ items: [stock], source: 'catalog_cache', as_of: brief.generated_at })));
+    expect(host.querySelector('.cp-search-results')?.textContent).toContain(etf.name);
+    expect(host.querySelector('.cp-search-results')?.textContent).not.toContain(stock.name);
+    await type('#symbol-query', '');
+    expect(host.querySelector('.cp-search-results')).toBeNull();
+  });
+
+  it('passes exact daily K-line data to the existing chart and renders dated, clickable financial evidence', async () => {
+    const transport = vi.fn(async (path: string) => {
+      if (path === '/api/copilot/brief/eod') return json(brief);
+      if (path === '/api/copilot/watchlist') return json({ items: [watchItem(stock)], as_of: brief.generated_at });
+      if (path.includes('/market/bars/')) return json({
+        symbol: stock.symbol, name: stock.name, asset_type: 'stock', adjust: 'qfq', source: 'redis_cache', as_of: '2026-12-12',
+        bars: [{ trade_date: '2026-12-12', open: '11.0', high: '11.25', low: '10.9', close: '11.23', volume: 42, amount: '461.94', pct_chg: '2.09' }],
+      });
+      return json(breakdown);
+    });
+    await mount(transport);
+    await click('我的自选与持仓');
+    await click(stock.name + stock.symbol + ' · A 股');
+    expect(transport).toHaveBeenCalledWith('/api/copilot/market/bars/830799.BJ?days=120&adjust=qfq', expect.anything());
+    expect(host.querySelector('[aria-label="艾融软件日 K 线"]')?.textContent).toBe('11.23');
+    await click('财报白话拆解');
+    expect(transport).toHaveBeenCalledWith('/api/copilot/financials/830799.BJ/breakdown', expect.anything());
+    const panel = host.querySelector('#financial-breakdown')!;
+    for (const value of [breakdown.summary, breakdown.beats[0], breakdown.risks[0], '+16.91%', '26.15%', '2026-09-30', 'Q3',
+      '¥123,123,000,000.00', '21.30', '—', RESEARCH_DISCLAIMER]) expect(panel.textContent).toContain(value);
+    expect(panel.querySelectorAll('a')).toHaveLength(1);
+    expect(panel.querySelector('a')?.href).toBe(citation.source_url);
+    expect(panel.querySelector('time[datetime="2026-10-26"]')).toBeTruthy();
+    await click('收起财报拆解');
+    expect(panel.hasAttribute('hidden')).toBe(true);
+  });
+
+  it.each(['POST', 'DELETE'] as const)('reconciles a committed %s with a lost response before repeating it', async (lostMethod) => {
+    vi.useFakeTimers();
+    let exists = lostMethod === 'DELETE';
+    let loseResponse = true;
+    const receipts = new Set<string>();
+    const methodKeys: string[] = [];
+    await mount(async (path, init) => {
+      if (path === '/api/copilot/brief/eod') return json(brief);
+      if (path.includes('/symbols/search?')) return json({ items: [etf], source: 'catalog_cache', as_of: brief.generated_at });
+      if (!init?.method) return json({ items: exists ? [watchItem(etf)] : [], as_of: brief.generated_at });
+      const method = init.method;
+      const key = new Headers(init.headers).get('Idempotency-Key')!;
+      if (method === lostMethod) methodKeys.push(key);
+      if (!receipts.has(key)) {
+        receipts.add(key);
+        exists = method === 'POST';
+      }
+      if (method === lostMethod && loseResponse) {
+        loseResponse = false;
+        throw new TypeError('网络中断');
+      }
+      return method === 'POST' ? json(watchItem(etf), 201) : json({ deleted: true, symbol: etf.symbol });
+    });
+    await click('我的自选与持仓');
+    await type('#symbol-query', '159915');
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    const add = '添加创业板 ETF';
+    const remove = '移除创业板 ETF';
+    await click(lostMethod === 'POST' ? add : remove);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('网络中断');
+    await click('刷新行情');
+    await click(lostMethod === 'POST' ? remove : add);
+    await click(lostMethod === 'POST' ? add : remove);
+    expect(methodKeys[0]).toBeTruthy();
+    expect(methodKeys[1]).toBeTruthy();
+    expect(methodKeys[0]).not.toBe(methodKeys[1]);
+    expect(exists).toBe(lostMethod === 'POST');
+    expect(host.querySelector('.cp-watchlist')?.textContent?.includes(etf.symbol)).toBe(exists);
+  });
+
+  it('ignores a late financial response after switching symbols and displays NO_EVIDENCE without fabricated metrics', async () => {
+    let resolveOld!: (response: Response) => void;
+    let oldSignal: AbortSignal | null | undefined;
+    await mount(async (path, init) => {
+      if (path === '/api/copilot/brief/eod') return json(brief);
+      if (path === '/api/copilot/watchlist') return json({ items: [watchItem(stock), watchItem(etf)], as_of: brief.generated_at });
+      if (path.includes('/market/bars/')) return json({ bars: [], as_of: null });
+      if (path.includes(stock.symbol)) {
+        oldSignal = init?.signal;
+        return new Promise((resolve) => { resolveOld = resolve; });
+      }
+      return json({
+        ...breakdown, symbol: etf.symbol, name: etf.name, status: 'NO_EVIDENCE', summary: '当前未找到可核对的财报。',
+        beats: [], risks: [], metrics: [], citations: [],
+      });
+    });
+    await click('我的自选与持仓');
+    await click(stock.name + stock.symbol + ' · A 股');
+    await click('财报白话拆解');
+    expect(host.querySelector('#financial-breakdown')?.textContent).toContain('正在读取财报');
+    await click(etf.name + etf.symbol + ' · ETF');
+    expect(oldSignal?.aborted).toBe(true);
+    await click('财报白话拆解');
+    await act(async () => resolveOld(json(breakdown)));
+    const panel = host.querySelector('#financial-breakdown')!;
+    expect(panel.textContent).toContain('暂无足够的公开财报证据');
+    expect(panel.textContent).toContain('暂无可用的财务指标');
+    expect(panel.textContent).toContain(RESEARCH_DISCLAIMER);
+    expect(panel.textContent).not.toContain(breakdown.summary);
+    expect(panel.querySelector('table')).toBeNull();
+  });
+
+  it('streams progress, tool evidence, partial tokens, replacements, compliant cards and follow-up sessions', async () => {
+    let producer!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { producer = controller; },
+    }), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    const transport = vi.fn(async (path: string, _options?: RequestInit) =>
+      path === '/api/copilot/brief/eod' ? json(brief) : stream());
+    await mount(transport);
+
+    const encoder = new TextEncoder();
+    async function emit(name: string, data: object) {
+      const bytes = encoder.encode('event: ' + name + '\r\ndata: ' + JSON.stringify(data) + '\r\n\r\n');
+      await act(async () => {
+        // Deliberately split UTF-8 characters, field names, and CRLF delimiters.
+        for (const byte of bytes) producer.enqueue(Uint8Array.of(byte));
+      });
+    }
+
+    await click(brief.prompt_chips[0]);
+    const request = transport.mock.calls[1];
+    expect(request[0]).toBe('/api/copilot/chat/stream');
+    expect(request[1]?.method).toBe('POST');
+    expect(new Headers(request[1]?.headers).get('Accept')).toBe('text/event-stream');
+    expect(JSON.parse(request[1]?.body as string)).toEqual({ message: brief.prompt_chips[0], symbol: null });
+    await emit('agent_start', { run_id: 'one', session_id: 'session-1' });
+    await emit('tool_start', { tool_call_id: '21', tool_name: 'get_financial_metrics', label: '正在查询财报…', args: { symbol: stock.symbol } });
+    expect(host.querySelector('.cp-progress')?.textContent).toBe('正在查询财报…');
+    expect(host.textContent).not.toContain('get_financial_metrics');
+    await emit('tool_end', {
+      tool_call_id: '21', tool_name: 'get_financial_metrics', status: 'ok', duration_ms: 85,
+      source: 'postgresql_cache', as_of: '2026-09-30',
+    });
+    expect(host.querySelector('[aria-label="查询来源"]')?.textContent).toContain('历史数据 · 2026-09-30');
+    await emit('token', { delta: '临时文字' });
+    await emit('token', { delta: '继续流出' });
+    const answer = host.querySelector('.cp-answer')!;
+    expect(answer.querySelector('.cp-stream-text')?.textContent).toBe('临时文字继续流出');
+    await emit('replace', { reason: 'compliance_guardrail', content: '已切换到有来源的历史事实。' });
+    expect(host.querySelector('.cp-answer')).toBe(answer);
+    expect(answer.textContent).not.toContain('临时文字');
+    await emit('token', { delta: '迟到片段' });
+    expect(answer.textContent).not.toContain('迟到片段');
+    await emit('card', {
+      headline: '财报的客观结论', facts: [{ label: '营收同比', value: '16.91%' }], citations: [citation],
+      follow_ups: ['查一下现金流'], disclaimer: RESEARCH_DISCLAIMER,
+    });
+    expect(answer.querySelector('h3')?.textContent).toBe('财报的客观结论');
+    expect(answer.textContent).toContain('营收同比：16.91%');
+    expect(answer.textContent).toContain('已切换到有来源的历史事实。');
+    expect(answer.textContent).toContain(RESEARCH_DISCLAIMER);
+    expect(answer.querySelector('a')?.href).toBe(citation.source_url);
+    expect(button('查一下现金流').disabled).toBe(true);
+
+    await emit('done', { run_id: 'one', evidence_count: 1, compliance_triggered: true, duration_ms: 1820 });
+    expect(answer.querySelector('.cp-progress')).toBeNull();
+    expect(button('查一下现金流').disabled).toBe(false);
+    await click('查一下现金流');
+    expect(JSON.parse(transport.mock.calls[2][1]?.body as string)).toEqual({
+      message: '查一下现金流', symbol: null, session_id: 'session-1',
+    });
+    await act(async () => producer.close());
+    expect(host.querySelector('.cp-turn:last-child [role="alert"]')?.textContent).toContain('对话事件流在运行结束前断开');
+    await type('#copilot-question', '继续提问');
+    expect(button('发送').disabled).toBe(false);
+  });
+});
