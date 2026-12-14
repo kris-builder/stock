@@ -114,7 +114,7 @@ def test_postgres_migration_is_incremental_and_idempotent(stack):
     _, service, _, _ = stack
     with ThreadPoolExecutor(max_workers=3) as pool:
         applied = list(pool.map(lambda _: service.database.migrate(), range(3)))
-    assert applied.count(["001_copilot_p0_core.sql", "002_copilot_p4_financials_rag.sql"]) == 1
+    assert applied.count(["001_copilot_p0_core.sql", "002_copilot_p4_financials_rag.sql", "003_copilot_p4_rag_window.sql"]) == 1
     assert applied.count([]) == 2
     with service.database.connect() as conn:
         rows = conn.execute("""

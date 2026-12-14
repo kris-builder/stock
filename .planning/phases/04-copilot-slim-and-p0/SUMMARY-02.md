@@ -7,3 +7,5 @@
 - 真实 AKShare HTTP 烟测使用临时 schema 及 Redis DB 12。600519.SH、300750.SZ、920799.BJ 分别返回四期财务指标，699999.SH 返回 `NO_EVIDENCE`。日志 `logs/p4-02-live-http.log`。
 - 后端全量回归为 184 项通过、1 项失败，启动于审查修复前。修复后重跑 Wave 2 定向测试和 Wave 1 回归，Wave 1 为 10 项通过、1 项失败。两次回归的唯一失败相同。旧迁移断言固定只接收 001，实际一次性应用 001+002，另外两次并发调用均为空。票据范围只允许新增 Wave 2 测试，协调者需在集成时更新旧断言并同步 `.planning/STATE.md`。日志 `logs/p4-02-backend-pytest.log`、`logs/p4-02-wave1-regression.log`。
 - Embedding 的真实 PostgreSQL 排序使用注入向量，Embedding HTTP 信封使用测试替身，LLM 使用无 Key 模板及注入模型验证。未使用真实云端模型凭据。
+- RAG 检索升级（Small-to-Big + 云端重排）：新增迁移 `003_copilot_p4_rag_window.sql`（`chunk_index` 及文档顺序索引）、`backend/copilot/reranker.py`（`OpenAICompatibleReranker` 兼容 `/reranks` 与 DashScope 原生格式及 `rerank_safely` 降级）与 `stitch_chunks` 重叠去重拼接。`Announcements.search` 扩展为 4 阶段（混合召回 + RRF -> 云端重排/降级 -> 单次批量邻近窗口 `N-1/N/N+1` 拼接），返回新增 `reranked`、`chunk_index` 与 `context_excerpt` 字段。
+- 升级后定向回归 `backend/tests/test_copilot_p4_wave1.py` 与 `backend/tests/test_copilot_p4_wave2.py` 共 24 项全部通过（本地 PostgreSQL 5432 临时 schema + Redis 6379/6380 DB 14/13）。日志 `logs/p4-02-rag-upgrade-pytest.log`。
