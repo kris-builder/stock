@@ -40,3 +40,13 @@
 - **本地实测结果**：
   - 真实 PG16 + 双 Redis 测试（`test_copilot_p4_wave1.py` + `test_copilot_p4_wave2.py`）：**`24 passed`**（新增断章取义邻块扩展、Reranker 精排/降级、表格拼接 3 项硬核测试全过）；
   - 真实阿里云百炼 **`text-embedding-v3` (1024 维) + `qwen3-rerank`** 端到端实测：`MODE=hybrid`、`RERANKED=True`，精排将核心现金流说明块以 `0.9027` 分顶至首位（无关续租公告 `0.5116`）；`chunk 0 (1000字)` 与 `chunk 1 (233字)` 经 `stitch_chunks` 邻块扩展后合并为 `1113` 字（精确去除中间 `120` 字重叠尾巴），无论命中哪块均完整保留前后转折句，彻底根治断章取义。
+
+## 6. Phase 4 Wave 3 审计、实测与全栈联调（Ticket 04：5 工具 MCP + 双护栏 + LangGraph SSE + 盘后异动日报）
+
+- **全量 Diff 审计结论**：通过（零缺陷；逐行核对 `guardrails.py`、`brief.py`、`mcp_server.py`、`agent.py`、`api.py`、`service.py` 与 `frontend/src/copilot-contract.ts` 逐字段一致，并补充 `LangGraph` `stream_mode="updates"` 增量工具进度流与离线中文简称识别）。
+- **本地回归验证**：
+  - 真实 PG16 + 双 Redis 全量后端回归：**`196 passed`**；Wave 1–3 定向容器测试（`test_copilot_p4_wave1/2/3.py`）：**`31 passed`**（含中文分层按句号切分与小数点安全保护）；
+  - 前端 `npm run typecheck` + `npx vitest run`：**`55 passed`**；`node scripts/sync-doc-toc.mjs --check` 通过；`.planning/STATE.md` 29 行（`<= 100`）。
+- **真实 DeepSeek + PG16/双 Redis 端到端活体联调 Smoke**：
+  - `GET /api/copilot/brief/eod` 返回 `200`；
+  - `POST /api/copilot/chat/stream`（真实 DeepSeek 自主编排 `get_financial_metrics`、`get_market_snapshot`、`search_announcements` 三工具）返回 `text/event-stream; charset=utf-8`，完整输出 `agent_start -> tool_start/tool_end -> token -> card -> done`（`compliance_triggered=False`），输出 1,443 字基于真实 2026Q3 确定性财务指标的客观解读。
