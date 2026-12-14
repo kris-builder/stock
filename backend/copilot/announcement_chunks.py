@@ -1,0 +1,85 @@
+import re
+from dataclasses import dataclass
+
+CELL_SEPARATOR = re.compile(r"(?<!\\)\|")
+HEADER_RULE = re.compile(r":?-+:?")
+NEW_BLOCK = re.compile(r"^ {0,3}(?:>|#{1,6}(?:\s|$)|[-+*]\s|\d+[.)]\s|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+@dataclass(frozen=True)
+class Chunk:
+    markdown: str
+    has_table: bool = False
+
+
+def cells(line: str) -> list[str]:
+    parts = CELL_SEPARATOR.split(line.strip())
+    if parts and not parts[0]:
+        parts.pop(0)
+    if parts and not parts[-1]:
+        parts.pop()
+    return parts
+
+
+def starts_table(header: str, rule: str) -> bool:
+    if header.startswith(("    ", "\t")) or rule.startswith(("    ", "\t")):
+        return False
+    columns = cells(header)
+    delimiters = cells(rule)
+    return bool(
+        (CELL_SEPARATOR.search(header) or CELL_SEPARATOR.search(rule))
+        and columns and len(columns) == len(delimiters)
+        and all(HEADER_RULE.fullmatch(column.strip()) for column in delimiters)
+    )
+
+
+def prose_chunks(lines: list[str], size: int, overlap: int):
+    prose = "\n".join(lines).strip()
+    start = 0
+    while start < len(prose):
+        end = min(start + size, len(prose))
+        if end < len(prose):
+            # Prefer a nearby paragraph or word boundary while guaranteeing progress.
+            floor = max(start + size // 2, start + overlap)
+            boundary = max(prose.rfind("\n", floor, end), prose.rfind(" ", floor, end))
+            if boundary >= 0:
+                end = boundary + 1
+        yield Chunk(prose[start:end])
+        if end == len(prose):
+            break
+        start = end - overlap
+
+
+def chunk_markdown(markdown: str, *, chunk_size: int = 1000, chunk_overlap: int = 120) -> list[Chunk]:
+    if not 0 <= chunk_overlap < chunk_size:
+        raise ValueError("chunk_overlap must be smaller than chunk_size")
+    lines = markdown.splitlines()
+    output = []
+    prose: list[str] = []
+    fence = ""
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        marker = FENCE.match(line)
+        if marker:
+            opening = marker[1]
+            if not fence:
+                fence = opening
+            elif opening.startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+        if not marker and not fence and index + 1 < len(lines) and starts_table(line, lines[index + 1]):
+            output.extend(prose_chunks(prose, chunk_size, chunk_overlap))
+            prose.clear()
+            end = index + 2
+            while end < len(lines) and lines[end].strip() and not NEW_BLOCK.match(lines[end]) and not FENCE.match(lines[end]):
+                if end + 1 < len(lines) and starts_table(lines[end], lines[end + 1]):
+                    break
+                end += 1
+            output.append(Chunk("\n".join(lines[index:end]), has_table=True))
+            index = end
+            continue
+        prose.append(line)
+        index += 1
+    output.extend(prose_chunks(prose, chunk_size, chunk_overlap))
+    return output
