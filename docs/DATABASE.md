@@ -7,11 +7,11 @@
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L22
 - 核心表目录：L23–L37
-- Redis 缓存键与并发边界：L38–L43
+- Redis 缓存键与并发边界：L38–L44
 
 ## 通用建表与精度约定
 
-- **数据库引擎**：统一采用 **`PostgreSQL 16`（启用 `vector` 扩展）** 作为主持久化存储，配合 **`Redis 7`** 作为行情快照与防刷缓存（历史阶段 `SQLite/DuckDB` 迁移保留在归档记录）。
+- **数据库引擎**：统一采用 **`PostgreSQL 16`（启用 `vector` 扩展）** 作为主持久化存储，配合两套物理隔离的 **`Redis 7`** 实例存放缓存和锁（历史阶段 `SQLite/DuckDB` 迁移保留在归档记录）。
 - **数值精度与时间**：资金、持仓成本、份额、财务比率统一使用 `NUMERIC(20, 6)`（Python 层映射为 `Decimal`），严禁使用浮点近似累计；时间戳统一存 `TIMESTAMPTZ`（UTC），交易日使用 `DATE`（A 股自然日 `Asia/Shanghai`）。
 - **主键策略**：业务表统一使用 UUIDv7 文本或 `UUID` 主键，禁止暴露连续自增数字 ID。
 
@@ -37,6 +37,7 @@
 
 ## Redis 缓存键与并发边界
 
-- **行情快照缓存**：`quote:snap:{symbol}`（盘中 TTL `15–60s`，盘后拉长至当日收盘前），命中即直接返回，严禁用户连续刷新穿透到外部爬虫源。
-- **同步单飞锁**：`lock:sync:{symbol}`（短 TTL 分布式锁），防止多个提问并发触发同一标的重复抓取。
-- **每日简报幂等**：`brief:eod:{trade_date}` 标记盘后日报生成状态，避免重复推送。
+- **缓存实例** `redis-cache`（`allkeys-lru`）存放行情 `quote:snap:{symbol}`、证券目录刷新标记及报告缓存。日线缺失或过期时默认先用 BaoStock 获取，失败回退 AKShare。
+- **锁实例** `redis-lock`（`noeviction`）存放 `lock:sync:{symbol}` 等短 TTL 单飞锁。行情同步额外持有 PostgreSQL 会话级 `pg_advisory_lock`，覆盖锁过期或 Redis 重启时的并发窗口。
+- **每日简报幂等**由 `brief:eod:{trade_date}` 标记盘后日报生成状态，避免重复推送。
+- **部署档**以本地生产级 Compose 为主，2C2G 为 Phase 6 可选轻量档。

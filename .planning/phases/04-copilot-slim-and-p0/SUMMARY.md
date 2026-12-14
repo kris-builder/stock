@@ -1,6 +1,33 @@
 
 # Phase 4 Wave 1 交付摘要
 
+## 架构评审后的更新
+
+- Compose 中 PostgreSQL 上限为 1 GiB。缓存实例 `redis` 使用 320 MiB 容器限额、256 MiB 缓存上限和 `allkeys-lru`。锁实例 `redis-lock` 使用 128 MiB 容器限额、64 MiB 上限和 `noeviction`。CI 起同样的三个服务，并在测试前配置两套 Redis 的内存策略。
+- 行情快照、重试标记和证券目录刷新标记走缓存实例。行情及证券目录单飞锁走锁实例。行情保留 PostgreSQL 会话级 `pg_advisory_lock`，自选列表从锁实例读取同步状态。
+- 日线按 BaoStock、AKShare 的顺序获取。标准开发以本地生产级架构为主，2C2G 为 Phase 6 可选轻量部署档。
+
+```powershell
+docker compose -p stock-p4-01 up -d --wait > logs/p4-01-dual-redis-compose.log 2>&1
+docker compose -p stock-p4-01 ps
+docker compose -p stock-p4-01 exec -T redis redis-cli CONFIG GET maxmemory maxmemory-policy
+docker compose -p stock-p4-01 exec -T redis-lock redis-cli CONFIG GET maxmemory maxmemory-policy
+$env:DATABASE_URL = 'postgresql://copilot:copilot@127.0.0.1:5432/copilot'
+$env:REDIS_URL = 'redis://127.0.0.1:6379/0'
+$env:REDIS_LOCK_URL = 'redis://127.0.0.1:6380/0'
+python -m pytest backend/tests/test_copilot_p4_wave1.py -q > logs/p4-01-dual-redis-pytest.log 2>&1
+node scripts/sync-doc-toc.mjs
+node scripts/sync-doc-toc.mjs --check
+```
+
+- 三个容器均为 `healthy`。实测两套 Redis 的 `run_id` 不同，缓存侧为 `268435456/allkeys-lru`，锁侧为 `67108864/noeviction`。
+- 定向测试 11 项通过，验证了键隔离、自选同步状态、默认源顺序、5 并发单飞与 Redis 锁丢失后的 PostgreSQL 兜底。独立复审通过，远端 CI 待运行。
+- 另用独立 PostgreSQL schema 和两侧 Redis 的 DB 13 跑了真实冷缓存。BaoStock 成功返回 `600519.SH` 和 `300750.SZ`，`510300.SH` 在 BaoStock 会话失败后由 AKShare 回退成功。三只标的第二次读取均命中 `redis_cache`，见 `logs/p4-01-dual-redis-live.log`。
+
+## 首次交付记录
+
+以下保留首次交付时的配置和验证证据。
+
 ## 变更摘要
 
 - PostgreSQL 16 启用 pgvector，提供事务化版本迁移、证券目录、自选、日线缓存、财务与公告基础表及幂等回执。自选变更和回执同事务提交，重复请求重放原响应。
