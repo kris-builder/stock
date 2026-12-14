@@ -127,6 +127,7 @@ def stack(tmp_path, database_url, monkeypatch):
 
 
 def _seed_bars(service: CopilotService, symbol: str, trade_date_str: str, *, close: str, pct_chg: str, volume: int, preceding_vol: int = 1000):
+    service.ready()
     target = date.fromisoformat(trade_date_str)
     expires = datetime.now(timezone.utc) + timedelta(hours=12)
     rows = []
