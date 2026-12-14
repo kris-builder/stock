@@ -6,9 +6,10 @@ from datetime import datetime
 from psycopg.types.json import Jsonb
 
 from backend.market.models import MarketError
-from .announcement_chunks import chunk_markdown
+from .announcement_chunks import chunk_markdown, stitch_chunks
 from .db import CopilotDatabase
 from .embeddings import Embeddings, embed_literals
+from .reranker import Reranker, rerank_safely
 from .watchlist import instant
 
 CJK = re.compile(r"[\u3400-\u9fff]+")
@@ -63,10 +64,33 @@ LIMIT %(limit)s
 """
 
 
+NEIGHBORS = """
+WITH targets AS (
+    SELECT * FROM unnest(
+        %(symbols)s::text[],
+        %(titles)s::text[],
+        %(source_urls)s::text[],
+        %(published_ats)s::timestamptz[],
+        %(indices)s::int[]
+    ) AS t(symbol, title, source_url, published_at, target_idx)
+)
+SELECT DISTINCT a.symbol, a.title, a.source_url, a.published_at, a.chunk_index, a.content_markdown, a.has_table
+FROM announcement_chunk a
+JOIN targets t
+  ON a.symbol = t.symbol
+ AND a.title = t.title
+ AND a.source_url = t.source_url
+ AND a.published_at = t.published_at
+ AND a.chunk_index BETWEEN t.target_idx - 1 AND t.target_idx + 1
+ORDER BY a.symbol, a.title, a.source_url, a.published_at, a.chunk_index
+"""
+
+
 class Announcements:
-    def __init__(self, database: CopilotDatabase, embeddings: Embeddings | None):
+    def __init__(self, database: CopilotDatabase, embeddings: Embeddings | None, reranker: Reranker | None = None):
         self.database = database
         self.embeddings = embeddings
+        self.reranker = reranker
 
     def ingest(
         self, symbol: str, title: str, published_at: datetime, source_name: str, source_url: str,
@@ -112,11 +136,11 @@ class Announcements:
             with conn.cursor() as cursor:
                 cursor.executemany("""
                     INSERT INTO announcement_chunk
-                        (symbol, title, source_url, published_at, source_name, content_markdown, has_table, embedding)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector)
+                        (symbol, title, source_url, published_at, source_name, chunk_index, content_markdown, has_table, embedding)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
                 """, [
-                    (*document, source_name, chunk.markdown, chunk.has_table, vector or saved_vectors.get(chunk.markdown))
-                    for chunk, vector in zip(chunks, vectors)
+                    (*document, source_name, idx, chunk.markdown, chunk.has_table, vector or saved_vectors.get(chunk.markdown))
+                    for idx, (chunk, vector) in enumerate(zip(chunks, vectors))
                 ])
         return result
 
@@ -137,30 +161,79 @@ class Announcements:
         until: datetime | None = None, title_terms: tuple[str, ...] = (),
     ) -> dict:
         vector, = embed_literals(self.embeddings, [query])
+        candidate_limit = max(top_k * 4, 20) if self.reranker is not None else top_k
         with self.database.connect() as conn:
             rows = conn.execute(SEARCH, {
                 "symbol": symbol, "query": query, "cjk": CJK.findall(query), "vector": vector,
-                "pool": max(50, 4 * top_k), "limit": top_k, "since": since, "until": until, "titles": list(title_terms),
+                "pool": max(50, 4 * top_k), "limit": candidate_limit, "since": since, "until": until,
+                "titles": list(title_terms),
             }).fetchall()
+
+        reranked = False
+        if self.reranker is not None and len(rows) > 1:
+            documents = [f"{row['title']}\n{row['content_markdown']}" for row in rows]
+            rerank_results = rerank_safely(self.reranker, query, documents, top_k)
+            if rerank_results is not None:
+                selected = [(rows[idx], score) for idx, score in rerank_results]
+                reranked = True
+            else:
+                selected = [(row, float(row["score"])) for row in rows[:top_k]]
+        else:
+            selected = [(row, float(row["score"])) for row in rows[:top_k]]
+
+        indexed_rows = [row for row, _ in selected if row.get("chunk_index") is not None]
+        neighbors_by_doc: dict[tuple, dict[int, tuple[str, bool]]] = {}
+        if indexed_rows:
+            with self.database.connect() as conn:
+                neighbor_rows = conn.execute(NEIGHBORS, {
+                    "symbols": [row["symbol"] for row in indexed_rows],
+                    "titles": [row["title"] for row in indexed_rows],
+                    "source_urls": [row["source_url"] for row in indexed_rows],
+                    "published_ats": [row["published_at"] for row in indexed_rows],
+                    "indices": [row["chunk_index"] for row in indexed_rows],
+                }).fetchall()
+            for nrow in neighbor_rows:
+                n_md = nrow["content_markdown"]
+                n_table = nrow["has_table"]
+                if n_table is None:
+                    n_table = any(chunk.has_table for chunk in chunk_markdown(n_md))
+                doc_key = (nrow["symbol"], nrow["title"], nrow["source_url"], nrow["published_at"])
+                neighbors_by_doc.setdefault(doc_key, {})[nrow["chunk_index"]] = (n_md, n_table)
+
         items = []
-        for row in rows:
+        for row, score in selected:
             markdown = row["content_markdown"]
             has_table = row["has_table"]
             if has_table is None:
                 has_table = any(chunk.has_table for chunk in chunk_markdown(markdown))
+            chunk_idx = row.get("chunk_index")
+            if chunk_idx is not None:
+                doc_key = (row["symbol"], row["title"], row["source_url"], row["published_at"])
+                doc_neighbors = neighbors_by_doc.get(doc_key, {})
+                parts = [
+                    doc_neighbors[n_idx]
+                    for n_idx in (chunk_idx - 1, chunk_idx, chunk_idx + 1)
+                    if n_idx in doc_neighbors
+                ]
+                context_excerpt = stitch_chunks(parts) if parts else markdown
+            else:
+                context_excerpt = markdown
             items.append({
                 "chunk_id": str(row["id"]),
+                "chunk_index": chunk_idx,
                 "title": row["title"],
                 "published_at": instant(row["published_at"]),
                 "source_name": row["source_name"],
                 "source_url": row["source_url"],
                 "has_table": has_table,
                 "excerpt": markdown,
-                "score": float(row["score"]),
+                "context_excerpt": context_excerpt,
+                "score": score,
             })
         return {
             "status": "OK" if items else "NO_EVIDENCE",
             "symbol": symbol,
             "retrieval_mode": "hybrid" if vector is not None else "fts_only",
+            "reranked": reranked,
             "items": items,
         }

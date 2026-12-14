@@ -83,3 +83,24 @@ def chunk_markdown(markdown: str, *, chunk_size: int = 1000, chunk_overlap: int 
         index += 1
     output.extend(prose_chunks(prose, chunk_size, chunk_overlap))
     return output
+
+
+def stitch_chunks(parts: list[tuple[str, bool]]) -> str:
+    """Join consecutive chunks in order, deduplicating prose overlap while keeping tables intact."""
+    non_empty = [(text, has_table) for text, has_table in parts if text and text.strip()]
+    if not non_empty:
+        return ""
+    acc, prev_has_table = non_empty[0]
+    for text, curr_has_table in non_empty[1:]:
+        if not prev_has_table and not curr_has_table:
+            max_len = min(240, len(acc), len(text))
+            overlap = 0
+            for length in range(max_len, 15, -1):
+                if acc.endswith(text[:length]):
+                    overlap = length
+                    break
+            acc = acc + text[overlap:] if overlap else acc + "\n\n" + text
+        else:
+            acc = acc + "\n\n" + text
+        prev_has_table = curr_has_table
+    return acc

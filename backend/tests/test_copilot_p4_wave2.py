@@ -22,12 +22,14 @@ from backend.copilot.announcements import Announcements
 from backend.copilot.db import CopilotDatabase
 from backend.copilot.embeddings import OpenAIEmbeddings
 from backend.copilot.financial_source import AKShareFinancials, FinancialReport
+from backend.copilot.reranker import OpenAICompatibleReranker
 from backend.copilot.service import CopilotService
 
 PREFIX = "/api/copilot"
 TABLE = "| 指标 | 金额 |\n| --- | ---: |\n| 营业收入 | 120 |\n| 净利润 | 30 |"
 INITIAL = "001_copilot_p0_core.sql"
 ADDITIVE = "002_copilot_p4_financials_rag.sql"
+RAG_WINDOW = "003_copilot_p4_rag_window.sql"
 
 
 def report(period, revenue, profit, cost, equity, cash, pe=None, pb=None):
@@ -89,6 +91,7 @@ def database_url():
 @pytest.fixture
 def stack(tmp_path, database_url, monkeypatch):
     monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("RERANK_API_KEY", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("RESEARCH_DEFAULT_MODEL_PROFILE", "deepseek")
@@ -209,7 +212,7 @@ def test_migration_blank_database_and_retry(database_url):
     database = CopilotDatabase(database_url)
     with ThreadPoolExecutor(max_workers=3) as pool:
         applied = list(pool.map(lambda _: database.migrate(), range(3)))
-    assert applied.count([INITIAL, ADDITIVE]) == 1
+    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW]) == 1
     assert applied.count([]) == 2
 
 
@@ -231,7 +234,7 @@ def test_migration_upgrades_existing_rows(database_url):
             INSERT INTO financial_metric_snapshot (symbol, report_period, revenue, roe, source_title, source_url)
             VALUES ('600519.SH', '2026-09-30', 120.123456, 99, 'legacy', 'https://example.test/legacy')
         """)
-    assert database.migrate() == [ADDITIVE]
+    assert database.migrate() == [ADDITIVE, RAG_WINDOW]
     assert Announcements(database, None).search("600519.SH", "净利润", 1)["items"][0]["has_table"]
     with database.connect() as conn:
         row = conn.execute("SELECT revenue, operating_cost FROM financial_metric_snapshot").fetchone()
@@ -321,8 +324,13 @@ def test_keyword_search_preserves_table_and_idempotent_ingest(stack):
     assert response.status_code == 200
     result = search(client, "净利润")
     assert result["status"] == "OK" and result["retrieval_mode"] == "fts_only"
+    assert result["reranked"] is False
     item, = result["items"]
-    assert set(item) == {"chunk_id", "title", "published_at", "source_name", "source_url", "has_table", "excerpt", "score"}
+    assert set(item) == {
+        "chunk_id", "chunk_index", "title", "published_at", "source_name",
+        "source_url", "has_table", "excerpt", "context_excerpt", "score",
+    }
+    assert item["chunk_index"] == 0 and item["context_excerpt"] == TABLE
     assert item["has_table"] is True and item["excerpt"] == TABLE
     assert item["published_at"] == "2026-10-26T00:00:00Z"
     assert item["title"] == "财报" and item["source_name"] == "巨潮资讯"
@@ -361,3 +369,98 @@ def test_hybrid_cosine_rrf_and_gateway_failure(stack):
     assert ingest(client, "经营回顾", "经营活动盈利改善").status_code == 200
     service.announcements.embeddings = Embeddings()
     assert [item["title"] for item in search(client, "annual profits")["items"]] == ["财报摘要", "经营回顾"]
+
+
+def test_small_to_big_neighbor_window_eliminates_fragmentation(stack):
+    client, _, _ = stack
+    part_a = "公司年度经营回顾报告。" + ("业务板块稳步推进，" * 80)
+    overlap_anchor = "根据三季度公开披露信息显示，目前市场担忧公司现金流恶化"
+    turn_around = "但实际上本季度经营活动现金流净额同比大幅改善25%，远超市场预期。"
+    markdown = part_a + overlap_anchor + " " + turn_around + ("补充说明财务稳健，" * 30)
+    res = ingest(client, "三季度现金流说明", markdown)
+    assert res.status_code == 200 and res.json()["chunks_ingested"] == 2
+
+    result = search(client, "年度经营回顾")
+    assert result["status"] == "OK" and result["reranked"] is False
+    item, = result["items"]
+    assert item["chunk_index"] == 0
+    assert "市场担忧公司现金流恶化" in item["excerpt"]
+    assert turn_around not in item["excerpt"]
+    assert "市场担忧公司现金流恶化" in item["context_excerpt"]
+    assert turn_around in item["context_excerpt"]
+    assert item["context_excerpt"].count("市场担忧公司现金流恶化") == 1
+
+
+def test_reranker_http_formats_and_graceful_fallback(stack, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "fallback-key")
+    monkeypatch.delenv("RERANK_API_KEY", raising=False)
+    monkeypatch.setenv("RERANK_BASE_URL", "https://rerank.test/v1/")
+    monkeypatch.setenv("RERANK_MODEL", "qwen3-rerank")
+    reranker = OpenAICompatibleReranker.from_env()
+    assert reranker is not None and reranker.is_configured()
+
+    payloads = [
+        {"results": [{"index": 1, "relevance_score": 0.92}, {"index": 0, "relevance_score": 0.41}]},
+        {"output": {"results": [{"index": 0, "relevance_score": 0.88}, {"index": 1, "relevance_score": 0.15}]}},
+    ]
+
+    def reply(request):
+        assert request.url == httpx.URL("https://rerank.test/v1/reranks")
+        assert request.headers["Authorization"] == "Bearer fallback-key"
+        body = json.loads(request.content)
+        assert body["model"] == "qwen3-rerank" and body["top_n"] == 2
+        return httpx.Response(200, json=payloads.pop(0))
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        "backend.copilot.reranker.httpx.Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(reply)),
+    )
+    assert reranker.rerank("q", ["doc0", "doc1"], 2) == [(1, 0.92), (0, 0.41)]
+    assert reranker.rerank("q", ["doc0", "doc1"], 2) == [(0, 0.88), (1, 0.15)]
+
+    client, service, _ = stack
+    service.announcements.embeddings = Embeddings()
+    assert ingest(client, "财报摘要", "annual profits grew").status_code == 200
+    assert ingest(client, "经营回顾", "经营活动盈利改善").status_code == 200
+
+    class FlipReranker:
+        def rerank(self, query, documents, top_n):
+            return [(1, 0.95), (0, 0.30)][:top_n]
+
+    service.announcements.reranker = FlipReranker()
+    reranked = search(client, "annual profits")
+    assert reranked["reranked"] is True
+    assert [item["title"] for item in reranked["items"]] == ["经营回顾", "财报摘要"]
+    assert [item["score"] for item in reranked["items"]] == [0.95, 0.30]
+
+    class FailingReranker:
+        def rerank(self, query, documents, top_n):
+            raise httpx.ConnectError("rerank service offline")
+
+    service.announcements.reranker = FailingReranker()
+    fallback = search(client, "annual profits")
+    assert fallback["reranked"] is False
+    assert [item["title"] for item in fallback["items"]] == ["财报摘要", "经营回顾"]
+
+
+def test_chunk_index_sequence_and_table_neighbor_stitching(stack):
+    client, service, _ = stack
+    markdown = f"第一段引言说明。\n\n{TABLE}\n\n第三段附注说明。"
+    res = ingest(client, "分段表格公告", markdown)
+    assert res.status_code == 200 and res.json()["chunks_ingested"] == 3
+
+    with service.database.connect() as conn:
+        indices = [
+            row["chunk_index"]
+            for row in conn.execute(
+                "SELECT chunk_index FROM announcement_chunk WHERE title = '分段表格公告' ORDER BY chunk_index"
+            ).fetchall()
+        ]
+    assert indices == [0, 1, 2]
+
+    result = search(client, "净利润")
+    assert result["status"] == "OK"
+    item, = result["items"]
+    assert item["chunk_index"] == 1 and item["has_table"] is True
+    assert item["context_excerpt"] == f"第一段引言说明。\n\n{TABLE}\n\n第三段附注说明。"

@@ -9,6 +9,7 @@ from backend.market.models import MarketError
 from .announcements import Announcements
 from .breakdown import FinancialBreakdown
 from .embeddings import Embeddings, OpenAIEmbeddings
+from .reranker import OpenAICompatibleReranker, Reranker
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
 from .catalog import SymbolCatalog
@@ -30,6 +31,7 @@ class CopilotService:
         *,
         catalog_source: CatalogSource | None = None, bar_sources: tuple[BarSource, ...] | None = None,
         financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
+        reranker: Reranker | None = None,
         breakdown_llm: LLMProvider | None = None,
     ):
         self.database = CopilotDatabase(database_url)
@@ -50,7 +52,9 @@ class CopilotService:
             financial_source if financial_source is not None else AKShareFinancials(),
         )
         self.announcements = Announcements(
-            self.database, embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
+            self.database,
+            embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
+            reranker if reranker is not None else OpenAICompatibleReranker.from_env(),
         )
         self.breakdown = FinancialBreakdown(self.financials, self.announcements, breakdown_llm)
         self._initialize = Lock()
