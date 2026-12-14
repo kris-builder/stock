@@ -7,10 +7,18 @@
 
 | 阶段 | 阶段目录 | 业务目标与面试核心技能映射 | 状态 |
 | --- | --- | --- | --- |
-| **`Lesson 0`** | `reference/repos/` | **源码共研热身**：逐模块拆解 `Pi Agent` 极简 Harness 与 `DeerFlow` `LangGraph` 状态机及并行研究取证，吃透后再写 Phase 4 tickets | `ready` |
-| **`Phase 4`（P0）** | `.planning/phases/04-copilot-slim-and-p0/` | **产品瘦身 + PG/Redis 底座 + 任意 A 股/ETF 异动日报与财报人话拆解**：清理旧 4 个量化页重构为 2 页卡片流；接入 `PostgreSQL(pgvector) + Redis` Docker；封装标准 `MCP` 工具集；跑通真实 A 股异动归因（带出处）与财报/公告拆解 | `pending` |
-| **`Phase 5`（P1）** | `.planning/phases/05-debate-and-memory/` | **多空辩论冷静器 + 三表记忆与持仓诊断**：`LangGraph` 并行扇出与 `max_rounds=2` 循环辩论、轻/重模型分层路由（<=15s）、`user_portfolio`/`trade_journal`/`user_profile` 动态拼装系统提示词、确定性仓位集中度与纪律提醒 | `pending` |
-| **`Phase 6`（P2）** | `.planning/phases/06-eval-review-and-cloud/` | **复盘闭环 + `FinS-Pilot` 评测集 + 2C2G 云端上线**：买入逻辑对照复盘、50–100 题金融防幻觉自动化评测与 Trace 成本观测面板、2 核 2G 云服务器容器部署与飞书/邮件日报推送 | `pending` |
+| **`Lesson 0 & 1`** | `reference/repos/` | **源码共研前置课**：已吃透 `Pi Agent`（Code Mode / Durable Park / 事件驱动主循环 / MCP 截断）与 `DeerFlow`（Sandbox 隔离 / HITL 防篡改 / `GuardrailMiddleware`） | `done` |
+| **`Phase 4`（P0）** | `.planning/phases/04-copilot-slim-and-p0/` | **产品瘦身 + PG/Redis 底座 + 任意 A 股/ETF 异动日报与财报人话拆解**：Wave 1 (`01` PG/Redis 底座与自选) → Wave 2 (`02` 财报计算与混合 RAG `∥` `03` 前端 2 页大瘦身) → Wave 3 (`04` 5 工具 MCP + SSE 对话 + 护栏与异动日报) | `in_progress` |
+| **`Phase 5`（P1）** | `.planning/phases/05-debate-and-memory/` | **多空辩论冷静器 + 三表记忆与持仓诊断**：先完成 Lesson 2，随后落地 `LangGraph` 并行扇出与 `max_rounds=2` 循环辩论、轻/重模型分层路由（<=15s）、`user_portfolio`/`trade_journal`/`user_profile` 动态拼装系统提示词、确定性仓位集中度与纪律提醒 | `pending` |
+| **`Phase 6`（P2）** | `.planning/phases/06-eval-review-and-cloud/` | **复盘闭环 + `FinS-Pilot` 评测集 + 2C2G 云端上线**：先完成 Lesson 3，随后落地买入逻辑对照复盘、50–100 题金融防幻觉自动化评测与 Trace 成本观测面板、2 核 2G 云服务器容器部署与飞书/邮件日报推送 | `pending` |
+
+## Phase 4 Dependency Wave 映射
+
+| Wave | 票据 | 依赖 | 并行策略 |
+| --- | --- | --- | --- |
+| Wave 1 | `01-pg-redis-infra-and-a-share-watchlist` | `None` | 底座先行（独立 Worktree） |
+| Wave 2 | `02-financial-metrics-and-hybrid-rag` `∥` `03-two-page-copilot-workbench` | `01` | 前后端物理目录零重叠双路并行 |
+| Wave 3 | `04-mcp-5tools-copilot-sse-and-eod-brief` | `01`, `02` | 大脑收口 + 全栈真实联调 |
 
 ---
 

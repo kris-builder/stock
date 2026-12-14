@@ -17,7 +17,7 @@
 | 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
 | 合规红线（零容忍） | 严禁输出确定性荐股/目标价词句，严禁接入自动代客下单；所有结论必须附来源标题/链接与时间，无证据显式拒答。 |
 | 语言归LLM算术归代码 | 财务同比/环比、ROE、估值分位、仓位集中度、回撤 100% 由 `Pandas/Python` 计算，绝不允许大模型心算；结构化财报走 API，不用字符切片硬读报表。 |
-| 存储与缓存边界 | 采用 Option B：`PostgreSQL 16 (pgvector)` + `Redis 7`（本地 Docker 开发，2C2G 云端部署）。对话严禁直连外部财经门户，统一读缓存；云端禁止本地跑 Embedding/Rerank 权重，一律走 API。 |
+| 存储与缓存边界 | 以本地生产级 Compose 为主，2C2G 仅作为 Phase 6 可选轻量部署档。PostgreSQL 16 (pgvector) 持久化，独立 Redis 实例分别承载行情与报告缓存（`redis-cache`，`allkeys-lru`）和单飞锁（`redis-lock`，`noeviction`），行情写入由 PostgreSQL `pg_advisory_lock` 兜底。对话严禁直连外部财经门户，统一读缓存；云端禁止本地跑 Embedding/Rerank 权重，一律走 API。 |
 | 编排与防死循环 | `LangGraph` 吸收 `Pi Agent` 极简工具哲学与 `DeerFlow` 并行扇出；多空辩论硬编码 `max_rounds = 2` 并采用轻/重模型分层路由。 |
 | 三表记忆隔离 | `user_portfolio` / `trade_journal` / `user_profile` 结构化落库，每次会话前动态拼装 System Prompt，严禁靠聊天历史记持仓。 |
 | 推理模型与评测 | DeepSeek 等推理模型配置 `max_tokens >= 4096` 并兼容 JSON 围栏；核心测试接缝为 FastAPI HTTP+SSE 与 MCP 契约；重点建设 `FinS-Pilot` 50–100 题自动化评测集。 |
@@ -25,5 +25,5 @@
 
 ## 已知技术债与待决事项
 
-- **数据与 RAG 待接入（Phase 4）**：A 股任意个股/ETF 行情与巨潮公告/研报的表格保留解析与云端 Embedding API 选型待在 Phase 4 票据中锁定并验收。
+- **V2 行情与 RAG（Phase 4）**：自选写入和幂等回执同一 PostgreSQL 事务提交，行情按标的与复权方式隔离缓存，外部日线获取在事务之外，默认先用 BaoStock，失败回退 AKShare。巨潮公告/研报解析及云端 Embedding 由后续切片接入。
 - **V2 重塑瘦身待执行（Phase 4）**：下线旧 4 个量化菜单与冗余后端训练路径，保留可复用的行情缓存、多专家风控与前端 Chart 组件，重塑为 2 页极简「投研搭子」工作台。

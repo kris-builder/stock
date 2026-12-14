@@ -12,12 +12,44 @@ permissions: { contents: read }
 jobs:
   backend-tests:
     runs-on: ubuntu-24.04
+    env:
+      DATABASE_URL: postgresql://copilot:copilot@127.0.0.1:5432/copilot
+      REDIS_URL: redis://127.0.0.1:6379/0
+      REDIS_LOCK_URL: redis://127.0.0.1:6380/0
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: copilot
+          POSTGRES_PASSWORD: copilot
+          POSTGRES_DB: copilot
+        ports: ["5432:5432"]
+        options: >-
+          --memory 1g
+          --health-cmd "pg_isready -U copilot -d copilot"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --memory 320m
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+      redis-lock:
+        image: redis:7-alpine
+        ports: ["6380:6379"]
+        options: >-
+          --memory 128m
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: python -m pip install --upgrade pip && pip install -e ".[test]"
+      - run: docker exec ${{ job.services.redis.id }} redis-cli CONFIG SET maxmemory 256mb maxmemory-policy allkeys-lru
+      - run: docker exec ${{ job.services['redis-lock'].id }} redis-cli CONFIG SET maxmemory 64mb maxmemory-policy noeviction
       - run: pytest backend/tests/ -v
 
   frontend-checks:

@@ -19,6 +19,8 @@ from .agent.api import create_research_router, open_research_service
 from .agent.evidence import EvidenceProvider
 from .agent.llm import LLMProvider
 from .agent.risk_api import create_risk_router, open_risk_service
+from .copilot.api import create_copilot_router
+from .copilot.service import CopilotService
 from .market.adapter import ChinaEtfAdapter, MarketDataSource, UnitedStatesAdapter
 from .market.models import Adjustment, MarketError
 from .market.service import MarketService
@@ -66,6 +68,7 @@ def create_app(
     llm_provider: LLMProvider | None = None,
     evidence_provider: EvidenceProvider | None = None,
     paper_execution_terms: ExecutionTerms = ExecutionTerms(),
+    copilot: CopilotService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -98,12 +101,18 @@ def create_app(
             ):
                 app.state.research = research
                 app.state.risk = risk
-                yield
+                app.state.copilot = copilot if copilot is not None else CopilotService.from_environment()
+                try:
+                    yield
+                finally:
+                    if app.state.copilot is not None:
+                        app.state.copilot.close()
 
     app = FastAPI(title="Quant Agent Market API", lifespan=lifespan)
     app.include_router(create_research_router())
     app.include_router(create_risk_router())
     app.include_router(create_paper_router())
+    app.include_router(create_copilot_router())
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
