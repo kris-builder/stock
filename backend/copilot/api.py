@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, StringConstraints
+from pydantic import AwareDatetime, BaseModel, HttpUrl, StringConstraints
 from redis.exceptions import RedisError
 
 from backend.market.models import Adjustment, MarketError
@@ -18,6 +18,15 @@ from .service import CopilotService
 logger = logging.getLogger(__name__)
 DisplayText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=200)]
+
+
+class AnnouncementRequest(BaseModel):
+    symbol: str
+    title: DisplayText
+    published_at: AwareDatetime
+    source_name: DisplayText
+    source_url: HttpUrl
+    content_markdown: Annotated[str, StringConstraints(min_length=1, max_length=250_000)]
 
 
 class WatchlistRequest(BaseModel):
@@ -110,5 +119,31 @@ def create_copilot_router() -> APIRouter:
         symbol = canonical_symbol(symbol)
         listing = market_listing(symbol, service.catalog.get(symbol), service.watchlist.find(symbol))
         return service.market.bars(listing, days, adjust)
+
+    @router.get("/financials/{symbol}")
+    def financials(symbol: str, service: Service, periods: Annotated[int, Query(ge=1, le=40)] = 4):
+        result, _ = service.financials.read(canonical_symbol(symbol), periods)
+        return result
+
+    @router.post("/announcements/ingest")
+    def ingest_announcement(payload: AnnouncementRequest, service: Service, key: IdempotencyKey = None):
+        symbol = canonical_symbol(payload.symbol)
+        if not payload.content_markdown.strip() or "\x00" in payload.content_markdown:
+            raise MarketError(400, "INVALID_REQUEST", "Provide non-empty Markdown without NUL characters")
+        return service.announcements.ingest(
+            symbol, payload.title, payload.published_at, payload.source_name, str(payload.source_url),
+            payload.content_markdown, idempotency_key(key),
+        )
+
+    @router.get("/announcements/search")
+    def search_announcements(
+        service: Service, symbol: str, q: Annotated[DisplayText, Query()],
+        top_k: Annotated[int, Query(ge=1, le=50)] = 5,
+    ):
+        return service.announcements.search(canonical_symbol(symbol), q, top_k)
+
+    @router.get("/financials/{symbol}/breakdown")
+    def breakdown(symbol: str, service: Service):
+        return service.breakdown.read(canonical_symbol(symbol))
 
     return router

@@ -4,7 +4,13 @@ from threading import Lock
 
 from redis import Redis
 
+from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
+from .announcements import Announcements
+from .breakdown import FinancialBreakdown
+from .embeddings import Embeddings, OpenAIEmbeddings
+from .financial_source import AKShareFinancials, FinancialSource
+from .financials import Financials
 from .catalog import SymbolCatalog
 from .db import CopilotDatabase
 from .market import MarketCache
@@ -23,6 +29,8 @@ class CopilotService:
         redis_lock_url: str = DEFAULT_REDIS_LOCK_URL,
         *,
         catalog_source: CatalogSource | None = None, bar_sources: tuple[BarSource, ...] | None = None,
+        financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
+        breakdown_llm: LLMProvider | None = None,
     ):
         self.database = CopilotDatabase(database_url)
         self.cache_redis = Redis.from_url(
@@ -37,6 +45,14 @@ class CopilotService:
             bar_sources if bar_sources is not None else (BaostockBars(), AKShareBars()),
         )
         self.watchlist = Watchlist(self.database, self.catalog, self.market)
+        self.financials = Financials(
+            self.database, self.catalog, self.cache_redis, self.lock_redis,
+            financial_source if financial_source is not None else AKShareFinancials(),
+        )
+        self.announcements = Announcements(
+            self.database, embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
+        )
+        self.breakdown = FinancialBreakdown(self.financials, self.announcements, breakdown_llm)
         self._initialize = Lock()
         self._ready = False
 
