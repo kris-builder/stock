@@ -4,8 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：需求与技术栈重构对齐完成，切入 **V2 个人投资搭子 Agent**（基于 `docs/specs/0005-personal-investment-copilot.md`）。即将开启 **Lesson 0（源码对照共研 `Pi Agent` + `DeerFlow`）**，随后推进 Phase 4（P0 瘦身 + `PostgreSQL(pgvector)/Redis` + 异动日报 + 财报拆解）。
-- **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已收官归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；当前后端 165/165、前端 46/46、CI 启用 `ci.yml` 与 `docs-check.yml`（随着 Phase 4 瘦身，旧量化路由/界面将按票下线替换）。
+- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**推进中——Lesson 0/1 与 Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）已合入 `main`；Wave 2（财报确定性计算与混合 RAG `002_copilot_p4_financials_rag.sql` + 前端大瘦身 2 页工作台）已集成待合入，下一步推进 Wave 3（5 工具 MCP + LangGraph SSE + 盘后异动简报）。
+- **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
 
 ## 已生效的长期决策与隐性约束
 
@@ -25,5 +25,5 @@
 
 ## 已知技术债与待决事项
 
-- **V2 行情与 RAG（Phase 4）**：自选写入和幂等回执同一 PostgreSQL 事务提交，行情按标的与复权方式隔离缓存，外部日线获取在事务之外，默认先用 BaoStock，失败回退 AKShare。巨潮公告/研报解析及云端 Embedding 由后续切片接入。
-- **V2 重塑瘦身待执行（Phase 4）**：下线旧 4 个量化菜单与冗余后端训练路径，保留可复用的行情缓存、多专家风控与前端 Chart 组件，重塑为 2 页极简「投研搭子」工作台。
+- **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算，公告采用 Markdown 整表保留分片 + OpenAI 兼容 1024 维云端 Embedding（阿里云百炼 `text-embedding-v3`，无 Key 自动降级 FTS）。
+- **Wave 3 待收口（Phase 4）**：前端已瘦身为 2 页「投研搭子」+「我的自选与持仓」工作台；Wave 3 补齐标准 5 工具 MCP Server、`LangGraph` SSE 事件流、合规护栏与盘后自选异动归因日报接口。

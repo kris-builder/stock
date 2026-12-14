@@ -24,3 +24,12 @@
 
 - **定向独立复核结论**：**`APPROVED`**（零阻塞缺陷；核对双 Redis `allkeys-lru` / `noeviction` 物理路由隔离、无静默回退、`BaoStock` 主源优先、以及 `STATE.md` / `ARCHITECTURE.md` / `DATABASE.md` 同步）。
 - **协调者本地实测**：真实 `postgres` (`5432`) + `redis` (`6379`, `allkeys-lru`) + `redis-lock` (`6380`, `noeviction`) 三容器全健康；`test_copilot_p4_wave1.py` **`11 passed`**（覆盖跨 Redis 实例隔离断言与默认日线源顺序断言），`node scripts/sync-doc-toc.mjs --check` 通过。
+
+## 4. Phase 4 Wave 2 跨前后端独立审查与实测（Ticket 02 ∥ Ticket 03）
+
+- **跨切片独立只读审查结论**：**`PASS WITH MERGE CHECKLIST`**（零阻塞缺陷；逐字段核对 Backend 02 ↔ Frontend 03 ↔ `API_CONTRACT.md` 全量 DTO、枚举值、SSE 事件帧、XSS/URL 安全过滤、零 LLM 心算、Markdown 整表保留与 1024 维混合 RRF）。
+- **Merge Checklist 收口**：已同步更新 `test_copilot_p4_wave1.py` 迁移列表断言（`001` + `002`）及 `.planning/STATE.md`（29 行 `<= 100`）。
+- **本地实测结果**：
+  - 后端 V2 容器测试（`test_copilot_p4_wave1.py` + `test_copilot_p4_wave2.py`）：**`21 passed`**（真实 PG 16 + 双 Redis）；
+  - 前端四项门禁：`npm ci` / `typecheck` / `vitest`（**`55 passed`**）/ `build` 全部通过；
+  - 真实阿里云百炼 `text-embedding-v3`（1024 维）混合 RAG + 真实贵州茅台三季报 Smoke：`INGEST 200`（3 切片，Markdown 财务表完整保留 `has_table=True`），`SEARCH_MODE=hybrid` 命中 3 条，`FIN_STATUS=OK`（`computed_by=deterministic_python`，4 期真实指标，截至 `2026-09-30` 营收同比 `1.96%`、净利同比 `-0.25%`、ROE `25.00%`），`BREAKDOWN=OK`（2 亮点、1 风险、2 条可追溯出处）。
