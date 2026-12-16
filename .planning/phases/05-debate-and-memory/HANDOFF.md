@@ -8,7 +8,7 @@
 - **本地服务**：Docker Compose `postgres`（`127.0.0.1:5432`, PG16 pgvector）、`redis`（`127.0.0.1:6379`, `allkeys-lru`）、`redis-lock`（`127.0.0.1:6380`, `noeviction`）；`.env.local` 含 DeepSeek 与阿里云百炼 Key（已 gitignore，严禁打印或入库）。
 - **本地参考源码仓**（已克隆在 `reference/repos/`）：
   - `reference/repos/pi/packages/agent/src/agent-loop.ts` & `agent.ts`
-  - `reference/repos/deer-flow/backend/docs/summarization.md`、`LOOP_DETECTION.md`、`GUARDRAILS.md` 及 `deerflow/agents/` 中间件实现
+  - `reference/repos/deer-flow/backend/docs/summarization.md`、`LOOP_DETECTION.md`、`GUARDRAILS.md` 及 `reference/repos/deer-flow/backend/packages/harness/deerflow/agents/` 中间件实现
 
 ## 2. 本阶段已锁定的架构与预算底线
 
