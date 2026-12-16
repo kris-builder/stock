@@ -62,14 +62,19 @@ def valuation(akshare, ticker):
     return akshare.stock_value_em(symbol=ticker[2:]).to_dict("records")
 
 
-def etf_profile(akshare, code, exchange):
+def etf_profile(akshare, code, exchange, year=None):
     from datetime import date
 
+    if year is not None:
+        years = (int(year),)
+    else:
+        this_year = date.today().year
+        years = (this_year, this_year - 1)
+
     holdings = []
-    this_year = date.today().year
-    for year in (this_year, this_year - 1, this_year - 2):
+    for target_year in years:
         try:
-            frame = akshare.fund_portfolio_hold_em(symbol=code, date=str(year))
+            frame = akshare.fund_portfolio_hold_em(symbol=code, date=str(target_year))
             rows = frame.to_dict("records") if frame is not None and len(frame) else []
             if rows:
                 holdings = rows
@@ -78,11 +83,21 @@ def etf_profile(akshare, code, exchange):
             continue
 
     industries = []
-    try:
-        ind_frame = akshare.fund_portfolio_industry_allocation_em(symbol=code)
-        industries = ind_frame.to_dict("records") if ind_frame is not None and len(ind_frame) else []
-    except Exception:
-        industries = []
+    for target_year in years:
+        try:
+            ind_frame = akshare.fund_portfolio_industry_allocation_em(symbol=code, date=str(target_year))
+            rows = ind_frame.to_dict("records") if ind_frame is not None and len(ind_frame) else []
+            valid_rows = [
+                r for r in rows
+                if len(str(r.get("截止时间") or "").strip()) >= 10
+                and str(r.get("截止时间") or "").strip()[4:5] == "-"
+                and str(r.get("截止时间") or "").strip()[7:8] == "-"
+            ]
+            if valid_rows:
+                industries = valid_rows
+                break
+        except Exception:
+            continue
 
     dividends = []
     try:
@@ -94,7 +109,7 @@ def etf_profile(akshare, code, exchange):
     return {"holdings": holdings, "industries": industries, "dividends": dividends}
 
 
-def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date=None):
+def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date=None, news_limit=8):
     from datetime import date, timedelta
 
     def _day_str(val):
@@ -143,33 +158,50 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
         except Exception:
             pass
 
-    news_cap = min(8, limit)
-    try:
-        news_df = akshare.stock_news_em(symbol=code)
-        if news_df is not None and len(news_df):
-            rows = news_df.to_dict("records")
-            rows = [r for r in rows if _in_range(_day_str(r.get("发布时间")))]
-            rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)
-            for row in rows[:news_cap]:
-                items.append({"kind": "eastmoney_news", "row": row})
-    except Exception:
-        pass
+    news_cap = max(0, int(news_limit))
+    if news_cap > 0:
+        try:
+            news_df = akshare.stock_news_em(symbol=code)
+            if news_df is not None and len(news_df):
+                rows = news_df.to_dict("records")
+                rows = [r for r in rows if _in_range(_day_str(r.get("发布时间")))]
+                rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)
+                for row in rows[:news_cap]:
+                    items.append({"kind": "eastmoney_news", "row": row})
+        except Exception:
+            pass
     return items
 
 
-def market_news(akshare, limit=25):
+def market_news(akshare, limit=25, query=None):
+    cleaned_query = str(query).strip() if query is not None else ""
+    if cleaned_query:
+        try:
+            df = akshare.stock_news_em(symbol=cleaned_query)
+            rows = df.to_dict("records") if df is not None and len(df) else []
+        except KeyError:
+            rows = []
+        rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)
+        return {"source": "eastmoney_news_search", "query": cleaned_query, "rows": rows[:limit]}
+
     try:
         fn = getattr(akshare, "stock_news_global_cls", None) or getattr(akshare, "stock_info_global_cls")
         df = fn(symbol="全部")
         if df is not None and len(df):
-            return {"source": "cailianpress_wire", "rows": df.head(limit).to_dict("records")}
+            rows = df.to_dict("records")
+            rows.sort(
+                key=lambda r: f"{r.get('发布日期') or ''} {r.get('发布时间') or ''}".strip(),
+                reverse=True,
+            )
+            return {"source": "cailianpress_wire", "rows": rows[:limit]}
     except Exception:
         pass
 
     fn_em = getattr(akshare, "stock_news_global_em", None) or getattr(akshare, "stock_info_global_em")
     df_em = fn_em()
-    rows = df_em.head(limit).to_dict("records") if df_em is not None and len(df_em) else []
-    return {"source": "eastmoney_wire", "rows": rows}
+    rows = df_em.to_dict("records") if df_em is not None and len(df_em) else []
+    rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)
+    return {"source": "eastmoney_wire", "rows": rows[:limit]}
 
 
 def main():

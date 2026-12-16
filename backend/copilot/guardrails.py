@@ -137,6 +137,14 @@ def _validate_optional_iso_date(value: Any, field: str) -> str | None:
     return cleaned
 
 
+def _validate_optional_int_range(value: Any, field: str, minimum: int, maximum: int) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not _is_int(value) or not (minimum <= value <= maximum):
+        raise ValueError(f"{field} must be an integer between {minimum} and {maximum}")
+    return value
+
+
 def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise ValueError("tool arguments must be a JSON object")
@@ -155,6 +163,7 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
         return {
             "symbol": _validate_symbol(args.get("symbol")),
             "periods": _validate_int_range(args.get("periods"), "periods", 4, 1, 20),
+            "year": _validate_optional_int_range(args.get("year"), "year", 2000, 2100),
         }
     if tool_name == "search_announcements":
         start_date = _validate_optional_iso_date(args.get("start_date"), "start_date")

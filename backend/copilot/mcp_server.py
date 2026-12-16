@@ -26,7 +26,7 @@ class ToolExecutionResult:
 
 
 class CopilotToolbox:
-    """Read-only 5-tool facade shared by FastMCP server and LangGraph CopilotAgent."""
+    """Read-only 6-tool facade shared by FastMCP server and LangGraph CopilotAgent."""
 
     def __init__(self, service: CopilotService, *, max_output_bytes: int = 20_480):
         self.service = service
@@ -72,12 +72,12 @@ class CopilotToolbox:
             "recent_bars": bars[-10:],
         }
 
-    def get_financial_metrics(self, symbol: str, periods: int = 4) -> dict[str, Any]:
+    def get_financial_metrics(self, symbol: str, periods: int = 4, *, year: int | None = None) -> dict[str, Any]:
         canon = canonical_symbol(symbol)
         listing = self.service.catalog.get(canon)
         asset_type = listing.asset_type if listing else ("etf" if canon.startswith(("51", "56", "58", "15", "16")) else "stock")
         if asset_type == "etf" and getattr(self.service, "etf_profile", None) is not None:
-            profile = self.service.etf_profile.read(canon)
+            profile = self.service.etf_profile.read(canon, year=year)
             if profile.get("status") == "OK":
                 return profile
         result, _ = self.service.financials.read(canon, periods)
@@ -132,7 +132,7 @@ class CopilotToolbox:
         elif tool_name == "get_market_snapshot":
             data = self.get_market_snapshot(args["symbol"], args.get("days", 30))
         elif tool_name == "get_financial_metrics":
-            data = self.get_financial_metrics(args["symbol"], args.get("periods", 4))
+            data = self.get_financial_metrics(args["symbol"], args.get("periods", 4), year=args.get("year"))
         elif tool_name == "search_announcements":
             data = self.search_announcements(
                 args["symbol"],
@@ -171,7 +171,7 @@ def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
 
 
 def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480) -> FastMCP:
-    """Create the official FastMCP server exposing the 5 read-only investment copilot tools."""
+    """Create the official FastMCP server exposing the 6 read-only investment copilot tools."""
     toolbox = CopilotToolbox(service, max_output_bytes=max_output_bytes)
     mcp = FastMCP("personal-investment-copilot")
 
@@ -194,10 +194,11 @@ def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480
     @mcp.tool()
     def get_financial_metrics(
         symbol: Annotated[str, Field(description="Canonical symbol like 600519.SH or ETF like 512890.SH")],
-        periods: Annotated[int, Field(ge=1, le=20, description="Number of reporting periods (for stocks)")] = 4,
+        periods: Annotated[int, Field(ge=1, le=20, description="Number of reporting periods (for A-share stocks)")] = 4,
+        year: Annotated[int | None, Field(ge=2000, le=2100, description="Optional reporting year YYYY (e.g. 2025 or 2023) for ETF top-10 holdings and industry allocation; omit for the latest available year")] = None,
     ) -> str:
-        """Get deterministic financial metrics for A-share stocks, or top-10 holdings, industry allocation, and dividend profile for ETFs."""
-        return toolbox.execute("get_financial_metrics", {"symbol": symbol, "periods": periods}).text
+        """Get deterministic financial metrics for A-share stocks, or top-10 holdings, industry allocation, and dividend profile for ETFs (supports optional historical reporting year)."""
+        return toolbox.execute("get_financial_metrics", {"symbol": symbol, "periods": periods, "year": year}).text
 
     @mcp.tool()
     def search_announcements(
@@ -228,10 +229,10 @@ def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480
 
     @mcp.tool()
     def get_market_news(
-        query: Annotated[str | None, Field(description="Optional keyword filter such as 红利, 银行, 降息, AI")] = None,
-        limit: Annotated[int, Field(ge=1, le=25, description="Maximum number of wire headlines")] = 10,
+        query: Annotated[str | None, Field(description="Optional Chinese/English keyword, sector, or company name (e.g. 光模块, 中际旭创, 红利, 美联储降息) to search recent financial news across Eastmoney & Cailianpress; omit to get latest 7x24 broad market wire headlines")] = None,
+        limit: Annotated[int, Field(ge=1, le=25, description="Maximum number of news items, sorted newest first")] = 10,
     ) -> str:
-        """Get latest authoritative 7x24 Chinese financial market wire news (Cailianpress / Eastmoney) for macro and sector context."""
+        """Search recent Chinese financial news by keyword/entity (Eastmoney news search + Cailianpress wire, newest first), or fetch latest 7x24 broad market wire headlines when query is omitted."""
         return toolbox.execute("get_market_news", {"query": query, "limit": limit}).text
 
     return mcp
