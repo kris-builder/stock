@@ -176,8 +176,11 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
 def market_news(akshare, limit=25, query=None):
     cleaned_query = str(query).strip() if query is not None else ""
     if cleaned_query:
-        df = akshare.stock_news_em(symbol=cleaned_query)
-        rows = df.to_dict("records") if df is not None and len(df) else []
+        try:
+            df = akshare.stock_news_em(symbol=cleaned_query)
+            rows = df.to_dict("records") if df is not None and len(df) else []
+        except KeyError:
+            rows = []
         rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)
         return {"source": "eastmoney_news_search", "query": cleaned_query, "rows": rows[:limit]}
 
@@ -187,7 +190,7 @@ def market_news(akshare, limit=25, query=None):
         if df is not None and len(df):
             rows = df.to_dict("records")
             rows.sort(
-                key=lambda r: f"{r.get('发布日期', '')} {r.get('发布时间', '')}".strip(),
+                key=lambda r: f"{r.get('发布日期') or ''} {r.get('发布时间') or ''}".strip(),
                 reverse=True,
             )
             return {"source": "cailianpress_wire", "rows": rows[:limit]}

@@ -195,8 +195,11 @@ class AKShareEtfProfile:
         div_as_of = None if year is not None else max((d["date"] for d in dividends if d.get("date")), default=None)
         date_candidates = [d for d in (latest_ind_date, holdings_as_of, div_as_of) if d]
         as_of = max(date_candidates) if date_candidates else latest_quarter
+        has_evidence = bool(top_holdings or industry_allocation) if year is not None else bool(
+            top_holdings or industry_allocation or dividends
+        )
         result: dict[str, Any] = {
-            "status": "OK" if (top_holdings or industry_allocation or dividends) else "NO_EVIDENCE",
+            "status": "OK" if has_evidence else "NO_EVIDENCE",
             "symbol": symbol,
             "asset_type": "etf",
             "holdings_period": latest_quarter,
@@ -431,7 +434,7 @@ class AKShareMarketNews:
                 continue
             seen.add(dedup_key)
             if "发布日期" in row:
-                pub_str = f"{row.get('发布日期', '')} {row.get('发布时间', '')}".strip()
+                pub_str = f"{row.get('发布日期') or ''} {row.get('发布时间') or ''}".strip()
             else:
                 pub_str = str(row.get("发布时间") or "").strip()
             pub_dt = _parse_published_at(pub_str)
@@ -555,7 +558,9 @@ class MarketNewsCache:
 
         def _append_unique(candidates: list[dict[str, Any]]) -> None:
             for it in candidates:
-                key = _normalize_title_key(str(it.get("title") or it.get("summary") or "")[:40])
+                title = str(it.get("title") or "").strip()
+                summary = str(it.get("summary") or "").strip()
+                key = _normalize_title_key(title or summary[:40])
                 if not key or key in seen:
                     continue
                 seen.add(key)

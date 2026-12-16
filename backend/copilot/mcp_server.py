@@ -26,7 +26,7 @@ class ToolExecutionResult:
 
 
 class CopilotToolbox:
-    """Read-only 5-tool facade shared by FastMCP server and LangGraph CopilotAgent."""
+    """Read-only 6-tool facade shared by FastMCP server and LangGraph CopilotAgent."""
 
     def __init__(self, service: CopilotService, *, max_output_bytes: int = 20_480):
         self.service = service
@@ -171,7 +171,7 @@ def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
 
 
 def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480) -> FastMCP:
-    """Create the official FastMCP server exposing the 5 read-only investment copilot tools."""
+    """Create the official FastMCP server exposing the 6 read-only investment copilot tools."""
     toolbox = CopilotToolbox(service, max_output_bytes=max_output_bytes)
     mcp = FastMCP("personal-investment-copilot")
 

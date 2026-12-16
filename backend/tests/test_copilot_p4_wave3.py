@@ -899,6 +899,15 @@ def test_real_data_fixes_etf_year_news_order_keyword_search_and_ann_quota(databa
     assert prof["industry_allocation"][0]["industry"] == "制造业"
     assert prof["requested_year"] == 2026
 
+    # Explicit historical year with empty holdings/industry + all-time dividends must return NO_EVIDENCE
+    def fake_empty_year_etf(action, timeout, **kwargs):
+        return {"holdings": [], "industries": [], "dividends": [{"日期": "2026-07-06", "累计分红": "0.00"}]}
+
+    monkeypatch.setattr(market_intel, "akshare_request", fake_empty_year_etf)
+    empty_prof = market_intel.AKShareEtfProfile().fetch("515880.SH", year=2015)
+    assert empty_prof["status"] == "NO_EVIDENCE"
+    assert empty_prof["as_of"] is None
+
     # Independent disclosure vs symbol-news quota: 15 disclosures must NOT truncate trailing eastmoney_news
     def fake_ann_req(action, timeout, **kwargs):
         assert action == "announcements"
@@ -982,12 +991,16 @@ def test_real_data_fixes_etf_year_news_order_keyword_search_and_ann_quota(databa
         assert wire_res.data["items"][0]["title"] == "新电报-连板股"
         assert wire_res.data["as_of"] == "2026-12-16T15:52:00+08:00"
 
-        # Keyword search hits Eastmoney keyword endpoint & caches
+        # Keyword search hits Eastmoney keyword endpoint & caches on 2nd call
         kw_res = svc.toolbox.execute("get_market_news", {"query": "光模块", "limit": 5})
         assert kw_res.data["status"] == "OK"
         assert kw_res.data["source"] == "eastmoney_news_search"
         assert kw_res.data["matched_count"] == 1
         assert "光模块" in kw_res.data["items"][0]["title"]
+        calls_before = len(news_calls)
+        kw_res_2 = svc.toolbox.execute("get_market_news", {"query": "光模块", "limit": 5})
+        assert kw_res_2.data["status"] == "OK"
+        assert len(news_calls) == calls_before
 
         # Unmatched keyword MUST return NO_EVIDENCE, never silently fall back to unrelated wire
         miss_res = svc.toolbox.execute("get_market_news", {"query": "不存在的冷门词XYZ", "limit": 5})
