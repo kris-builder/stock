@@ -861,3 +861,140 @@ def test_etf_penetration_auto_announcement_sync_and_market_news_tool(database_ur
         svc.cache_redis.flushdb()
         svc.lock_redis.flushdb()
         svc.close()
+
+
+def test_real_data_fixes_etf_year_news_order_keyword_search_and_ann_quota(database_url: str, monkeypatch):
+    """Boundary tests for real-data smoke fixes:
+    1) ETF year pass-through + cache isolation + newest as_of
+    2) Global wire descending sort + keyword news search + honest NO_EVIDENCE on miss
+    3) Independent disclosure vs symbol-news quotas in AKShareAnnouncementSync
+    """
+    from backend.copilot import market_intel
+    from backend.copilot.guardrails import ToolCallGuardrail
+
+    # Guardrail validation for optional year on get_financial_metrics
+    guard = ToolCallGuardrail()
+    ok_dec = guard.check("c1", "get_financial_metrics", {"symbol": "515880.SH", "year": 2024})
+    assert ok_dec.allowed and ok_dec.args["year"] == 2024
+    bad_dec = guard.check("c2", "get_financial_metrics", {"symbol": "515880.SH", "year": 1995})
+    assert not bad_dec.allowed
+
+    # AKShareEtfProfile as_of must pick newest date across holdings/industry/dividends
+    def fake_etf_req(action, timeout, **kwargs):
+        assert action == "etf_profile"
+        assert kwargs["year"] == 2026
+        return {
+            "holdings": [{"季度": "2026年3季度股票投资明细", "股票代码": "300502", "股票名称": "新易盛", "占净值比例": "14.35"}],
+            "industries": [
+                {"截止时间": "515880", "行业类别": "异常行", "占净值比例": "0.00"},
+                {"截止时间": "2026-09-30", "行业类别": "制造业", "占净值比例": "99.12"},
+            ],
+            "dividends": [{"日期": "2026-12-01", "累计分红": "0.00"}],
+        }
+
+    monkeypatch.setattr(market_intel, "akshare_request", fake_etf_req)
+    prof = market_intel.AKShareEtfProfile().fetch("515880.SH", year=2026)
+    assert prof["industry_as_of"] == "2026-09-30"
+    assert prof["as_of"] == "2026-09-30"
+    assert prof["industry_allocation"][0]["industry"] == "制造业"
+    assert prof["requested_year"] == 2026
+
+    # Independent disclosure vs symbol-news quota: 15 disclosures must NOT truncate trailing eastmoney_news
+    def fake_ann_req(action, timeout, **kwargs):
+        assert action == "announcements"
+        rows = [
+            {"kind": "fund_announcement", "row": {"公告标题": f"定期报告{i}", "基金名称": "通信ETF", "公告日期": f"2026-10-{10+i:02d}"}}
+            for i in range(15)
+        ]
+        rows.extend(
+            {"kind": "eastmoney_news", "row": {"新闻标题": f"今日快讯{j}", "新闻内容": "通信板块活跃", "发布时间": f"2026-12-16 14:0{j}:00"}}
+            for j in range(3)
+        )
+        return rows
+
+    monkeypatch.setattr(market_intel, "akshare_request", fake_ann_req)
+    synced = market_intel.AKShareAnnouncementSync().fetch("515880.SH", "etf", limit=15)
+    assert len(synced) == 18
+    assert sum(1 for item in synced if item.source_name == "东方财富基金公告") == 15
+    assert sum(1 for item in synced if item.title.startswith("今日快讯")) == 3
+
+    # Cache isolation for ETF year + wire descending order + keyword search + honest NO_EVIDENCE
+    etf_calls: list[tuple[str, int | None]] = []
+    news_calls: list[tuple[int, str | None]] = []
+
+    class YearAwareEtfSource:
+        def fetch(self, symbol: str, *, year: int | None = None):
+            etf_calls.append((symbol, year))
+            period = f"{year or 2026}年3季度股票投资明细"
+            iso = f"{year or 2026}-09-30"
+            return {
+                "status": "OK",
+                "symbol": symbol,
+                "asset_type": "etf",
+                "holdings_period": period,
+                "industry_as_of": iso,
+                "as_of": iso,
+                "source": "etf_profile",
+                "computed_by": "deterministic_python",
+                "top_holdings": [{"code": "300502", "name": "新易盛", "weight_pct": "14.35"}],
+                "industry_allocation": [{"industry": "制造业", "weight_pct": "98.00"}],
+                "dividends": [],
+                "source_url": "https://fundf10.eastmoney.com/ccmx_515880.html",
+            }
+
+    class KeywordAwareNewsSource:
+        def fetch(self, limit: int, *, query: str | None = None):
+            news_calls.append((limit, query))
+            if query is None:
+                # Deliberately return ascending (oldest first) to verify descending sort!
+                return {
+                    "status": "OK",
+                    "source": "cailianpress_wire",
+                    "as_of": "2026-12-16T15:24:00+08:00",
+                    "items": [
+                        {"title": "旧电报-生猪", "summary": "生猪行情", "published_at": "2026-12-16T15:24:00+08:00", "source_name": "财联社电报", "source_url": "https://www.cls.cn/telegraph"},
+                        {"title": "新电报-连板股", "summary": "大盘连板股分析", "published_at": "2026-12-16T15:52:00+08:00", "source_name": "财联社电报", "source_url": "https://www.cls.cn/telegraph"},
+                    ],
+                }
+            if query == "光模块":
+                return {
+                    "status": "OK",
+                    "source": "eastmoney_news_search",
+                    "as_of": "2026-12-16T14:15:00+08:00",
+                    "items": [
+                        {"title": "光模块产业链订单饱满", "summary": "新易盛、中际旭创等头部厂商景气延续", "published_at": "2026-12-16T14:15:00+08:00", "source_name": "财联社", "source_url": "http://finance.eastmoney.com/a/1.html"},
+                    ],
+                }
+            return {"status": "NO_EVIDENCE", "source": "eastmoney_news_search", "as_of": None, "items": []}
+
+    svc = _make_service(database_url, etf_source=YearAwareEtfSource(), news_source=KeywordAwareNewsSource())
+    svc.ready()
+    try:
+        latest_etf = svc.toolbox.execute("get_financial_metrics", {"symbol": "515880.SH"})
+        hist_etf = svc.toolbox.execute("get_financial_metrics", {"symbol": "515880.SH", "year": 2023})
+        assert latest_etf.data["as_of"] == "2026-09-30"
+        assert hist_etf.data["as_of"] == "2023-09-30"
+        assert etf_calls == [("515880.SH", None), ("515880.SH", 2023)]
+
+        # Wire sorted newest-first, as_of == newest timestamp
+        wire_res = svc.toolbox.execute("get_market_news", {"limit": 1})
+        assert wire_res.data["status"] == "OK"
+        assert wire_res.data["items"][0]["title"] == "新电报-连板股"
+        assert wire_res.data["as_of"] == "2026-12-16T15:52:00+08:00"
+
+        # Keyword search hits Eastmoney keyword endpoint & caches
+        kw_res = svc.toolbox.execute("get_market_news", {"query": "光模块", "limit": 5})
+        assert kw_res.data["status"] == "OK"
+        assert kw_res.data["source"] == "eastmoney_news_search"
+        assert kw_res.data["matched_count"] == 1
+        assert "光模块" in kw_res.data["items"][0]["title"]
+
+        # Unmatched keyword MUST return NO_EVIDENCE, never silently fall back to unrelated wire
+        miss_res = svc.toolbox.execute("get_market_news", {"query": "不存在的冷门词XYZ", "limit": 5})
+        assert miss_res.data["status"] == "NO_EVIDENCE"
+        assert miss_res.data["matched_count"] == 0
+        assert miss_res.data["items"] == []
+    finally:
+        svc.cache_redis.flushdb()
+        svc.lock_redis.flushdb()
+        svc.close()
