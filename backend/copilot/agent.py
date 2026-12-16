@@ -1,0 +1,956 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import logging
+import operator
+import os
+import re
+import time
+from typing import Annotated, Any, Callable, Iterator, Protocol, TypedDict
+from uuid import uuid4
+
+import httpx
+import openai
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
+
+from backend.market.models import MarketError
+from .brief import DISCLAIMER, _format_published_date
+from .catalog import canonical_symbol
+from .guardrails import StreamingComplianceGuardrail, ToolCallGuardrail
+from .mcp_server import CopilotToolbox
+
+logger = logging.getLogger(__name__)
+
+SYMBOL_PATTERN = re.compile(r"(?<![0-9])([0-9]{6})(?:\.(SH|SZ|BJ))?(?![0-9])", re.IGNORECASE)
+
+# Configurable agent execution ceilings (override via env; inspired by DeerFlow AppConfig + OpenAI Agents SDK).
+DEFAULT_MAX_STEPS = 8
+DEFAULT_MAX_TOOL_CALLS = 16
+DEFAULT_LLM_MAX_ATTEMPTS = 3
+RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+TOOL_LABELS = {
+    "search_symbol": "正在检索证券代码与名称...",
+    "get_market_snapshot": "正在核对历史行情走势...",
+    "get_financial_metrics": "正在查阅财务指标或基金持仓分布...",
+    "search_announcements": "正在检索公开公告与相关资讯...",
+    "get_watchlist_brief": "正在整理盘后自选异动简报...",
+    "get_market_news": "正在查阅最新权威财经快讯...",
+}
+
+SYSTEM_PROMPT = (
+    "你是严谨客观的个人投研搭子，职责是基于公开行情、确定性财务指标、ETF 持仓与行业分布、公开公告及权威财经快讯，帮助用户整理分析框架与事实依据。\n"
+    "身份与合规要求：严禁编造任何未查证数字，严禁输出确定性涨跌承诺、具体目标价预测或直接买卖指令；无公开证据时必须如实告知。\n"
+    "交互与工具调用规则：\n"
+    "1. 需要查询数据时，请在同一轮直接静默并行发起所有独立的工具调用（例如同时查询行情、财报/ETF持仓、公告与财经快讯），不要在调用工具前先输出“我先帮你查一下”之类的过渡语。\n"
+    "2. 对 ETF 标的，主动调用 get_financial_metrics 获取重仓股、行业配置与分红信息。\n"
+    "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
+    "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。"
+)
+
+WRAP_UP_PROMPT = (
+    "已达到本轮工具查询上限或触发防循环保护。请勿再调用任何工具，"
+    "直接基于目前已获取的全部公开数据与证据给出完整、客观的分析总结；未查到的部分请如实说明。"
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
+        return default
+    return max(minimum, parsed)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """Mirror OpenAI SDK _should_retry & LangGraph default_retry_on:
+    retry network blips + HTTP 408/429/5xx, fail fast on 400/401/403/404."""
+    if isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            openai.RateLimitError,
+            openai.InternalServerError,
+        ),
+    ):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code in RETRYABLE_HTTP_STATUS_CODES
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES
+    return False
+
+
+class ChatLLMProtocol(Protocol):
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+
+class _DeepSeekChatClient:
+    """DeepSeek client powered by official openai.OpenAI SDK (max_tokens >= 4096, true SSE streaming)."""
+
+    def __init__(self, *, http_client: httpx.Client | None = None) -> None:
+        self.api_key = os.getenv("RESEARCH_DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or ""
+        self.base_url = (
+            os.getenv("RESEARCH_DEEPSEEK_BASE_URL")
+            or os.getenv("DEEPSEEK_BASE_URL")
+            or "https://api.deepseek.com"
+        ).rstrip("/")
+        self.model = (
+            os.getenv("RESEARCH_DEEPSEEK_MODEL")
+            or os.getenv("DEEPSEEK_MODEL")
+            or "deepseek-chat"
+        )
+        self._http_client = http_client
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key.strip())
+
+    def _make_client(self) -> openai.OpenAI:
+        kwargs: dict[str, Any] = {
+            "api_key": self.api_key,
+            "base_url": self.base_url,
+            "timeout": 45.0,
+            # Disable SDK internal retries so LangGraph RetryPolicy owns backoff/jitter deterministically.
+            "max_retries": 0,
+        }
+        if self._http_client is not None:
+            kwargs["http_client"] = self._http_client
+        return openai.OpenAI(**kwargs)
+
+    def _create_kwargs(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": 4096,
+            "temperature": 0.2,
+            "stream": stream,
+        }
+        # OpenAI/DeepSeek APIs reject empty tools=[] arrays; omit key in tool-free wrap-up mode.
+        if tools:
+            kwargs["tools"] = tools
+        return kwargs
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        client = self._make_client()
+        completion = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=False))
+        message = completion.choices[0].message
+        raw_calls = [tc.model_dump() for tc in (message.tool_calls or [])]
+        return {
+            "content": message.content or "",
+            "tool_calls": raw_calls,
+        }
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> Iterator[dict[str, Any]]:
+        """True SSE streaming via official openai.OpenAI SDK."""
+        client = self._make_client()
+        content_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
+
+        stream = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=True))
+        for chunk in stream:
+            choices = chunk.choices or []
+            if not choices:
+                continue
+            delta = choices[0].delta
+            if delta is None:
+                continue
+
+            for tc in delta.tool_calls or []:
+                idx = int(tc.index or 0)
+                slot = tool_calls_by_index.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function is not None:
+                    if tc.function.name:
+                        slot["function"]["name"] += tc.function.name
+                    if tc.function.arguments:
+                        slot["function"]["arguments"] += tc.function.arguments
+
+            text_delta = delta.content
+            if text_delta:
+                content_parts.append(text_delta)
+                if not tool_calls_by_index:
+                    yield {"type": "delta", "delta": text_delta}
+
+        assembled_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+        yield {
+            "type": "done",
+            "content": "".join(content_parts),
+            "tool_calls": assembled_calls,
+        }
+
+
+class AgentState(TypedDict, total=False):
+    message: str
+    symbol: str | None
+    session_id: str
+    messages: Annotated[list[dict[str, Any]], operator.add]
+    pending_tool_calls: list[dict[str, Any]]
+    tool_events: Annotated[list[dict[str, Any]], operator.add]
+    evidence: Annotated[list[str], operator.add]
+    citations: Annotated[list[dict[str, str]], operator.add]
+    draft_text: str
+    draft_chunks: list[str] | None
+    card: dict[str, Any]
+    step: int
+    mode: str
+    wrap_up_done: bool
+    streamed_live: bool
+
+
+def _sse_frame(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _extract_symbol_from_text(text: str) -> str | None:
+    for match in SYMBOL_PATTERN.finditer(text.upper()):
+        candidate = match.group(0)
+        try:
+            return canonical_symbol(candidate)
+        except MarketError:
+            continue
+    return None
+
+
+def _normalize_tool_call(raw: dict[str, Any]) -> dict[str, Any]:
+    if "function" in raw and isinstance(raw["function"], dict):
+        name = raw["function"].get("name", "")
+        args = raw["function"].get("arguments", {})
+    else:
+        name = raw.get("name", "")
+        args = raw.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except json.JSONDecodeError:
+            args = {}
+    return {
+        "id": raw.get("id") or f"call_{uuid4().hex[:12]}",
+        "name": name,
+        "arguments": args if isinstance(args, dict) else {},
+    }
+
+
+def _chunk_text(text: str, size: int = 18) -> list[str]:
+    if not text:
+        return []
+    return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+class CopilotAgent:
+    """LangGraph-driven single-agent copilot with pre-tool and streaming compliance guardrails."""
+
+    def __init__(
+        self,
+        toolbox: CopilotToolbox,
+        *,
+        chat_llm: ChatLLMProtocol | None = None,
+        tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
+        max_steps: int | None = None,
+        max_calls_per_turn: int | None = None,
+    ):
+        self.toolbox = toolbox
+        self.chat_llm = chat_llm
+        self.tool_policy_hook = tool_policy_hook
+        self.max_steps = max_steps if max_steps is not None else _env_int("COPILOT_MAX_STEPS", DEFAULT_MAX_STEPS)
+        self.max_calls_per_turn = (
+            max_calls_per_turn
+            if max_calls_per_turn is not None
+            else _env_int("COPILOT_MAX_TOOL_CALLS", DEFAULT_MAX_TOOL_CALLS)
+        )
+
+    def _resolve_llm(self) -> ChatLLMProtocol | None:
+        if self.chat_llm is not None:
+            return self.chat_llm
+        client = _DeepSeekChatClient()
+        return client if client.is_configured else None
+
+    def _resolve_symbol_deterministic(self, message: str) -> str | None:
+        extracted = _extract_symbol_from_text(message)
+        if extracted is not None:
+            return extracted
+        try:
+            for item in self.toolbox.service.watchlist.list().get("items") or []:
+                name = item.get("name") or ""
+                if name and (name in message or (len(name) >= 2 and name[-2:] in message)):
+                    return item["symbol"]
+        except Exception:
+            logger.debug("Watchlist lookup skipped during deterministic symbol resolution")
+        return None
+
+    def _plan_deterministic(self, state: AgentState) -> list[dict[str, Any]]:
+        message = state["message"]
+        symbol = state.get("symbol") or self._resolve_symbol_deterministic(message)
+        lowered = message.lower()
+
+        calls: list[dict[str, Any]] = []
+        if any(kw in message for kw in ("简报", "异动", "自选", "日报", "盘后")):
+            calls.append({"id": f"call_{uuid4().hex[:12]}", "name": "get_watchlist_brief", "arguments": {}})
+
+        if symbol is not None:
+            want_fin = any(kw in lowered for kw in ("财报", "业绩", "roe", "净利", "毛利", "现金流", "雷", "拆解", "季报", "年报"))
+            want_ann = any(kw in message for kw in ("公告", "研报", "催化", "为什么", "原因", "订单", "增减持", "雷", "财报"))
+            want_mkt = any(kw in lowered for kw in ("行情", "走势", "k线", "股价", "成交量", "放量", "涨", "跌"))
+
+            if want_mkt or (not want_fin and not want_ann and not calls):
+                calls.append({"id": f"call_{uuid4().hex[:12]}", "name": "get_market_snapshot", "arguments": {"symbol": symbol, "days": 30}})
+            if want_fin or (not want_mkt and not want_ann and not calls):
+                calls.append({"id": f"call_{uuid4().hex[:12]}", "name": "get_financial_metrics", "arguments": {"symbol": symbol, "periods": 4}})
+            if want_ann or (not want_mkt and not want_fin and not calls):
+                ann_terms = ["公告", "报告", "营业收入", "净利润", "现金流", "业绩"]
+                if "三季报" in message or "季报" in message:
+                    ann_terms.insert(0, "季度报告")
+                if "年报" in message:
+                    ann_terms.insert(0, "年度报告")
+                if "订单" in message:
+                    ann_terms.insert(0, "订单")
+                if "增减持" in message:
+                    ann_terms.insert(0, "增减持")
+                calls.append({
+                    "id": f"call_{uuid4().hex[:12]}",
+                    "name": "search_announcements",
+                    "arguments": {"symbol": symbol, "query": " ".join(ann_terms)[:120], "top_k": 5},
+                })
+        elif not calls:
+            query = message.strip()[:120] or "600519"
+            calls.append({"id": f"call_{uuid4().hex[:12]}", "name": "search_symbol", "arguments": {"query": query, "limit": 5}})
+
+        return calls
+
+    def _collect_evidence(
+        self,
+        tool_name: str,
+        data: dict[str, Any],
+        evidence: list[str],
+        citations: list[dict[str, str]],
+    ) -> None:
+        if tool_name == "get_market_snapshot":
+            latest = data.get("latest_bar")
+            if latest and data.get("bars_count", 0) > 0:
+                evidence.append(
+                    f"{data['symbol']}（{data['name']}）截至 {latest['trade_date']} 收盘 {latest['close']}，"
+                    f"涨跌幅 {latest.get('pct_chg') or '--'}%，区间高/低 {data.get('period_high')}/{data.get('period_low')}。"
+                )
+        elif tool_name == "get_financial_metrics":
+            if data.get("asset_type") == "etf" and data.get("status") == "OK":
+                industries = data.get("industry_allocation") or []
+                holdings = data.get("top_holdings") or []
+                if industries:
+                    top_ind = "、".join(f"{it['industry']} {it['weight_pct']}%" for it in industries[:4])
+                    evidence.append(
+                        f"{data['symbol']}（{data['name']}）截至 {data.get('industry_as_of') or data.get('as_of') or '--'} "
+                        f"主要行业配置：{top_ind}。"
+                    )
+                if holdings:
+                    top_h = "、".join(f"{it['name']}({it['weight_pct']}%)" for it in holdings[:5])
+                    evidence.append(
+                        f"{data['symbol']}（{data['name']}）{data.get('holdings_period') or '最新季报'}前五大重仓：{top_h}。"
+                    )
+                if data.get("source_url"):
+                    cit = {
+                        "title": f"{data['name']}（{data['symbol']}）基金持仓与行业配置",
+                        "published_at": str(data.get("as_of") or "")[:10],
+                        "source_name": "东方财富基金档案",
+                        "source_url": data["source_url"],
+                    }
+                    if cit not in citations:
+                        citations.append(cit)
+                return
+            metrics = data.get("metrics") or []
+            if data.get("status") == "OK" and metrics:
+                m = metrics[0]
+                evidence.append(
+                    f"{data['symbol']}（{data['name']}）{m['report_period']}（{m['report_type']}）"
+                    f"营收 {m.get('revenue') or '--'}（同比 {m.get('revenue_yoy_pct') or '--'}%），"
+                    f"归母净利润 {m.get('net_profit') or '--'}（同比 {m.get('net_profit_yoy_pct') or '--'}%），"
+                    f"ROE {m.get('roe_pct') or '--'}%，毛利率 {m.get('gross_margin_pct') or '--'}%。"
+                )
+        elif tool_name == "get_market_news":
+            items = data.get("items") or []
+            if data.get("status") == "OK" and items:
+                for item in items[:3]:
+                    evidence.append(f"财经快讯《{item['title']}》：{item.get('summary', '')[:100]}")
+                    cit = {
+                        "title": item["title"],
+                        "published_at": _format_published_date(item["published_at"]) if item.get("published_at") else "",
+                        "source_name": item.get("source_name") or "财联社电报",
+                        "source_url": item.get("source_url") or "https://www.cls.cn/telegraph",
+                    }
+                    if cit not in citations:
+                        citations.append(cit)
+        elif tool_name == "search_announcements":
+            items = data.get("items") or []
+            if data.get("status") == "OK" and items:
+                for item in items[:3]:
+                    excerpt = " ".join((item.get("context_excerpt") or item.get("excerpt") or "").split())[:120]
+                    evidence.append(f"公告《{item['title']}》：{excerpt}")
+                    citation = {
+                        "title": item["title"],
+                        "published_at": _format_published_date(item["published_at"]),
+                        "source_name": item["source_name"],
+                        "source_url": item["source_url"],
+                    }
+                    if citation not in citations:
+                        citations.append(citation)
+        elif tool_name == "get_watchlist_brief":
+            items = data.get("items") or []
+            if items:
+                for item in items[:3]:
+                    tags = "、".join(item.get("anomaly_tags") or [])
+                    evidence.append(
+                        f"自选异动 {item['symbol']}（{item['name']}）[{tags}]："
+                        f"涨跌幅 {item.get('pct_chg') or '--'}%，{item.get('attribution', '')}"
+                    )
+                    for cit in item.get("citations") or []:
+                        if cit not in citations:
+                            citations.append(cit)
+            elif data.get("watchlist_count", 0) > 0:
+                evidence.append(
+                    f"截至 {data.get('trade_date') or '最新交易日'}，自选池共 {data['watchlist_count']} 只标的，暂无触发异动阈值的标的。"
+                )
+        elif tool_name == "search_symbol":
+            items = data.get("items") or []
+            if items:
+                names = "、".join(f"{it['symbol']}({it['name']})" for it in items[:3])
+                evidence.append(f"匹配到相关标的：{names}。")
+
+    def _build_graph(self, guardrail: ToolCallGuardrail):
+        llm = self._resolve_llm()
+        tool_schemas = self.toolbox.openai_tool_schemas()
+        transient_attempts = 0
+        max_transient_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
+
+        def plan_or_model(state: AgentState) -> dict[str, Any]:
+            nonlocal transient_attempts
+            step = state.get("step", 0)
+            force_wrap_up = (
+                step >= self.max_steps
+                or guardrail.loop_hard_stopped
+                or guardrail.calls_exhausted
+            )
+
+            if llm is not None:
+                # Mirror DeerFlow loop_detection_middleware wrap_model_call:
+                # inject loop warning or wrap-up prompt AFTER all ToolMessages so tool_call_id pairing stays intact.
+                call_messages = list(state.get("messages") or [])
+                if force_wrap_up:
+                    guardrail.consume_loop_warning()
+                    call_messages.append({"role": "user", "content": WRAP_UP_PROMPT})
+                    active_tools: list[dict[str, Any]] = []
+                else:
+                    loop_warning = guardrail.consume_loop_warning()
+                    if loop_warning:
+                        call_messages.append({"role": "user", "content": loop_warning})
+                    active_tools = tool_schemas
+
+                writer = get_stream_writer()
+                streamed_live = False
+                partial_chunks: list[str] = []
+                try:
+                    if callable(getattr(llm, "chat_stream", None)):
+                        resp: dict[str, Any] = {"content": "", "tool_calls": []}
+                        for item in llm.chat_stream(call_messages, active_tools):
+                            kind = item.get("type")
+                            if kind == "delta":
+                                text_delta = item.get("delta") or ""
+                                if text_delta:
+                                    streamed_live = True
+                                    partial_chunks.append(text_delta)
+                                    writer({"type": "llm_delta", "delta": text_delta})
+                            elif kind == "done":
+                                resp = {
+                                    "content": item.get("content") or "".join(partial_chunks),
+                                    "tool_calls": item.get("tool_calls") or [],
+                                }
+                    else:
+                        resp = llm.chat(call_messages, active_tools)
+
+                    transient_attempts = 0
+                    raw_calls = [] if force_wrap_up else (resp.get("tool_calls") or [])
+                    if raw_calls and step < self.max_steps:
+                        normalized = [_normalize_tool_call(c) for c in raw_calls]
+                        assistant_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            "content": resp.get("content") or "",
+                            "tool_calls": [
+                                {
+                                    "id": c["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": c["name"],
+                                        "arguments": json.dumps(c["arguments"], ensure_ascii=False),
+                                    },
+                                }
+                                for c in normalized
+                            ],
+                        }
+                        return {
+                            "mode": "llm",
+                            "pending_tool_calls": normalized,
+                            "messages": [assistant_msg],
+                            "streamed_live": streamed_live,
+                        }
+                    content = (resp.get("content") or "").strip()
+                    chunks = resp.get("chunks")
+                    return {
+                        "mode": "llm",
+                        "pending_tool_calls": [],
+                        "draft_text": content,
+                        "draft_chunks": chunks if isinstance(chunks, list) else None,
+                        "wrap_up_done": force_wrap_up,
+                        "streamed_live": streamed_live,
+                    }
+                except Exception as exc:
+                    if streamed_live:
+                        logger.warning(
+                            "Chat LLM stream interrupted after partial output (%s); keeping received text",
+                            type(exc).__name__,
+                        )
+                        return {
+                            "mode": "llm",
+                            "pending_tool_calls": [],
+                            "draft_text": "".join(partial_chunks).strip(),
+                            "wrap_up_done": True,
+                            "streamed_live": True,
+                        }
+                    if _is_retryable_llm_error(exc):
+                        transient_attempts += 1
+                        if transient_attempts < max_transient_attempts:
+                            raise
+                        logger.warning(
+                            "Chat LLM failed after %d retryable attempts (%s); falling back to deterministic mode",
+                            transient_attempts, type(exc).__name__,
+                        )
+                    else:
+                        logger.warning("Chat LLM failed (%s); falling back to deterministic mode", type(exc).__name__)
+
+            if step == 0:
+                planned = self._plan_deterministic(state)
+                return {
+                    "mode": "deterministic",
+                    "pending_tool_calls": planned,
+                }
+            return {
+                "mode": "deterministic",
+                "pending_tool_calls": [],
+                "wrap_up_done": True,
+            }
+
+        def execute_tools(state: AgentState) -> dict[str, Any]:
+            # Capture LangGraph stream writer on this thread before spawning worker threads (ContextVar safety).
+            writer = get_stream_writer()
+            calls = list(state.get("pending_tool_calls") or [])
+            if not calls:
+                return {"pending_tool_calls": [], "step": state.get("step", 0) + 1}
+
+            # Phase 1 (serial, <0.1ms): run guardrail checks in order so counts/fingerprints remain deterministic.
+            allowed_tasks: list[tuple[int, dict[str, Any], Any]] = []
+            slot_messages: list[dict[str, Any] | None] = [None] * len(calls)
+            slot_evidence: list[list[str]] = [[] for _ in calls]
+            slot_citations: list[list[dict[str, str]]] = [[] for _ in calls]
+            emitted_events: list[dict[str, Any]] = []
+
+            for idx, call in enumerate(calls):
+                tool_call_id = call["id"]
+                tool_name = call["name"]
+                raw_args = call.get("arguments") or {}
+                label = TOOL_LABELS.get(tool_name, f"正在调用 {tool_name}...")
+                start_event = {
+                    "event": "tool_start",
+                    "data": {
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                        "label": label,
+                        "args": raw_args if isinstance(raw_args, dict) else {},
+                    },
+                }
+                emitted_events.append(start_event)
+                writer({"type": "tool_event", **start_event})
+
+                started = time.perf_counter()
+                decision = guardrail.check(tool_call_id, tool_name, raw_args)
+                if not decision.allowed:
+                    duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+                    end_event = {
+                        "event": "tool_end",
+                        "data": {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "status": "blocked",
+                            "duration_ms": duration_ms,
+                            "source": None,
+                            "as_of": None,
+                        },
+                    }
+                    emitted_events.append(end_event)
+                    writer({"type": "tool_event", **end_event})
+                    if decision.tool_message is not None:
+                        slot_messages[idx] = decision.tool_message
+                else:
+                    allowed_tasks.append((idx, call, decision))
+
+            # Phase 2 (parallel): execute all approved tools concurrently; emit tool_end on this thread
+            # via as_completed() so LangGraph's runnable ContextVar is preserved while streaming live.
+            def _run_one(item: tuple[int, dict[str, Any], Any]) -> tuple[int, dict[str, Any], list[str], list[dict[str, str]], dict[str, Any]]:
+                idx, call, decision = item
+                tool_call_id = call["id"]
+                tool_name = call["name"]
+                started = time.perf_counter()
+                ev_list: list[str] = []
+                cit_list: list[dict[str, str]] = []
+                try:
+                    res = self.toolbox.execute(tool_name, decision.args)
+                except Exception as exc:
+                    duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+                    end_event = {
+                        "event": "tool_end",
+                        "data": {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "status": "error",
+                            "duration_ms": duration_ms,
+                            "source": None,
+                            "as_of": None,
+                        },
+                    }
+                    msg = {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "name": tool_name,
+                        "content": json.dumps(
+                            {"status": "error", "tool_call_id": tool_call_id, "reason": str(exc)},
+                            ensure_ascii=False,
+                        ),
+                    }
+                    return idx, msg, ev_list, cit_list, end_event
+
+                duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+                end_event = {
+                    "event": "tool_end",
+                    "data": {
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                        "status": "ok",
+                        "duration_ms": duration_ms,
+                        "source": res.source,
+                        "as_of": res.as_of,
+                    },
+                }
+                msg = {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": tool_name,
+                    "content": res.text,
+                }
+                self._collect_evidence(tool_name, res.data, ev_list, cit_list)
+                return idx, msg, ev_list, cit_list, end_event
+
+            if len(allowed_tasks) == 1:
+                idx, msg, ev_list, cit_list, end_event = _run_one(allowed_tasks[0])
+                writer({"type": "tool_event", **end_event})
+                slot_messages[idx] = msg
+                slot_evidence[idx] = ev_list
+                slot_citations[idx] = cit_list
+                emitted_events.append(end_event)
+            elif len(allowed_tasks) > 1:
+                max_workers = min(4, len(allowed_tasks))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_run_one, item) for item in allowed_tasks]
+                    for future in as_completed(futures):
+                        idx, msg, ev_list, cit_list, end_event = future.result()
+                        writer({"type": "tool_event", **end_event})
+                        slot_messages[idx] = msg
+                        slot_evidence[idx] = ev_list
+                        slot_citations[idx] = cit_list
+                        emitted_events.append(end_event)
+
+            # Phase 3 (ordered): reassemble tool messages & evidence in exact original tool_call_id order.
+            new_messages = [m for m in slot_messages if m is not None]
+            new_evidence = [ev for group in slot_evidence for ev in group]
+            new_citations = [cit for group in slot_citations for cit in group]
+            return {
+                "pending_tool_calls": [],
+                "tool_events": emitted_events,
+                "messages": new_messages,
+                "evidence": new_evidence,
+                "citations": new_citations,
+                "step": state.get("step", 0) + 1,
+            }
+
+        def synthesize(state: AgentState) -> dict[str, Any]:
+            evidence = state.get("evidence") or []
+            citations: list[dict[str, str]] = []
+            for cit in state.get("citations") or []:
+                if cit not in citations:
+                    citations.append(cit)
+            draft_text = (state.get("draft_text") or "").strip()
+
+            if not draft_text:
+                if evidence:
+                    draft_text = "根据已获取的公开数据与缓存事实：\n" + "\n".join(f"- {fact}" for fact in evidence)
+                else:
+                    draft_text = "暂未查到相关标的的公开行情、财报或公告数据证据，无法给出进一步分析。"
+
+            headline = evidence[0] if evidence else "暂未查到足够公开证据"
+            follow_ups = [
+                "查看该标的近 30 日行情与放量情况",
+                "查看最新财报核心指标与现金流表现",
+            ]
+            if not evidence:
+                follow_ups = [
+                    "尝试输入 6 位 A 股/ETF 代码或先将其加入自选池",
+                    "查询当前自选池盘后异动简报",
+                ]
+
+            card = {
+                "headline": headline,
+                "facts": list(evidence),
+                "citations": citations,
+                "follow_ups": follow_ups,
+                "disclaimer": DISCLAIMER,
+            }
+            return {
+                "draft_text": draft_text,
+                "card": card,
+            }
+
+        def route_after_plan(state: AgentState) -> str:
+            if state.get("pending_tool_calls") and state.get("step", 0) < self.max_steps:
+                return "execute_tools"
+            return "synthesize"
+
+        def route_after_tools(state: AgentState) -> str:
+            if state.get("mode") == "llm" and not state.get("wrap_up_done"):
+                # Always return to plan_or_model: if ceilings/loop hard-stop were reached,
+                # plan_or_model runs a tool-free graceful wrap-up pass instead of cutting off abruptly.
+                return "plan_or_model"
+            return "synthesize"
+
+        llm_retry = RetryPolicy(
+            initial_interval=0.5,
+            backoff_factor=2.0,
+            max_interval=5.0,
+            max_attempts=max_transient_attempts,
+            jitter=True,
+            retry_on=_is_retryable_llm_error,
+        )
+        builder = StateGraph(AgentState)
+        builder.add_node("plan_or_model", plan_or_model, retry_policy=llm_retry)
+        builder.add_node("execute_tools", execute_tools)
+        builder.add_node("synthesize", synthesize)
+
+        builder.add_edge(START, "plan_or_model")
+        builder.add_conditional_edges(
+            "plan_or_model",
+            route_after_plan,
+            {"execute_tools": "execute_tools", "synthesize": "synthesize"},
+        )
+        builder.add_conditional_edges(
+            "execute_tools",
+            route_after_tools,
+            {"plan_or_model": "plan_or_model", "synthesize": "synthesize"},
+        )
+        builder.add_edge("synthesize", END)
+        return builder.compile()
+
+    def stream_chat(
+        self,
+        message: str,
+        symbol: str | None = None,
+        session_id: str | None = None,
+    ):
+        started = time.perf_counter()
+        run_id = uuid4().hex
+        active_session = session_id or uuid4().hex
+        canon_symbol = canonical_symbol(symbol) if symbol else None
+
+        yield _sse_frame("agent_start", {"run_id": run_id, "session_id": active_session})
+
+        guardrail = ToolCallGuardrail(
+            max_calls_per_turn=self.max_calls_per_turn,
+            fail_closed=True,
+            policy_hook=self.tool_policy_hook,
+        )
+        graph = self._build_graph(guardrail)
+
+        user_content = f"[{canon_symbol}] {message}" if canon_symbol else message
+        initial_state: AgentState = {
+            "message": message,
+            "symbol": canon_symbol,
+            "session_id": active_session,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "pending_tool_calls": [],
+            "tool_events": [],
+            "evidence": [],
+            "citations": [],
+            "draft_text": "",
+            "draft_chunks": None,
+            "step": 0,
+            "mode": "deterministic",
+            "wrap_up_done": False,
+            "streamed_live": False,
+        }
+        final_state: dict[str, Any] = dict(initial_state)
+        reducer_keys = ("messages", "tool_events", "evidence", "citations")
+        use_regex_guard = _env_bool("COPILOT_ENABLE_REGEX_OUTPUT_GUARD", default=False)
+        compliance = StreamingComplianceGuardrail() if use_regex_guard else None
+        compliance_triggered = False
+        live_streamed = False
+        emitted_tool_events_live = False
+
+        # LangGraph physical recursion ceiling acts as the outermost safety fuse.
+        recursion_limit = max(25, self.max_steps * 2 + 6)
+        for stream_kind, payload in graph.stream(
+            initial_state,
+            stream_mode=["updates", "custom"],
+            config={"recursion_limit": recursion_limit},
+        ):
+            if stream_kind == "custom":
+                if not isinstance(payload, dict):
+                    continue
+                kind = payload.get("type")
+                if kind == "tool_event":
+                    emitted_tool_events_live = True
+                    yield _sse_frame(payload["event"], payload["data"])
+                elif kind == "llm_delta":
+                    delta = payload.get("delta") or ""
+                    if delta:
+                        live_streamed = True
+                        if compliance is None:
+                            yield _sse_frame("token", {"delta": delta})
+                        elif not compliance_triggered:
+                            safe_chunk, violated = compliance.feed(delta)
+                            if violated:
+                                compliance_triggered = True
+                                yield _sse_frame(
+                                    "replace",
+                                    {
+                                        "reason": "compliance_guardrail",
+                                        "content": compliance.safe_replacement(final_state.get("evidence") or []),
+                                    },
+                                )
+                            elif safe_chunk:
+                                yield _sse_frame("token", {"delta": safe_chunk})
+                continue
+
+            if not isinstance(payload, dict):
+                continue
+            for node_delta in payload.values():
+                if not isinstance(node_delta, dict):
+                    continue
+                for key, value in node_delta.items():
+                    if key in reducer_keys and isinstance(value, list):
+                        final_state[key] = [*final_state.get(key, []), *value]
+                    else:
+                        final_state[key] = value
+                if not emitted_tool_events_live:
+                    for item in node_delta.get("tool_events") or []:
+                        yield _sse_frame(item["event"], item["data"])
+
+        evidence = final_state.get("evidence") or []
+        if not live_streamed:
+            chunks = final_state.get("draft_chunks")
+            if not chunks:
+                chunks = _chunk_text(final_state.get("draft_text") or "")
+            for chunk in chunks:
+                if compliance is None:
+                    yield _sse_frame("token", {"delta": chunk})
+                    continue
+                safe_chunk, violated = compliance.feed(chunk)
+                if violated:
+                    compliance_triggered = True
+                    yield _sse_frame(
+                        "replace",
+                        {
+                            "reason": "compliance_guardrail",
+                            "content": compliance.safe_replacement(evidence),
+                        },
+                    )
+                    break
+                if safe_chunk:
+                    yield _sse_frame("token", {"delta": safe_chunk})
+
+        if compliance is not None and not compliance_triggered:
+            remaining, violated = compliance.flush()
+            if violated:
+                compliance_triggered = True
+                yield _sse_frame(
+                    "replace",
+                    {
+                        "reason": "compliance_guardrail",
+                        "content": compliance.safe_replacement(evidence),
+                    },
+                )
+            elif remaining:
+                yield _sse_frame("token", {"delta": remaining})
+
+        card = dict(final_state.get("card") or {})
+        headline = str(card.get("headline") or "")
+        if compliance is not None and StreamingComplianceGuardrail.contains_violation(headline):
+            compliance_triggered = True
+            headline = "已按合规风控要求过滤敏感预测表述，请参考以下客观事实。"
+        sanitized_facts: list[Any] = []
+        seen_facts: set[str] = set()
+        for fact in card.get("facts") or []:
+            if compliance is not None and isinstance(fact, str) and StreamingComplianceGuardrail.contains_violation(fact):
+                compliance_triggered = True
+                continue
+            fact_key = str(fact)
+            if fact_key not in seen_facts:
+                seen_facts.add(fact_key)
+                sanitized_facts.append(fact)
+
+        sanitized_card = {
+            "headline": headline or "暂未查到足够公开证据",
+            "facts": sanitized_facts,
+            "citations": card.get("citations") or [],
+            "follow_ups": card.get("follow_ups") or [],
+            "disclaimer": DISCLAIMER,
+        }
+        yield _sse_frame("card", sanitized_card)
+
+        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
+        yield _sse_frame(
+            "done",
+            {
+                "run_id": run_id,
+                "evidence_count": len(evidence),
+                "compliance_triggered": compliance_triggered,
+                "duration_ms": duration_ms,
+            },
+        )

@@ -17,7 +17,7 @@ from psycopg.conninfo import make_conninfo
 from backend.agent.llm import Completion
 from backend.app import create_app
 from backend.copilot.akshare_worker import financials as fetch_financials
-from backend.copilot.announcement_chunks import chunk_markdown
+from backend.copilot.announcement_chunks import chunk_markdown, split_parent_child
 from backend.copilot.announcements import Announcements
 from backend.copilot.db import CopilotDatabase
 from backend.copilot.embeddings import OpenAIEmbeddings
@@ -30,6 +30,7 @@ TABLE = "| 指标 | 金额 |\n| --- | ---: |\n| 营业收入 | 120 |\n| 净利�
 INITIAL = "001_copilot_p0_core.sql"
 ADDITIVE = "002_copilot_p4_financials_rag.sql"
 RAG_WINDOW = "003_copilot_p4_rag_window.sql"
+PARENT_CHILD = "004_copilot_p4_parent_child.sql"
 
 
 def report(period, revenue, profit, cost, equity, cash, pe=None, pb=None):
@@ -145,11 +146,29 @@ def test_chunks_preserve_large_table_and_prose_overlap():
 
 
 def test_chunks_prefer_chinese_sentence_boundary_and_keep_decimals_intact():
-    # Sentence punctuation ("。") takes priority over a later ASCII space inside Chinese prose.
-    chinese = "报告期内公司主营业务收入稳步提升，核心渠道动销良好。预计 2026 年归母净利润继续保持稳健增长，分红比例维持高位。"
-    chunks = chunk_markdown(chinese, chunk_size=40, chunk_overlap=8)
+    # LangChain RecursiveCharacterTextSplitter + _merge_splits: both start and end are complete sentences!
+    chinese = (
+        "报告期内公司主营业务收入稳步提升，核心渠道动销良好。"
+        "第二句介绍产品结构升级与毛利率表现。"
+        "预计 2026 年归母净利润继续保持稳健增长，分红比例维持高位。"
+    )
+    chunks = chunk_markdown(chinese, chunk_size=50, chunk_overlap=22)
+    assert len(chunks) >= 2
     assert chunks[0].markdown.endswith("。")
-    assert "预计 2026 年" not in chunks[0].markdown
+    assert chunks[1].markdown.startswith("第二句介绍")  # Whole-sentence overlap, never mid-sentence!
+
+    # MarkdownHeaderTextSplitter header_stack + Parent-Child child inheritance outside code fences.
+    md_with_headers = (
+        "# 一、经营回顾\n引言内容。\n"
+        "## 现金流分析\n" + ("经营活动现金流充沛，渠道回款稳健。" * 30) + "\n```md\n## 假标题\n```\n正文继续。"
+    )
+    headed = chunk_markdown(md_with_headers, chunk_size=1500, chunk_overlap=100)
+    assert headed[0].section_path == "一、经营回顾"
+    assert headed[1].section_path == "一、经营回顾 > 现金流分析"
+
+    groups = split_parent_child(md_with_headers, parent_size=1500, child_size=200, child_overlap=40)
+    assert len(groups[1].children) >= 2
+    assert all(child.section_path == "一、经营回顾 > 现金流分析" for child in groups[1].children)
 
     # English dots inside decimals (25.00%) and tickers (600519.SH) must never trigger sentence splits.
     numeric = "本期600519.SH实现净资产收益率25.00%且净利率达到49.22%持续领先同业表现稳健"
@@ -227,7 +246,7 @@ def test_migration_blank_database_and_retry(database_url):
     database = CopilotDatabase(database_url)
     with ThreadPoolExecutor(max_workers=3) as pool:
         applied = list(pool.map(lambda _: database.migrate(), range(3)))
-    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW]) == 1
+    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW, PARENT_CHILD]) == 1
     assert applied.count([]) == 2
 
 
@@ -249,7 +268,7 @@ def test_migration_upgrades_existing_rows(database_url):
             INSERT INTO financial_metric_snapshot (symbol, report_period, revenue, roe, source_title, source_url)
             VALUES ('600519.SH', '2026-09-30', 120.123456, 99, 'legacy', 'https://example.test/legacy')
         """)
-    assert database.migrate() == [ADDITIVE, RAG_WINDOW]
+    assert database.migrate() == [ADDITIVE, RAG_WINDOW, PARENT_CHILD]
     assert Announcements(database, None).search("600519.SH", "净利润", 1)["items"][0]["has_table"]
     with database.connect() as conn:
         row = conn.execute("SELECT revenue, operating_cost FROM financial_metric_snapshot").fetchone()
@@ -386,24 +405,30 @@ def test_hybrid_cosine_rrf_and_gateway_failure(stack):
     assert [item["title"] for item in search(client, "annual profits")["items"]] == ["财报摘要", "经营回顾"]
 
 
-def test_small_to_big_neighbor_window_eliminates_fragmentation(stack):
-    client, _, _ = stack
-    part_a = "公司年度经营回顾报告。" + ("业务板块稳步推进，" * 105)
-    overlap_anchor = "根据三季度公开披露信息显示，目前市场担忧公司现金流恶化。"
+def test_parent_child_retrieval_eliminates_fragmentation(stack):
+    client, service, _ = stack
+    part_a = "公司年度经营回顾报告。" + ("业务板块稳步推进，" * 40)
+    concern = "根据三季度公开披露信息显示，目前市场担忧公司现金流恶化。"
     turn_around = "但实际上本季度经营活动现金流净额同比大幅改善25%，远超市场预期。"
-    markdown = part_a + overlap_anchor + turn_around + ("补充说明财务稳健，" * 30)
+    markdown = part_a + concern + turn_around + ("补充说明财务稳健，" * 20)
+    assert len(markdown) <= 1500
     res = ingest(client, "三季度现金流说明", markdown)
-    assert res.status_code == 200 and res.json()["chunks_ingested"] == 2
+    assert res.status_code == 200 and res.json()["chunks_ingested"] >= 2
+
+    with service.database.connect() as conn:
+        parent_count = conn.execute(
+            "SELECT count(*) AS cnt FROM announcement_parent WHERE title = '三季度现金流说明'"
+        ).fetchone()["cnt"]
+    assert parent_count == 1
 
     result = search(client, "年度经营回顾")
     assert result["status"] == "OK" and result["reranked"] is False
     item, = result["items"]
     assert item["chunk_index"] == 0
-    assert "市场担忧公司现金流恶化" in item["excerpt"]
     assert turn_around not in item["excerpt"]
-    assert "市场担忧公司现金流恶化" in item["context_excerpt"]
+    assert concern in item["context_excerpt"]
     assert turn_around in item["context_excerpt"]
-    assert item["context_excerpt"].count("市场担忧公司现金流恶化") == 1
+    assert item["context_excerpt"] == markdown
 
 
 def test_reranker_http_formats_and_graceful_fallback(stack, monkeypatch):
@@ -459,9 +484,14 @@ def test_reranker_http_formats_and_graceful_fallback(stack, monkeypatch):
     assert [item["title"] for item in fallback["items"]] == ["财报摘要", "经营回顾"]
 
 
-def test_chunk_index_sequence_and_table_neighbor_stitching(stack):
+def test_parent_child_preserves_intact_tables_and_deduplicates_sibling_hits(stack):
     client, service, _ = stack
     markdown = f"第一段引言说明。\n\n{TABLE}\n\n第三段附注说明。"
+    groups = split_parent_child(markdown)
+    assert len(groups) == 3
+    assert groups[1].parent.has_table is True and groups[1].parent.markdown == TABLE
+    assert len(groups[1].children) == 1 and groups[1].children[0].has_table is True
+
     res = ingest(client, "分段表格公告", markdown)
     assert res.status_code == 200 and res.json()["chunks_ingested"] == 3
 
@@ -478,4 +508,36 @@ def test_chunk_index_sequence_and_table_neighbor_stitching(stack):
     assert result["status"] == "OK"
     item, = result["items"]
     assert item["chunk_index"] == 1 and item["has_table"] is True
-    assert item["context_excerpt"] == f"第一段引言说明。\n\n{TABLE}\n\n第三段附注说明。"
+    assert item["context_excerpt"] == TABLE
+
+    # Mirror LangChain MultiVectorRetriever: multiple sibling child hits under one parent
+    # must deduplicate by parent_id and return that parent context exactly once.
+    sibling_doc = (
+        "分红方案核心说明。" + ("稳健经营现金分红持续推进。" * 35)
+        + "分红方案核心说明续篇。" + ("股息率与现金分红回报股东。" * 35)
+    )
+    assert len(sibling_doc) <= 1500
+    res2 = ingest(client, "年度分红方案公告", sibling_doc)
+    assert res2.status_code == 200 and res2.json()["chunks_ingested"] >= 2
+
+    found = search(client, "分红方案核心说明")
+    assert found["status"] == "OK"
+    assert len(found["items"]) == 1
+    assert found["items"][0]["context_excerpt"] == sibling_doc
+
+    # Persisted section_path allows keyword search on an ancestor H1 heading to match nested H2 children
+    # and is forwarded to the reranker document payload alongside title and chunk text.
+    nested_md = "# 核心产能规划\n总览简介。\n## 海外工厂进展\n欧洲产线按期投产，良率稳定提升。"
+    assert ingest(client, "产能进展公告", nested_md).status_code == 200
+    captured_docs: list[str] = []
+
+    class CaptureReranker:
+        def rerank(self, query, documents, top_n):
+            captured_docs.extend(documents)
+            return [(idx, 1.0 - idx * 0.1) for idx in range(len(documents))][:top_n]
+
+    service.announcements.reranker = CaptureReranker()
+    h1_hits = search(client, "核心产能规划")
+    assert h1_hits["status"] == "OK" and h1_hits["reranked"] is True
+    assert any("海外工厂进展" in item["context_excerpt"] for item in h1_hits["items"])
+    assert any("核心产能规划 > 海外工厂进展" in doc for doc in captured_docs)

@@ -17,13 +17,24 @@ export function MarketTime({ value }: { value: string }) {
 }
 
 const sources: Record<string, string> = {
-  redis_cache: '行情缓存', postgresql_cache: '历史数据', postgres_cache: '历史数据',
-  catalog_cache: '标的目录', akshare_financial_abstract: 'AKShare 财务摘要', akshare: 'AKShare',
-  baostock: 'BaoStock',
+  redis_cache: '行情走势',
+  postgresql_cache: '历史行情',
+  postgres_cache: '历史行情',
+  catalog_cache: '证券目录',
+  akshare_financial_abstract: '公开财务报表',
+  akshare: '公开行情数据',
+  baostock: '公开行情数据',
+  postgresql_rag: '公开公告与资讯',
+  eod_brief: '盘后异动简报',
+  etf_profile: 'ETF 持仓与行业分布',
+  cailianpress_wire: '财联社实时电报',
+  eastmoney_wire: '东方财富快讯',
 };
 
 export function sourceLabel(source: string) {
-  return Object.hasOwn(sources, source) ? sources[source] : source;
+  if (Object.hasOwn(sources, source)) return sources[source];
+  // Never leak raw backend table/tool/cache identifiers to end users.
+  return /^[a-z0-9_-]+$/i.test(source) ? '公开资料' : source;
 }
 
 export function percentagePoints(value: string | null, signed = false) {

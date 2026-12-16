@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { CopilotApi } from './copilot-api';
 import type { ChatEvent, EodBrief } from './copilot-contract';
 import { Change, Citations, errorMessage, MarketTime, RESEARCH_DISCLAIMER, sourceLabel, useCopilotLoad } from './copilot-ui';
@@ -84,16 +86,12 @@ function EodCard({ brief, failed, retry, openWatchlist }: {
   </section>;
 }
 
-function factText(value: unknown): string {
-  if (value == null) return '—';
-  if (Array.isArray(value)) return value.map(factText).join('、');
-  if (typeof value !== 'object') return String(value);
-  const fact = value as Record<string, unknown>;
-  if ('label' in fact && 'value' in fact) return factText(fact.label) + '：' + factText(fact.value);
-  return Object.values(fact).map(factText).join(' · ');
-}
+const toolStatus = { ok: '', error: '暂未获取', blocked: '已跳过重复查询' };
 
-const toolStatus = { ok: '', error: '查询失败', blocked: '查询已受限' };
+function cleanStepLabel(label?: string): string {
+  if (!label) return '查阅公开资料';
+  return label.replace(/^正在/, '').replace(/[.…]+$/, '').trim() || '查阅公开资料';
+}
 
 function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text: string) => void }) {
   const { card, done, error, question, text, tools } = turn;
@@ -104,22 +102,24 @@ function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text
     <p className="cp-question">{question}</p>
     <article className="cp-answer">
       {waiting && <div className="cp-progress" role="status">
-        {active.length ? active.map((tool, i) => <span key={i}>{tool.label}</span>) : text || card ? '正在整理回答…' : '正在查找资料…'}
+        {active.length ? active.map((tool, i) => <span key={i}>{tool.label}</span>) : text || card ? '正在整理回答…' : '正在查找公开资料…'}
       </div>}
-      {completed.length > 0 && <ul className="cp-actions" aria-label="查询来源">
-        {completed.map(([key, { result }]) => result && <li key={key} className="cp-badge">
-          {result.source ? sourceLabel(result.source) : result.status === 'ok' ? '查询完成' : toolStatus[result.status]}
-          {result.as_of && <> · <MarketTime value={result.as_of} /></>}
-          {result.source && toolStatus[result.status] && <> · {toolStatus[result.status]}</>}
-        </li>)}
-      </ul>}
-      {card?.headline && <h3>{card.headline}</h3>}
-      {text && <p className="cp-stream-text">{text}</p>}
+      {completed.length > 0 && <details className="cp-steps">
+        <summary>已核对 {completed.length} 项公开资料</summary>
+        <ul className="cp-steps-list" aria-label="查询来源">
+          {completed.map(([key, { label, result }]) => result && <li key={key}>
+            <span className="cp-step-mark" aria-hidden="true">{result.status === 'ok' ? '✓' : '·'}</span>
+            <span>{result.source ? sourceLabel(result.source) : cleanStepLabel(label)}</span>
+            {result.as_of && <span className="cp-meta"> · <MarketTime value={result.as_of} /></span>}
+            {toolStatus[result.status] && <span className="cp-meta"> · {toolStatus[result.status]}</span>}
+          </li>)}
+        </ul>
+      </details>}
+      {text && <div className="cp-stream-text cp-markdown">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+      </div>}
       {card && <>
-        {card.facts.length > 0 && <ul className="cp-facts" aria-label="核心事实">
-          {card.facts.map((fact, i) => <li key={i}>{factText(fact)}</li>)}
-        </ul>}
-        <Citations items={card.citations} />
+        {card.citations.length > 0 && <Citations items={card.citations} />}
         {card.follow_ups.length > 0 && <div className="cp-actions" aria-label="继续追问">
           {card.follow_ups.map((prompt, i) => <button key={i} className="cp-chip" disabled={busy} onClick={() => send(prompt)}>
             {prompt}

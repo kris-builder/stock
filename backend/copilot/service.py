@@ -1,20 +1,34 @@
 
 import os
 from threading import Lock
+from typing import Any, Callable
 
 from redis import Redis
 
 from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
+from .agent import ChatLLMProtocol, CopilotAgent
 from .announcements import Announcements
 from .breakdown import FinancialBreakdown
+from .brief import EodBriefService
 from .embeddings import Embeddings, OpenAIEmbeddings
+from .mcp_server import CopilotToolbox
 from .reranker import OpenAICompatibleReranker, Reranker
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
 from .catalog import SymbolCatalog
 from .db import CopilotDatabase
 from .market import MarketCache
+from .market_intel import (
+    AKShareAnnouncementSync,
+    AKShareEtfProfile,
+    AKShareMarketNews,
+    AnnouncementSyncSource,
+    EtfProfileCache,
+    EtfProfileSource,
+    MarketNewsCache,
+    MarketNewsSource,
+)
 from .sources import AKShareBars, AKShareCatalog, BaostockBars, BarSource, CatalogSource
 from .watchlist import Watchlist
 
@@ -33,6 +47,11 @@ class CopilotService:
         financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
         reranker: Reranker | None = None,
         breakdown_llm: LLMProvider | None = None,
+        chat_llm: ChatLLMProtocol | None = None,
+        tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
+        etf_source: EtfProfileSource | None = None,
+        announcement_source: AnnouncementSyncSource | None = None,
+        news_source: MarketNewsSource | None = None,
     ):
         self.database = CopilotDatabase(database_url)
         self.cache_redis = Redis.from_url(
@@ -51,12 +70,29 @@ class CopilotService:
             self.database, self.catalog, self.cache_redis, self.lock_redis,
             financial_source if financial_source is not None else AKShareFinancials(),
         )
+        self.etf_profile = EtfProfileCache(
+            self.catalog, self.cache_redis, self.lock_redis, etf_source,
+        )
+        self.market_news = MarketNewsCache(
+            self.cache_redis, self.lock_redis, news_source,
+        )
         self.announcements = Announcements(
             self.database,
             embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
             reranker if reranker is not None else OpenAICompatibleReranker.from_env(),
+            sync_source=announcement_source,
+            cache_redis=self.cache_redis,
+            lock_redis=self.lock_redis,
+            catalog=self.catalog,
         )
         self.breakdown = FinancialBreakdown(self.financials, self.announcements, breakdown_llm)
+        self.brief = EodBriefService(
+            self.database, self.watchlist, self.market, self.announcements, self.cache_redis,
+        )
+        self.toolbox = CopilotToolbox(self)
+        self.agent = CopilotAgent(
+            self.toolbox, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
+        )
         self._initialize = Lock()
         self._ready = False
 
@@ -69,6 +105,9 @@ class CopilotService:
             database_url,
             os.getenv("REDIS_URL") or DEFAULT_REDIS_URL,
             os.getenv("REDIS_LOCK_URL") or DEFAULT_REDIS_LOCK_URL,
+            etf_source=AKShareEtfProfile(),
+            announcement_source=AKShareAnnouncementSync(),
+            news_source=AKShareMarketNews(),
         )
 
     def ready(self):
