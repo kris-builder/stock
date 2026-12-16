@@ -79,7 +79,26 @@
 .cp-question { justify-self: end; max-width: min(85%, 42rem); background: var(--cp-tint); padding: .65rem .9rem; border-radius: .85rem .85rem .2rem .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cp-answer { border: 1px solid var(--cp-line); border-radius: .8rem; padding: clamp(.8rem, 2vw, 1.2rem); }
 .cp-progress { color: var(--cp-accent); font-size: .88rem; display: grid; gap: .3rem; }
-.cp-stream-text { white-space: pre-wrap; line-height: 1.75; }
+.cp-steps { border: 1px solid var(--cp-line); border-radius: .55rem; padding: .45rem .75rem; background: #f7faf8; font-size: .85rem; }
+.cp-steps summary { cursor: pointer; color: #34594d; font-weight: 560; list-style: none; display: flex; align-items: center; gap: .4rem; }
+.cp-steps summary::after { content: '▾'; margin-left: auto; color: var(--cp-muted); }
+.cp-steps[open] summary::after { content: '▴'; }
+.cp-steps-list { margin-top: .5rem; padding-top: .45rem; border-top: 1px solid var(--cp-line); display: grid; gap: .3rem; color: var(--cp-ink); }
+.cp-steps-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem; }
+.cp-step-mark { color: var(--cp-accent); font-weight: 700; }
+.cp-stream-text { line-height: 1.75; overflow-wrap: anywhere; }
+.cp-markdown { display: grid; gap: .6rem; }
+.cp-markdown :is(h1, h2, h3, h4) { margin: .35rem 0 0; font-size: 1.02rem; font-weight: 680; color: var(--cp-ink); }
+.cp-markdown p { margin: 0; }
+.cp-markdown strong { font-weight: 680; color: #16241f; }
+.cp-markdown :is(ul, ol) { margin: 0; padding-left: 1.35rem; display: grid; gap: .28rem; }
+.cp-markdown ul { list-style: disc; }
+.cp-markdown ol { list-style: decimal; }
+.cp-markdown blockquote { margin: 0; padding: .4rem .8rem; border-left: 3px solid var(--cp-accent); background: #f6f9f7; color: var(--cp-muted); }
+.cp-markdown table { width: 100%; border-collapse: collapse; font-size: .88rem; display: block; overflow-x: auto; }
+.cp-markdown :is(th, td) { border: 1px solid var(--cp-line); padding: .4rem .6rem; text-align: left; }
+.cp-markdown th { background: #f6f8f6; color: var(--cp-muted); font-weight: 600; }
+.cp-markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .86em; background: #f1f4f2; padding: .1rem .32rem; border-radius: .28rem; }
 .cp-facts { list-style: disc; padding-left: 1.25rem; display: grid; gap: .3rem; }
 .cp-composer { display: grid; gap: .5rem; }
 .cp-shell :is(input[type="search"], textarea) { background: #fbfcfa; color: var(--cp-ink); border-color: #bfcec4; border-radius: .65rem; padding: .65rem .85rem; }

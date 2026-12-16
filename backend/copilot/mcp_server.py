@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from .catalog import canonical_symbol
 from .guardrails import truncate_middle_utf8
-from .market import market_listing, quote
+from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
     from .service import CopilotService
@@ -29,6 +31,14 @@ class CopilotToolbox:
     def __init__(self, service: CopilotService, *, max_output_bytes: int = 20_480):
         self.service = service
         self.max_output_bytes = max_output_bytes
+        self._cached_openai_schemas: list[dict[str, Any]] | None = None
+
+    def openai_tool_schemas(self) -> list[dict[str, Any]]:
+        """Derive OpenAI-compatible tool schemas from FastMCP (single source of truth)."""
+        if self._cached_openai_schemas is None:
+            mcp = create_mcp_server(self.service, max_output_bytes=self.max_output_bytes)
+            self._cached_openai_schemas = export_openai_tool_schemas(mcp)
+        return list(self._cached_openai_schemas)
 
     def search_symbol(self, query: str, limit: int = 10) -> dict[str, Any]:
         return self.service.catalog.search(query, limit)
@@ -63,11 +73,38 @@ class CopilotToolbox:
         }
 
     def get_financial_metrics(self, symbol: str, periods: int = 4) -> dict[str, Any]:
-        result, _ = self.service.financials.read(canonical_symbol(symbol), periods)
+        canon = canonical_symbol(symbol)
+        listing = self.service.catalog.get(canon)
+        asset_type = listing.asset_type if listing else ("etf" if canon.startswith(("51", "56", "58", "15", "16")) else "stock")
+        if asset_type == "etf" and getattr(self.service, "etf_profile", None) is not None:
+            profile = self.service.etf_profile.read(canon)
+            if profile.get("status") == "OK":
+                return profile
+        result, _ = self.service.financials.read(canon, periods)
         return result
 
-    def search_announcements(self, symbol: str, query: str, top_k: int = 5) -> dict[str, Any]:
-        result = self.service.announcements.search(canonical_symbol(symbol), query, top_k)
+    def search_announcements(
+        self,
+        symbol: str,
+        query: str,
+        top_k: int = 5,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        since = (
+            datetime.combine(date.fromisoformat(start_date), time.min, SHANGHAI)
+            if start_date
+            else None
+        )
+        until = (
+            datetime.combine(date.fromisoformat(end_date) + timedelta(days=1), time.min, SHANGHAI)
+            if end_date
+            else None
+        )
+        result = self.service.announcements.search(
+            canonical_symbol(symbol), query, top_k, since=since, until=until,
+        )
         items = result.get("items") or []
         latest_pub = max((item["published_at"] for item in items if item.get("published_at")), default=None)
         return {
@@ -84,6 +121,11 @@ class CopilotToolbox:
             "as_of": brief["trade_date"] or brief["generated_at"],
         }
 
+    def get_market_news(self, query: str | None = None, limit: int = 10) -> dict[str, Any]:
+        if getattr(self.service, "market_news", None) is None:
+            return {"status": "NO_EVIDENCE", "source": "cailianpress_wire", "as_of": None, "items": []}
+        return self.service.market_news.read(query=query, limit=limit)
+
     def execute(self, tool_name: str, args: dict[str, Any]) -> ToolExecutionResult:
         if tool_name == "search_symbol":
             data = self.search_symbol(args["query"], args.get("limit", 10))
@@ -92,9 +134,17 @@ class CopilotToolbox:
         elif tool_name == "get_financial_metrics":
             data = self.get_financial_metrics(args["symbol"], args.get("periods", 4))
         elif tool_name == "search_announcements":
-            data = self.search_announcements(args["symbol"], args["query"], args.get("top_k", 5))
+            data = self.search_announcements(
+                args["symbol"],
+                args["query"],
+                args.get("top_k", 5),
+                start_date=args.get("start_date"),
+                end_date=args.get("end_date"),
+            )
         elif tool_name == "get_watchlist_brief":
             data = self.get_watchlist_brief(args.get("trade_date"))
+        elif tool_name == "get_market_news":
+            data = self.get_market_news(args.get("query"), args.get("limit", 10))
         else:
             raise ValueError(f"Unknown tool: {tool_name}")
 
@@ -105,37 +155,83 @@ class CopilotToolbox:
         return ToolExecutionResult(data=data, text=text, source=source, as_of=as_of)
 
 
+def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
+    """Export registered FastMCP tools as OpenAI function-calling schemas."""
+    schemas: list[dict[str, Any]] = []
+    for tool in mcp._tool_manager.list_tools():
+        schemas.append({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.parameters,
+            },
+        })
+    return schemas
+
+
 def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480) -> FastMCP:
     """Create the official FastMCP server exposing the 5 read-only investment copilot tools."""
     toolbox = CopilotToolbox(service, max_output_bytes=max_output_bytes)
     mcp = FastMCP("personal-investment-copilot")
 
     @mcp.tool()
-    def search_symbol(query: str, limit: int = 10) -> str:
+    def search_symbol(
+        query: Annotated[str, Field(description="Search query (code, Chinese name, or pinyin initials)")],
+        limit: Annotated[int, Field(ge=1, le=50, description="Maximum number of matches")] = 10,
+    ) -> str:
         """Search A-share stocks or ETFs by 6-digit code, Chinese name, or pinyin initials."""
         return toolbox.execute("search_symbol", {"query": query, "limit": limit}).text
 
     @mcp.tool()
-    def get_market_snapshot(symbol: str, days: int = 30) -> str:
+    def get_market_snapshot(
+        symbol: Annotated[str, Field(description="Canonical symbol like 600519.SH")],
+        days: Annotated[int, Field(ge=1, le=365, description="Lookback window in trading days")] = 30,
+    ) -> str:
         """Get cached daily market bars and summary statistics for an A-share stock or ETF."""
         return toolbox.execute("get_market_snapshot", {"symbol": symbol, "days": days}).text
 
     @mcp.tool()
-    def get_financial_metrics(symbol: str, periods: int = 4) -> str:
-        """Get deterministic financial metrics (revenue, net profit, ROE, margins, cashflow, PE/PB)."""
+    def get_financial_metrics(
+        symbol: Annotated[str, Field(description="Canonical symbol like 600519.SH or ETF like 512890.SH")],
+        periods: Annotated[int, Field(ge=1, le=20, description="Number of reporting periods (for stocks)")] = 4,
+    ) -> str:
+        """Get deterministic financial metrics for A-share stocks, or top-10 holdings, industry allocation, and dividend profile for ETFs."""
         return toolbox.execute("get_financial_metrics", {"symbol": symbol, "periods": periods}).text
 
     @mcp.tool()
-    def search_announcements(symbol: str, query: str, top_k: int = 5) -> str:
-        """Search ingested company announcements via hybrid RAG and return excerpts with citations."""
+    def search_announcements(
+        symbol: Annotated[str, Field(description="Canonical symbol like 600519.SH or 512890.SH")],
+        query: Annotated[str, Field(description="Semantic or keyword query for announcements and symbol news")],
+        top_k: Annotated[int, Field(ge=1, le=20, description="Number of distinct parent contexts")] = 5,
+        start_date: Annotated[str | None, Field(description="Optional inclusive start date YYYY-MM-DD (omit for latest announcements; pass historical dates like 2019-01-01 when user asks about older filings)")] = None,
+        end_date: Annotated[str | None, Field(description="Optional inclusive end date YYYY-MM-DD")] = None,
+    ) -> str:
+        """Search official disclosures and recent symbol news via hybrid RAG with optional historical date range."""
         return toolbox.execute(
             "search_announcements",
-            {"symbol": symbol, "query": query, "top_k": top_k},
+            {
+                "symbol": symbol,
+                "query": query,
+                "top_k": top_k,
+                "start_date": start_date,
+                "end_date": end_date,
+            },
         ).text
 
     @mcp.tool()
-    def get_watchlist_brief(trade_date: str | None = None) -> str:
+    def get_watchlist_brief(
+        trade_date: Annotated[str | None, Field(description="Optional YYYY-MM-DD trade date")] = None,
+    ) -> str:
         """Get the EOD watchlist anomaly attribution brief for the latest or specified trade date."""
         return toolbox.execute("get_watchlist_brief", {"trade_date": trade_date}).text
+
+    @mcp.tool()
+    def get_market_news(
+        query: Annotated[str | None, Field(description="Optional keyword filter such as 红利, 银行, 降息, AI")] = None,
+        limit: Annotated[int, Field(ge=1, le=25, description="Maximum number of wire headlines")] = 10,
+    ) -> str:
+        """Get latest authoritative 7x24 Chinese financial market wire news (Cailianpress / Eastmoney) for macro and sector context."""
+        return toolbox.execute("get_market_news", {"query": query, "limit": limit}).text
 
     return mcp

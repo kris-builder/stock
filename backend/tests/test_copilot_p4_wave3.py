@@ -5,6 +5,7 @@ import json
 import os
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Event
 from uuid import uuid4
 
 import psycopg
@@ -92,6 +93,9 @@ def _make_service(
     *,
     chat_llm=None,
     tool_policy_hook=None,
+    etf_source=None,
+    announcement_source=None,
+    news_source=None,
 ):
     redis_url = os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/13"
     lock_url = os.getenv("REDIS_LOCK_URL") or "redis://127.0.0.1:6380/13"
@@ -103,6 +107,9 @@ def _make_service(
         financial_source=StubFinancialSource(),
         chat_llm=chat_llm,
         tool_policy_hook=tool_policy_hook,
+        etf_source=etf_source,
+        announcement_source=announcement_source,
+        news_source=news_source,
     )
     assert service.cache_redis.ping() and service.lock_redis.ping()
     service.cache_redis.flushdb()
@@ -169,6 +176,7 @@ def test_truncate_middle_utf8_preserves_head_tail_and_byte_budget():
     assert truncated.startswith("HEAD_MARKER_")
     assert truncated.endswith("_TAIL_MARKER")
     assert f"original {len(long_text.encode('utf-8'))} bytes" in truncated
+    assert "tokens," in truncated and "lines;" in truncated and "refine your query" in truncated
     assert truncated.encode("utf-8").decode("utf-8") == truncated
 
 
@@ -198,6 +206,7 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "get_financial_metrics",
         "search_announcements",
         "get_watchlist_brief",
+        "get_market_news",
     }
 
     async def _call_all():
@@ -342,7 +351,8 @@ def test_streaming_compliance_guardrail_blocks_split_red_lines_without_leak(tmp_
     for forbidden in ("必涨", "目标价", "满仓", "抄底"):
         assert forbidden not in joined_emitted
 
-    # End-to-end SSE test with stub LLM emitting split forbidden chunks
+    # End-to-end SSE test with opt-in regex output guardrail enabled
+    monkeypatch.setenv("COPILOT_ENABLE_REGEX_OUTPUT_GUARD", "1")
     class ViolatingStubLLM:
         def chat(self, messages, tools):
             return {
@@ -500,3 +510,354 @@ def test_e2e_sse_chat_stream_order_citations_and_no_evidence(stack):
     no_ev_tokens = "".join(data["delta"] for ev, data in no_ev_events if ev == "token")
     assert no_ev_done["evidence_count"] == 0
     assert "暂未查到" in no_ev_tokens
+
+
+def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path, database_url, monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
+
+    # 1. DeerFlow loop_detection_middleware: 2nd identical call warns, 3rd hard-stops into tool-free wrap-up
+    class LoopingStubLLM:
+        def __init__(self):
+            self.calls = 0
+            self.saw_warning = False
+            self.wrap_up_tools = None
+
+        def chat(self, messages, tools):
+            self.calls += 1
+            if any("重复调用" in str(m.get("content", "")) for m in messages):
+                self.saw_warning = True
+            if not tools:
+                self.wrap_up_tools = tools
+                return {"content": "已停止重复查询，基于已有数据完成总结。", "tool_calls": []}
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"id": f"loop_{self.calls}", "name": "search_symbol", "arguments": {"query": "600519", "limit": 5}},
+                ],
+            }
+
+    loop_llm = LoopingStubLLM()
+    svc_loop = _make_service(database_url, chat_llm=loop_llm)
+    try:
+        with TestClient(create_app(tmp_path, copilot=svc_loop)) as client:
+            resp = client.post(PREFIX + "/chat/stream", json={"message": "查询茅台", "symbol": "600519.SH"})
+            assert resp.status_code == 200
+            events = _parse_sse(resp.text)
+            tool_ends = [data for ev, data in events if ev == "tool_end"]
+            tokens = "".join(data["delta"] for ev, data in events if ev == "token")
+            assert [t["status"] for t in tool_ends] == ["ok", "ok", "blocked"]
+            assert loop_llm.saw_warning is True
+            assert loop_llm.wrap_up_tools == []
+            assert loop_llm.calls == 4  # 3 tool attempts + 1 tool-free graceful wrap-up
+            assert "已停止重复查询" in tokens
+    finally:
+        svc_loop.cache_redis.flushdb()
+        svc_loop.lock_redis.flushdb()
+        svc_loop.close()
+
+    # 2. LangGraph RetryPolicy retries transient ConnectError AND HTTP 429, but fails fast on HTTP 401
+    class Flaky429LLM:
+        def __init__(self):
+            self.attempts = 0
+
+        def chat(self, messages, tools):
+            self.attempts += 1
+            if self.attempts == 1:
+                req = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+                resp = httpx.Response(429, request=req)
+                raise httpx.HTTPStatusError("rate limited", request=req, response=resp)
+            return {"content": "遇到429限流后已自动重试并完成客观回答。", "tool_calls": []}
+
+    flaky_llm = Flaky429LLM()
+    svc_retry = _make_service(database_url, chat_llm=flaky_llm)
+    try:
+        with TestClient(create_app(tmp_path, copilot=svc_retry)) as client:
+            resp = client.post(PREFIX + "/chat/stream", json={"message": "测试重试", "symbol": "600519.SH"})
+            assert resp.status_code == 200
+            events = _parse_sse(resp.text)
+            tokens = "".join(data["delta"] for ev, data in events if ev == "token")
+            assert flaky_llm.attempts == 2
+            assert "429限流后已自动重试" in tokens
+    finally:
+        svc_retry.cache_redis.flushdb()
+        svc_retry.lock_redis.flushdb()
+        svc_retry.close()
+
+    class Auth401LLM:
+        def __init__(self):
+            self.attempts = 0
+
+        def chat(self, messages, tools):
+            self.attempts += 1
+            req = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+            resp = httpx.Response(401, request=req)
+            raise httpx.HTTPStatusError("unauthorized", request=req, response=resp)
+
+    auth_llm = Auth401LLM()
+    svc_auth = _make_service(database_url, chat_llm=auth_llm)
+    try:
+        with TestClient(create_app(tmp_path, copilot=svc_auth)) as client:
+            resp = client.post(PREFIX + "/chat/stream", json={"message": "测试401不重试", "symbol": "600519.SH"})
+            assert resp.status_code == 200
+            assert auth_llm.attempts == 1  # Non-retryable 401 fails fast without burning retries
+    finally:
+        svc_auth.cache_redis.flushdb()
+        svc_auth.lock_redis.flushdb()
+        svc_auth.close()
+
+
+def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_path, database_url, monkeypatch):
+    import httpx
+    from backend.copilot.agent import _DeepSeekChatClient
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("COPILOT_MAX_STEPS", "2")
+    monkeypatch.setenv("COPILOT_MAX_TOOL_CALLS", "10")
+
+    # 1. Single source of truth: agent tool schemas must match FastMCP list_tools() 1-to-1
+    svc_schema = _make_service(database_url)
+    try:
+        assert svc_schema.agent.max_steps == 2
+        assert svc_schema.agent.max_calls_per_turn == 10
+        mcp_tools = asyncio.run(create_mcp_server(svc_schema).list_tools())
+        exported = svc_schema.toolbox.openai_tool_schemas()
+        assert [t["function"]["name"] for t in exported] == [t.name for t in mcp_tools]
+        assert {t["function"]["name"]: t["function"]["parameters"] for t in exported} == {
+            t.name: t.inputSchema for t in mcp_tools
+        }
+    finally:
+        svc_schema.close()
+
+    # 2. True live streaming via LangGraph get_stream_writer:
+    # Chunk 2 is blocked on an Event until AFTER the caller receives the first SSE token frame.
+    # A fake post-hoc slicer would deadlock/timeout here; only true live streaming passes.
+    chunk2_gate = Event()
+    stream_finished = False
+    token_seen_before_finish = False
+
+    class LiveStreamingLLM:
+        def chat_stream(self, messages, tools):
+            nonlocal stream_finished
+            yield {"type": "delta", "delta": "贵州茅台最新公开财务指标显示营收保持稳健增长，现金流表现良好，"}
+            assert chunk2_gate.wait(timeout=5), "First token was not streamed live before chunk 2!"
+            yield {"type": "delta", "delta": "整体经营质量维持高位。"}
+            stream_finished = True
+            yield {
+                "type": "done",
+                "content": "贵州茅台最新公开财务指标显示营收保持稳健增长，现金流表现良好，整体经营质量维持高位。",
+                "tool_calls": [],
+            }
+
+    svc_stream = _make_service(database_url, chat_llm=LiveStreamingLLM())
+    try:
+        for frame in svc_stream.agent.stream_chat("看看茅台", symbol="600519.SH"):
+            if frame.startswith("event: token\n") and not stream_finished:
+                token_seen_before_finish = True
+                chunk2_gate.set()
+        assert stream_finished is True
+        assert token_seen_before_finish is True
+    finally:
+        chunk2_gate.set()
+        svc_stream.cache_redis.flushdb()
+        svc_stream.lock_redis.flushdb()
+        svc_stream.close()
+
+    # 3. Graceful wrap-up when hitting COPILOT_MAX_STEPS=2: model gets a final tools=[] pass
+    class StepLimitLLM:
+        def __init__(self):
+            self.calls = []
+
+        def chat(self, messages, tools):
+            step_idx = len(self.calls)
+            self.calls.append({"tools_len": len(tools), "last_msg": messages[-1]["content"]})
+            if step_idx == 0:
+                return {
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "name": "search_symbol", "arguments": {"query": "600519", "limit": 3}}],
+                }
+            if step_idx == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [{"id": "c2", "name": "search_symbol", "arguments": {"query": "300750", "limit": 3}}],
+                }
+            assert tools == []
+            return {"content": "已达查询步数上限，综合两家公司检索结果完成优雅总结。", "tool_calls": []}
+
+    step_llm = StepLimitLLM()
+    svc_wrap = _make_service(database_url, chat_llm=step_llm)
+    try:
+        with TestClient(create_app(tmp_path, copilot=svc_wrap)) as client:
+            resp = client.post(PREFIX + "/chat/stream", json={"message": "对比600519和300750"})
+            assert resp.status_code == 200
+            events = _parse_sse(resp.text)
+            tokens = "".join(data["delta"] for ev, data in events if ev == "token")
+            assert len(step_llm.calls) == 3
+            assert step_llm.calls[0]["tools_len"] == 6
+            assert step_llm.calls[1]["tools_len"] == 6
+            assert step_llm.calls[2]["tools_len"] == 0
+            assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
+            assert "优雅总结" in tokens
+    finally:
+        svc_wrap.cache_redis.flushdb()
+        svc_wrap.lock_redis.flushdb()
+        svc_wrap.close()
+
+    # 4. _DeepSeekChatClient.chat_stream uses official openai.OpenAI SDK + omits empty tools=[]
+    captured_payloads = []
+    sse_body = (
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"第一段"},"finish_reason":null}]}\n\n'
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"第二段"},"finish_reason":null}]}\n\n'
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        'data: [DONE]\n\n'
+    ).encode("utf-8")
+
+    def mock_handler(request):
+        captured_payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=sse_body, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://deepseek.test")
+    mock_http = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    try:
+        ds_client = _DeepSeekChatClient(http_client=mock_http)
+        streamed = list(ds_client.chat_stream([{"role": "user", "content": "hi"}], []))
+    finally:
+        mock_http.close()
+    assert [e["type"] for e in streamed] == ["delta", "delta", "done"]
+    assert streamed[-1]["content"] == "第一段第二段"
+    assert captured_payloads[0]["stream"] is True
+    assert "tools" not in captured_payloads[0]
+
+
+def test_etf_penetration_auto_announcement_sync_and_market_news_tool(database_url):
+    from backend.copilot.market_intel import AnnouncementSyncItem
+
+    etf_calls: list[str] = []
+    ann_calls: list[tuple[str, str, str | None, str | None]] = []
+    news_calls: list[int] = []
+    embed_batches: list[int] = []
+
+    class BatchCountingEmbeddings:
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            embed_batches.append(len(texts))
+            return [[0.01] * 1024 for _ in texts]
+
+    class FakeEtfSource:
+        def fetch(self, symbol: str):
+            etf_calls.append(symbol)
+            return {
+                "status": "OK",
+                "symbol": symbol,
+                "asset_type": "etf",
+                "holdings_period": "2026年3季度股票投资明细",
+                "industry_as_of": "2026-09-30",
+                "as_of": "2026-09-30",
+                "source": "etf_profile",
+                "computed_by": "deterministic_python",
+                "top_holdings": [
+                    {"code": "600919", "name": "江苏银行", "weight_pct": "2.85", "shares_wan": "100.00", "market_value_wan": "900.00"},
+                ],
+                "industry_allocation": [
+                    {"industry": "金融业", "weight_pct": "36.70", "market_value_wan": "92776.48"},
+                ],
+                "dividends": [{"date": "2026-06-15", "cumulative_dividend": "0.12"}],
+                "source_url": "https://fundf10.eastmoney.com/ccmx_512890.html",
+            }
+
+    class FakeAnnSource:
+        def fetch(self, symbol: str, asset_type: str, limit: int, *, start_date=None, end_date=None):
+            ann_calls.append((symbol, asset_type, start_date, end_date))
+            if start_date == "2019-01-01":
+                return [
+                    AnnouncementSyncItem(
+                        title="华泰柏瑞红利低波ETF2019年年报",
+                        published_at=datetime(2020, 3, 28, 9, 0, tzinfo=timezone.utc),
+                        source_name="东方财富基金公告",
+                        source_url="https://example.test/etf-2019",
+                        content_markdown="# 2019年年度报告\n\n2019年基金运作平稳，历史分红稳健。",
+                    ),
+                ]
+            return [
+                AnnouncementSyncItem(
+                    title="华泰柏瑞红利低波ETF分红公告",
+                    published_at=datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc),
+                    source_name="东方财富基金公告",
+                    source_url="https://example.test/etf-div",
+                    content_markdown="# 华泰柏瑞红利低波ETF分红公告\n\n本次分红方案每10份派发0.25元。",
+                ),
+                AnnouncementSyncItem(
+                    title="华泰柏瑞红利低波ETF2026年三季报",
+                    published_at=datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc),
+                    source_name="东方财富基金公告",
+                    source_url="https://example.test/etf-q3",
+                    content_markdown="# 2026年三季报\n\n三季度末基金规模持续增长。",
+                ),
+            ]
+
+    class FakeNewsSource:
+        def fetch(self, limit: int):
+            news_calls.append(limit)
+            return {
+                "status": "OK",
+                "source": "cailianpress_wire",
+                "as_of": "2026-12-15T23:00:00+08:00",
+                "items": [
+                    {
+                        "title": "高股息红利板块成交放量",
+                        "summary": "财联社电报：银行与公用事业高股息标的获长线资金增配。",
+                        "published_at": "2026-12-15T23:00:00+08:00",
+                        "source_name": "财联社电报",
+                        "source_url": "https://www.cls.cn/telegraph",
+                    },
+                ],
+            }
+
+    svc = _make_service(
+        database_url,
+        etf_source=FakeEtfSource(),
+        announcement_source=FakeAnnSource(),
+        news_source=FakeNewsSource(),
+    )
+    svc.announcements.embeddings = BatchCountingEmbeddings()
+    svc.ready()
+    try:
+        # 1. ETF penetration via get_financial_metrics + Redis cache hit on 2nd call
+        etf_res = svc.toolbox.execute("get_financial_metrics", {"symbol": "512890.SH", "periods": 4})
+        assert etf_res.data["status"] == "OK" and etf_res.data["asset_type"] == "etf"
+        assert etf_res.data["industry_allocation"][0]["industry"] == "金融业"
+        assert etf_res.data["top_holdings"][0]["name"] == "江苏银行"
+        svc.toolbox.execute("get_financial_metrics", {"symbol": "512890.SH", "periods": 4})
+        assert etf_calls == ["512890.SH"]
+
+        # 2. Batch embedding on lazy auto-sync (2 docs -> 1 batch call, NOT 2 serial calls) + cooldown
+        ann_res = svc.toolbox.execute("search_announcements", {"symbol": "512890.SH", "query": "分红方案", "top_k": 5})
+        assert ann_res.data["status"] == "OK"
+        assert "分红公告" in ann_res.data["items"][0]["title"]
+        assert embed_batches[0] == 2  # Both synced announcements embedded in a single batch HTTP call!
+        svc.toolbox.execute("search_announcements", {"symbol": "512890.SH", "query": "分红方案", "top_k": 5})
+        assert len(ann_calls) == 1
+
+        # 3. Historical date-range freedom: LLM can query arbitrary older years (e.g. 2019-2020) on demand
+        hist_res = svc.toolbox.execute(
+            "search_announcements",
+            {"symbol": "512890.SH", "query": "年度报告", "top_k": 5, "start_date": "2019-01-01", "end_date": "2020-12-31"},
+        )
+        assert hist_res.data["status"] == "OK"
+        assert "2019年年报" in hist_res.data["items"][0]["title"]
+        assert ann_calls[-1] == ("512890.SH", "etf", "2019-01-01", "2020-12-31")
+
+        # 4. Cailianpress 7x24 wire tool + Redis cache hit on 2nd call
+        news_res = svc.toolbox.execute("get_market_news", {"query": "红利", "limit": 5})
+        assert news_res.data["status"] == "OK"
+        assert news_res.data["source"] == "cailianpress_wire"
+        assert "高股息" in news_res.data["items"][0]["title"]
+        svc.toolbox.execute("get_market_news", {"query": "红利", "limit": 5})
+        assert len(news_calls) == 1
+    finally:
+        svc.cache_redis.flushdb()
+        svc.lock_redis.flushdb()
+        svc.close()

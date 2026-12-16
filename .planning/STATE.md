@@ -13,7 +13,8 @@
 
 | 维度 | 强制约束（一票否决边界） |
 | --- | --- |
-| 人机共研与求职导向 | 禁止甩手掌柜式连跑：每阶段/Wave 交付后必须暂停，带人类讲透设计、`Pi Agent`/`DeerFlow` 对照及面试考点并获确认，方可继续派工。 |
+| 人机共研与求职导向 | 禁止甩手掌柜式连跑：每阶段/Wave 交付后必须暂停，带人类讲透设计、`Pi Agent`/`DeerFlow` 对照及面试考点并获确认，方可继续派工；小优化与合并/开下一 Wave 严格解耦。 |
+| 选型先扒真实源码（三硬机制） | 凡技术选型或核心算法（双维调研：**通用 Agent 底座** LangGraph/LangChain/LlamaIndex/Dify/Pi/DeerFlow + **金融投研同类标杆** Perplexity Finance/财搭子/支小宝/TradingAgents/FinRobot）：① 写代码前先贴原版源码并区分“照抄 vs 自加”获批再写；② 交付必附「原版源码 vs 咱们实现差异自查表」；③ 必配端到端边界单测。严禁凭印象自造变体或魔数。 |
 | 上下文与交接 | 仅传指针（文件 + 行号）与简短指令；大段审查/返修以无 BOM UTF-8 写入阶段文档；高输出命令重定向至 `logs/`。 |
 | 合规红线（零容忍） | 严禁输出确定性荐股/目标价词句，严禁接入自动代客下单；所有结论必须附来源标题/链接与时间，无证据显式拒答。 |
 | 语言归LLM算术归代码 | 财务同比/环比、ROE、估值分位、仓位集中度、回撤 100% 由 `Pandas/Python` 计算，绝不允许大模型心算；结构化财报走 API，不用字符切片硬读报表。 |
@@ -25,5 +26,6 @@
 
 ## 已知技术债与待决事项
 
-- **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算，公告采用 **Markdown 整表保留分片 (`chunk_index`) + 阿里云百炼 `1024` 维混合 RRF + 云端 `qwen3-rerank` 精排（无 Key/异常降级 RRF）+ Small-to-Big 邻块窗口扩展去重拼接**。
-- **Wave 3 已实现边界（Phase 4）**：`FastMCP` 只读 5 工具（`<= 20KB` 留头留尾截断）与 `ToolCallGuardrail`（`fail_closed=True` + 配对 `tool_call_id` 回执）+ `StreamingComplianceGuardrail`（24 字符留尾窗口 + `replace` 覆写事件）+ `EodBriefService`（`brief:eod:{trade_date}` Redis 缓存与自选/公告写时失效）已接入 `POST /api/copilot/chat/stream` 与 `GET /api/copilot/brief/eod`；无外部 LLM Key 时自动走确定性编排降级路径。
+- **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算；公告采用 **官方 `langchain-text-splitters`（`MarkdownHeaderTextSplitter` + `RecursiveCharacterTextSplitter`）+ 20 行整表保护 + `announcement_parent`/`announcement_chunk` 双层父子块 + 批量 Embedding（每批 10 条）+ 阿里云百炼 `1024` 维混合 RRF + 云端 `qwen3-rerank` + `parent_id` 去重回表**；`search_announcements` 开放 `start_date`/`end_date` 由大模型实时决定查最新或历史公告。
+- **Wave 3 最新边界（Phase 4，本地未提交，PR #20 冻结待验收）**：`FastMCP` 单一真相源 6 只读工具（含 `get_market_news` 财联社 7×24 电报 + ETF 行业/前十大重仓/分红穿透）；`LangGraph` 编排采用官方 `openai.OpenAI` SDK 真流式、`ThreadPoolExecutor` + `as_completed` 并行查工具与 `get_stream_writer()` 实时推送、环境变量可配上限（默认 8 步/16 次）+ `tools=[]` 优雅收尾、`429/5xx` 重试策略；输出合规交回 `SYSTEM_PROMPT` + 显式免责声明（0 延迟流式，正则护栏仅按环境变量可选开启）；前端已接 `react-markdown`/`remark-gfm`、可折叠人话查证步骤并移除底部重复 `facts`。
+- **Phase 5 已定型选型备忘（无宿主机磁盘权限）**：投研笔记/研报走 PG 结构化表（`research_note`）+ 无路径受控工具 `save_research_note`；前端提供 `.md` 研报与 `.csv` 财报表一键导出；超长截断原文走 `redis-cache` 短 TTL 暂存 + `read_cached_output(artifact_id, offset, limit)` 分页回读；多轮状态引入 `LangGraph PostgresSaver` 与 DeerFlow `dangling_tool_call_middleware`。

@@ -1,19 +1,29 @@
 import hashlib
 import json
+import logging
+import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
 from psycopg.types.json import Jsonb
+from redis import Redis
+from redis.exceptions import LockNotOwnedError
 
 from backend.market.models import MarketError
-from .announcement_chunks import chunk_markdown, stitch_chunks
+from .announcement_chunks import chunk_markdown, split_parent_child
+from .catalog import SymbolCatalog
 from .db import CopilotDatabase
 from .embeddings import Embeddings, embed_literals
+from .market_intel import AnnouncementSyncSource, resolve_asset_type
 from .reranker import Reranker, rerank_safely
 from .watchlist import instant
 
+logger = logging.getLogger(__name__)
 CJK = re.compile(r"[\u3400-\u9fff]+")
 INGEST_SCOPE = "personal-copilot:announcement-ingest"
+DEFAULT_ANNOUNCEMENT_SYNC_TTL_SECONDS = 3600
+DEFAULT_ANNOUNCEMENT_SYNC_LIMIT = 15
 
 SEARCH = """
 WITH query AS (
@@ -22,7 +32,7 @@ WITH query AS (
     SELECT a.id, ts_rank_cd(a.fts_tsv, query.terms) +
         CASE WHEN EXISTS (
             SELECT 1 FROM unnest(%(cjk)s::text[]) AS token
-            WHERE strpos(a.title || ' ' || a.content_markdown, token) > 0
+            WHERE strpos(a.title || ' ' || a.section_path || ' ' || a.content_markdown, token) > 0
         ) THEN 1 ELSE 0 END AS relevance, a.published_at
     FROM announcement_chunk a CROSS JOIN query
     WHERE a.symbol = %(symbol)s
@@ -33,7 +43,7 @@ WITH query AS (
       ))
       AND (a.fts_tsv @@ query.terms OR EXISTS (
           SELECT 1 FROM unnest(%(cjk)s::text[]) AS token
-          WHERE strpos(a.title || ' ' || a.content_markdown, token) > 0
+          WHERE strpos(a.title || ' ' || a.section_path || ' ' || a.content_markdown, token) > 0
       ))
     ORDER BY relevance DESC, a.published_at DESC, a.id
     LIMIT %(pool)s
@@ -63,34 +73,158 @@ ORDER BY fused.score DESC, a.published_at DESC, a.id
 LIMIT %(limit)s
 """
 
-
-NEIGHBORS = """
-WITH targets AS (
-    SELECT * FROM unnest(
-        %(symbols)s::text[],
-        %(titles)s::text[],
-        %(source_urls)s::text[],
-        %(published_ats)s::timestamptz[],
-        %(indices)s::int[]
-    ) AS t(symbol, title, source_url, published_at, target_idx)
-)
-SELECT DISTINCT a.symbol, a.title, a.source_url, a.published_at, a.chunk_index, a.content_markdown, a.has_table
-FROM announcement_chunk a
-JOIN targets t
-  ON a.symbol = t.symbol
- AND a.title = t.title
- AND a.source_url = t.source_url
- AND a.published_at = t.published_at
- AND a.chunk_index BETWEEN t.target_idx - 1 AND t.target_idx + 1
-ORDER BY a.symbol, a.title, a.source_url, a.published_at, a.chunk_index
+FETCH_PARENTS = """
+SELECT id, content_markdown, has_table
+FROM announcement_parent
+WHERE id = ANY(%(parent_ids)s::uuid[])
 """
 
 
 class Announcements:
-    def __init__(self, database: CopilotDatabase, embeddings: Embeddings | None, reranker: Reranker | None = None):
+    def __init__(
+        self,
+        database: CopilotDatabase,
+        embeddings: Embeddings | None,
+        reranker: Reranker | None = None,
+        *,
+        sync_source: AnnouncementSyncSource | None = None,
+        cache_redis: Redis | None = None,
+        lock_redis: Redis | None = None,
+        catalog: SymbolCatalog | None = None,
+    ):
         self.database = database
         self.embeddings = embeddings
         self.reranker = reranker
+        self.sync_source = sync_source
+        self.cache_redis = cache_redis
+        self.lock_redis = lock_redis
+        self.catalog = catalog
+
+    def _sync_if_stale(
+        self,
+        symbol: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> None:
+        if self.sync_source is None or self.cache_redis is None or self.lock_redis is None:
+            return
+        start_str = since.date().isoformat() if since is not None else None
+        end_str = (until - timedelta(seconds=1)).date().isoformat() if until is not None else None
+        scope = f"{start_str or ''}:{end_str or ''}" if (start_str or end_str) else "latest"
+        sync_key = f"ann:sync:{symbol}:{scope}"
+        if self.cache_redis.exists(sync_key):
+            return
+        lock = self.lock_redis.lock(f"lock:sync:ann:{symbol}:{scope}", timeout=40, blocking_timeout=20)
+        if not lock.acquire():
+            return
+        try:
+            if self.cache_redis.exists(sync_key):
+                return
+            asset_type = resolve_asset_type(self.catalog, symbol)
+            raw_limit = os.getenv("COPILOT_ANNOUNCEMENT_SYNC_LIMIT", str(DEFAULT_ANNOUNCEMENT_SYNC_LIMIT))
+            try:
+                limit = max(1, min(30, int(raw_limit)))
+            except ValueError:
+                limit = DEFAULT_ANNOUNCEMENT_SYNC_LIMIT
+            raw_ttl = os.getenv("COPILOT_ANNOUNCEMENT_SYNC_TTL_SECONDS", str(DEFAULT_ANNOUNCEMENT_SYNC_TTL_SECONDS))
+            try:
+                ttl = max(60, int(raw_ttl))
+            except ValueError:
+                ttl = DEFAULT_ANNOUNCEMENT_SYNC_TTL_SECONDS
+            try:
+                items = self.sync_source.fetch(
+                    symbol, asset_type, limit, start_date=start_str, end_date=end_str,
+                )
+            except Exception as exc:
+                logger.warning("Announcement auto-sync failed for %s (%s)", symbol, type(exc).__name__)
+                self.cache_redis.set(sync_key, "retry", ex=120)
+                return
+            if items:
+                self.ingest_batch(symbol, items)
+            self.cache_redis.set(sync_key, "1", ex=ttl if items else 300)
+        finally:
+            try:
+                lock.release()
+            except LockNotOwnedError:
+                pass
+
+    def ingest_batch(self, symbol: str, items: list) -> int:
+        """Batch-embed and ingest multiple synced announcements in minimal HTTP round-trips."""
+        prepared: list[tuple[Any, list, list[str]]] = []
+        all_embed_inputs: list[str] = []
+        for item in items:
+            parent_groups = split_parent_child(item.content_markdown)
+            flat_children = [child for group in parent_groups for child in group.children]
+            if not flat_children:
+                continue
+            embed_inputs = [
+                f"{item.title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{item.title}\n{child.markdown}"
+                for child in flat_children
+            ]
+            prepared.append((item, parent_groups, embed_inputs))
+            all_embed_inputs.extend(embed_inputs)
+
+        if not prepared:
+            return 0
+
+        # Batch embedding calls (10 texts per HTTP request to match DashScope text-embedding-v3 batch limit).
+        all_vectors: list[str | None] = []
+        batch_size = 10
+        for offset in range(0, len(all_embed_inputs), batch_size):
+            all_vectors.extend(embed_literals(self.embeddings, all_embed_inputs[offset : offset + batch_size]))
+
+        total_chunks = 0
+        vec_offset = 0
+        with self.database.connect() as conn:
+            for item, parent_groups, embed_inputs in prepared:
+                doc_vectors = all_vectors[vec_offset : vec_offset + len(embed_inputs)]
+                vec_offset += len(embed_inputs)
+                document = (symbol, item.title, item.source_url, item.published_at)
+                identity = json.dumps([symbol, item.title, item.source_url, instant(item.published_at)], ensure_ascii=False)
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("copilot:announcement:" + identity,))
+                saved_vectors = {}
+                if any(v is None for v in doc_vectors):
+                    saved_vectors = {
+                        row["content_markdown"]: row["vector"] for row in conn.execute("""
+                            SELECT content_markdown, embedding::text AS vector FROM announcement_chunk
+                            WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                              AND embedding IS NOT NULL
+                        """, document)
+                    }
+                conn.execute("""
+                    DELETE FROM announcement_chunk
+                    WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                """, document)
+                conn.execute("""
+                    DELETE FROM announcement_parent
+                    WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                """, document)
+                child_rows = []
+                vec_cursor = 0
+                for parent_idx, group in enumerate(parent_groups):
+                    parent_row = conn.execute("""
+                        INSERT INTO announcement_parent
+                            (symbol, title, source_url, published_at, source_name, parent_index, section_path, content_markdown, has_table)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id
+                    """, (*document, item.source_name, parent_idx, group.parent.section_path, group.parent.markdown, group.parent.has_table)).fetchone()
+                    parent_id = parent_row["id"]
+                    for child in group.children:
+                        vector = doc_vectors[vec_cursor]
+                        child_rows.append((
+                            *document, item.source_name, vec_cursor, parent_id, child.section_path,
+                            child.markdown, child.has_table, vector or saved_vectors.get(child.markdown),
+                        ))
+                        vec_cursor += 1
+                with conn.cursor() as cursor:
+                    cursor.executemany("""
+                        INSERT INTO announcement_chunk
+                            (symbol, title, source_url, published_at, source_name, chunk_index, parent_id, section_path, content_markdown, has_table, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                    """, child_rows)
+                total_chunks += len(child_rows)
+        return total_chunks
 
     def ingest(
         self, symbol: str, title: str, published_at: datetime, source_name: str, source_url: str,
@@ -105,9 +239,18 @@ class Announcements:
             if receipt is not None:
                 return receipt
 
-        chunks = chunk_markdown(content_markdown)
-        vectors = embed_literals(self.embeddings, [title + "\n" + chunk.markdown for chunk in chunks])
-        result = {"status": "OK", "symbol": symbol, "chunks_ingested": len(chunks)}
+        # Mirror LangChain ParentDocumentRetriever._split_docs_for_adding:
+        # split into broad parent docs (stored in announcement_parent) and focused child chunks
+        # (embedded and indexed in announcement_chunk with parent_id FK).
+        parent_groups = split_parent_child(content_markdown)
+        flat_children = [child for group in parent_groups for child in group.children]
+        embed_inputs = [
+            f"{title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{title}\n{child.markdown}"
+            for child in flat_children
+        ]
+        vectors = embed_literals(self.embeddings, embed_inputs)
+        result = {"status": "OK", "symbol": symbol, "chunks_ingested": len(flat_children)}
+
         with self.database.connect() as conn:
             if key is not None:
                 new_receipt = conn.execute("""
@@ -119,7 +262,7 @@ class Announcements:
                     return self._receipt(conn, key, fingerprint)
 
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("copilot:announcement:" + identity,))
-            # Keep usable vectors for unchanged chunks when the embedding gateway is temporarily unavailable.
+            # Keep usable vectors for unchanged child chunks when the embedding gateway is unavailable.
             saved_vectors = {}
             if any(vector is None for vector in vectors):
                 saved_vectors = {
@@ -133,15 +276,35 @@ class Announcements:
                 DELETE FROM announcement_chunk
                 WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
             """, document)
+            conn.execute("""
+                DELETE FROM announcement_parent
+                WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+            """, document)
+
+            child_rows = []
+            vec_cursor = 0
+            for parent_idx, group in enumerate(parent_groups):
+                parent_row = conn.execute("""
+                    INSERT INTO announcement_parent
+                        (symbol, title, source_url, published_at, source_name, parent_index, section_path, content_markdown, has_table)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                """, (*document, source_name, parent_idx, group.parent.section_path, group.parent.markdown, group.parent.has_table)).fetchone()
+                parent_id = parent_row["id"]
+                for child in group.children:
+                    vector = vectors[vec_cursor]
+                    child_rows.append((
+                        *document, source_name, vec_cursor, parent_id, child.section_path,
+                        child.markdown, child.has_table, vector or saved_vectors.get(child.markdown),
+                    ))
+                    vec_cursor += 1
+
             with conn.cursor() as cursor:
                 cursor.executemany("""
                     INSERT INTO announcement_chunk
-                        (symbol, title, source_url, published_at, source_name, chunk_index, content_markdown, has_table, embedding)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
-                """, [
-                    (*document, source_name, idx, chunk.markdown, chunk.has_table, vector or saved_vectors.get(chunk.markdown))
-                    for idx, (chunk, vector) in enumerate(zip(chunks, vectors))
-                ])
+                        (symbol, title, source_url, published_at, source_name, chunk_index, parent_id, section_path, content_markdown, has_table, embedding)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                """, child_rows)
         return result
 
     @staticmethod
@@ -160,8 +323,11 @@ class Announcements:
         self, symbol: str, query: str, top_k: int, *, since: datetime | None = None,
         until: datetime | None = None, title_terms: tuple[str, ...] = (),
     ) -> dict:
+        self._sync_if_stale(symbol, since=since, until=until)
         vector, = embed_literals(self.embeddings, [query])
-        candidate_limit = max(top_k * 4, 20) if self.reranker is not None else top_k
+        # Fetch enough child candidates so deduplicating sibling children by parent_id
+        # can still return up to top_k distinct parent contexts.
+        candidate_limit = max(top_k * 4, 20)
         with self.database.connect() as conn:
             rows = conn.execute(SEARCH, {
                 "symbol": symbol, "query": query, "cjk": CJK.findall(query), "vector": vector,
@@ -171,34 +337,42 @@ class Announcements:
 
         reranked = False
         if self.reranker is not None and len(rows) > 1:
-            documents = [f"{row['title']}\n{row['content_markdown']}" for row in rows]
-            rerank_results = rerank_safely(self.reranker, query, documents, top_k)
+            documents = [
+                f"{row['title']}\n{row['section_path']}\n{row['content_markdown']}"
+                if row.get("section_path")
+                else f"{row['title']}\n{row['content_markdown']}"
+                for row in rows
+            ]
+            rerank_results = rerank_safely(self.reranker, query, documents, len(rows))
             if rerank_results is not None:
-                selected = [(rows[idx], score) for idx, score in rerank_results]
+                ranked_children = [(rows[idx], score) for idx, score in rerank_results]
                 reranked = True
             else:
-                selected = [(row, float(row["score"])) for row in rows[:top_k]]
+                ranked_children = [(row, float(row["score"])) for row in rows]
         else:
-            selected = [(row, float(row["score"])) for row in rows[:top_k]]
+            ranked_children = [(row, float(row["score"])) for row in rows]
 
-        indexed_rows = [row for row, _ in selected if row.get("chunk_index") is not None]
-        neighbors_by_doc: dict[tuple, dict[int, tuple[str, bool]]] = {}
-        if indexed_rows:
+        # Mirror LangChain MultiVectorRetriever._get_relevant_documents:
+        # deduplicate child hits by parent_id in ranked order, then batch-fetch parent docs (mget).
+        seen_parents: set = set()
+        selected: list[tuple[dict, float]] = []
+        parent_ids: list = []
+        for row, score in ranked_children:
+            pid = row.get("parent_id")
+            if pid is not None:
+                if pid in seen_parents:
+                    continue
+                seen_parents.add(pid)
+                parent_ids.append(pid)
+            selected.append((row, score))
+            if len(selected) >= top_k:
+                break
+
+        parents_by_id: dict = {}
+        if parent_ids:
             with self.database.connect() as conn:
-                neighbor_rows = conn.execute(NEIGHBORS, {
-                    "symbols": [row["symbol"] for row in indexed_rows],
-                    "titles": [row["title"] for row in indexed_rows],
-                    "source_urls": [row["source_url"] for row in indexed_rows],
-                    "published_ats": [row["published_at"] for row in indexed_rows],
-                    "indices": [row["chunk_index"] for row in indexed_rows],
-                }).fetchall()
-            for nrow in neighbor_rows:
-                n_md = nrow["content_markdown"]
-                n_table = nrow["has_table"]
-                if n_table is None:
-                    n_table = any(chunk.has_table for chunk in chunk_markdown(n_md))
-                doc_key = (nrow["symbol"], nrow["title"], nrow["source_url"], nrow["published_at"])
-                neighbors_by_doc.setdefault(doc_key, {})[nrow["chunk_index"]] = (n_md, n_table)
+                for prow in conn.execute(FETCH_PARENTS, {"parent_ids": parent_ids}).fetchall():
+                    parents_by_id[prow["id"]] = prow
 
         items = []
         for row, score in selected:
@@ -206,21 +380,12 @@ class Announcements:
             has_table = row["has_table"]
             if has_table is None:
                 has_table = any(chunk.has_table for chunk in chunk_markdown(markdown))
-            chunk_idx = row.get("chunk_index")
-            if chunk_idx is not None:
-                doc_key = (row["symbol"], row["title"], row["source_url"], row["published_at"])
-                doc_neighbors = neighbors_by_doc.get(doc_key, {})
-                parts = [
-                    doc_neighbors[n_idx]
-                    for n_idx in (chunk_idx - 1, chunk_idx, chunk_idx + 1)
-                    if n_idx in doc_neighbors
-                ]
-                context_excerpt = stitch_chunks(parts) if parts else markdown
-            else:
-                context_excerpt = markdown
+            pid = row.get("parent_id")
+            parent_row = parents_by_id.get(pid) if pid is not None else None
+            context_excerpt = parent_row["content_markdown"] if parent_row is not None else markdown
             items.append({
                 "chunk_id": str(row["id"]),
-                "chunk_index": chunk_idx,
+                "chunk_index": row.get("chunk_index"),
                 "title": row["title"],
                 "published_at": instant(row["published_at"]),
                 "source_name": row["source_name"],

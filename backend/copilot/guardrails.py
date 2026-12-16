@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -18,6 +20,7 @@ ALLOWED_TOOLS = frozenset({
     "get_financial_metrics",
     "search_announcements",
     "get_watchlist_brief",
+    "get_market_news",
 })
 
 RED_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -29,8 +32,14 @@ RED_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+def _is_utf8_boundary(raw: bytes, index: int) -> bool:
+    """Mirror Pi output-limit.ts: UTF-8 continuation bytes (10xxxxxx) are not character starts."""
+    return index >= len(raw) or (raw[index] & 0xC0) != 0x80
+
+
 def truncate_middle_utf8(text: str, max_bytes: int = 20_480) -> str:
-    """Pi-style output-limit: keep head and tail within max_bytes on valid UTF-8 boundaries."""
+    """Mirror Pi packages/mcp/src/output-limit.ts truncateMiddle with exact UTF-8 byte boundaries,
+    original token count, and total output line count."""
     if max_bytes <= 0:
         return ""
     raw = text.encode("utf-8")
@@ -38,25 +47,38 @@ def truncate_middle_utf8(text: str, max_bytes: int = 20_480) -> str:
     if total <= max_bytes:
         return text
 
-    worst_marker = f"\n\n... [truncated {total} bytes; original {total} bytes] ...\n\n"
+    total_tokens = math.ceil(total / 4)
+    total_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
+    worst_marker = (
+        f"\n\n…{len(text)} chars truncated "
+        f"(original {total} bytes, ~{total_tokens} tokens, {total_lines} lines; "
+        f"refine your query to inspect omitted middle sections)…\n\n"
+    )
     worst_marker_bytes = len(worst_marker.encode("utf-8"))
     if max_bytes <= worst_marker_bytes:
-        return raw[:max_bytes].decode("utf-8", errors="ignore")
+        cut = max_bytes
+        while cut > 0 and not _is_utf8_boundary(raw, cut):
+            cut -= 1
+        return raw[:cut].decode("utf-8")
 
     budget = max_bytes - worst_marker_bytes
-    head_budget = int(budget * 0.45)
-    tail_budget = int(budget * 0.45)
+    head_end = budget // 2
+    while head_end > 0 and not _is_utf8_boundary(raw, head_end):
+        head_end -= 1
 
-    head_str = raw[:head_budget].decode("utf-8", errors="ignore") if head_budget > 0 else ""
-    tail_str = raw[total - tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
+    tail_start = total - (budget - budget // 2)
+    while tail_start < total and not _is_utf8_boundary(raw, tail_start):
+        tail_start += 1
 
-    omitted = max(0, total - len(head_str.encode("utf-8")) - len(tail_str.encode("utf-8")))
-    marker = f"\n\n... [truncated {omitted} bytes; original {total} bytes] ...\n\n"
-    result = f"{head_str}{marker}{tail_str}"
-
-    if len(result.encode("utf-8")) > max_bytes:
-        result = result.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-    return result
+    head_str = raw[:head_end].decode("utf-8")
+    tail_str = raw[tail_start:].decode("utf-8")
+    removed_chars = len(raw[head_end:tail_start].decode("utf-8")) if tail_start > head_end else 0
+    marker = (
+        f"\n\n…{removed_chars} chars truncated "
+        f"(original {total} bytes, ~{total_tokens} tokens, {total_lines} lines; "
+        f"refine your query to inspect omitted middle sections)…\n\n"
+    )
+    return f"{head_str}{marker}{tail_str}"
 
 
 @dataclass(frozen=True)
@@ -100,6 +122,21 @@ def _validate_symbol(value: Any) -> str:
         raise ValueError(str(exc)) from exc
 
 
+def _validate_optional_iso_date(value: Any, field: str) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be YYYY-MM-DD")
+    cleaned = value.strip()
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{field} must be YYYY-MM-DD") from exc
+    if len(cleaned) != 10 or parsed.isoformat() != cleaned:
+        raise ValueError(f"{field} must be YYYY-MM-DD")
+    return cleaned
+
+
 def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise ValueError("tool arguments must be a JSON object")
@@ -120,46 +157,72 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             "periods": _validate_int_range(args.get("periods"), "periods", 4, 1, 20),
         }
     if tool_name == "search_announcements":
+        start_date = _validate_optional_iso_date(args.get("start_date"), "start_date")
+        end_date = _validate_optional_iso_date(args.get("end_date"), "end_date")
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("start_date must be <= end_date")
         return {
             "symbol": _validate_symbol(args.get("symbol")),
             "query": _validate_non_empty_str(args.get("query"), "query", 120),
             "top_k": _validate_int_range(args.get("top_k"), "top_k", 5, 1, 20),
+            "start_date": start_date,
+            "end_date": end_date,
         }
     if tool_name == "get_watchlist_brief":
-        raw_date = args.get("trade_date")
-        if raw_date is None:
-            return {"trade_date": None}
-        if not isinstance(raw_date, str):
-            raise ValueError("trade_date must be YYYY-MM-DD")
-        cleaned = raw_date.strip()
-        try:
-            parsed = date.fromisoformat(cleaned)
-        except ValueError as exc:
-            raise ValueError("trade_date must be YYYY-MM-DD") from exc
-        if len(cleaned) != 10 or parsed.isoformat() != cleaned:
-            raise ValueError("trade_date must be YYYY-MM-DD")
-        return {"trade_date": cleaned}
+        return {"trade_date": _validate_optional_iso_date(args.get("trade_date"), "trade_date")}
+    if tool_name == "get_market_news":
+        raw_query = args.get("query")
+        query = None if raw_query is None or (isinstance(raw_query, str) and not raw_query.strip()) else _validate_non_empty_str(raw_query, "query", 120)
+        return {
+            "query": query,
+            "limit": _validate_int_range(args.get("limit"), "limit", 10, 1, 25),
+        }
 
     raise ValueError(f"Tool '{tool_name}' is not in the read-only whitelist")
 
 
 class ToolCallGuardrail:
-    """DeerFlow-inspired deterministic pre-tool interceptor with fail-closed policy support."""
+    """DeerFlow-inspired pre-tool interceptor with fail-closed policy and fingerprint loop detection."""
 
     def __init__(
         self,
         *,
-        max_calls_per_turn: int = 8,
+        max_calls_per_turn: int = 16,
         fail_closed: bool = True,
+        loop_warn_threshold: int = 2,
+        loop_hard_limit: int = 3,
         policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
     ):
         self.max_calls_per_turn = max_calls_per_turn
         self.fail_closed = fail_closed
+        self.loop_warn_threshold = max(2, loop_warn_threshold)
+        self.loop_hard_limit = max(self.loop_warn_threshold + 1, loop_hard_limit)
         self.policy_hook = policy_hook
         self._calls = 0
+        self._fingerprints: dict[str, int] = {}
+        self._pending_warning: str | None = None
+        self.loop_hard_stopped = False
+
+    @property
+    def calls_exhausted(self) -> bool:
+        return self._calls >= self.max_calls_per_turn
 
     def reset(self) -> None:
         self._calls = 0
+        self._fingerprints.clear()
+        self._pending_warning = None
+        self.loop_hard_stopped = False
+
+    def consume_loop_warning(self) -> str | None:
+        """Return and clear any queued loop warning (DeerFlow wrap_model_call injection pattern)."""
+        warning = self._pending_warning
+        self._pending_warning = None
+        return warning
+
+    @staticmethod
+    def _call_fingerprint(tool_name: str, args: dict[str, Any]) -> str:
+        canonical = json.dumps({"tool": tool_name, "args": args}, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _blocked_message(tool_call_id: str, tool_name: str, reason: str) -> dict[str, Any]:
@@ -205,6 +268,25 @@ class ToolCallGuardrail:
                 args={},
                 reason=reason,
                 tool_message=self._blocked_message(tool_call_id, tool_name, reason),
+            )
+
+        # Mirror DeerFlow loop_detection_middleware: hash (tool_name, args) to catch repetitive loops.
+        fp = self._call_fingerprint(tool_name, validated)
+        count = self._fingerprints.get(fp, 0) + 1
+        self._fingerprints[fp] = count
+        if count >= self.loop_hard_limit:
+            self.loop_hard_stopped = True
+            reason = f"Repetitive tool loop hard-stopped ({tool_name} repeated {count} times)"
+            return GuardrailDecision(
+                allowed=False,
+                tool_name=tool_name,
+                args=validated,
+                reason=reason,
+                tool_message=self._blocked_message(tool_call_id, tool_name, reason),
+            )
+        if count >= self.loop_warn_threshold:
+            self._pending_warning = (
+                f"你已重复调用了相同参数的 {tool_name}（第 {count} 次）。请勿重复查询，直接基于已有数据完成客观总结。"
             )
 
         if self.policy_hook is not None:

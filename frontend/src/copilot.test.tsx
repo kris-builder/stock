@@ -331,11 +331,20 @@ describe('投研搭子工作台', () => {
       tool_call_id: '21', tool_name: 'get_financial_metrics', status: 'ok', duration_ms: 85,
       source: 'postgresql_cache', as_of: '2026-09-30',
     });
-    expect(host.querySelector('[aria-label="查询来源"]')?.textContent).toContain('历史数据 · 2026-09-30');
-    await emit('token', { delta: '临时文字' });
+    await emit('tool_end', {
+      tool_call_id: '22', tool_name: 'search_announcements', status: 'ok', duration_ms: 42,
+      source: 'postgresql_rag', as_of: '2026-10-26',
+    });
+    expect(host.querySelector('.cp-steps summary')?.textContent).toContain('已核对 2 项公开资料');
+    expect(host.querySelector('[aria-label="查询来源"]')?.textContent).toContain('历史行情 · 2026-09-30');
+    expect(host.querySelector('[aria-label="查询来源"]')?.textContent).toContain('公开公告与资讯 · 2026-10-26');
+    expect(host.textContent).not.toContain('postgresql_rag');
+    expect(host.textContent).not.toContain('postgresql_cache');
+    await emit('token', { delta: '临时**加粗**文字' });
     await emit('token', { delta: '继续流出' });
     const answer = host.querySelector('.cp-answer')!;
-    expect(answer.querySelector('.cp-stream-text')?.textContent).toBe('临时文字继续流出');
+    expect(answer.querySelector('.cp-stream-text strong')?.textContent).toBe('加粗');
+    expect(answer.querySelector('.cp-stream-text')?.textContent).toBe('临时加粗文字继续流出');
     await emit('replace', { reason: 'compliance_guardrail', content: '已切换到有来源的历史事实。' });
     expect(host.querySelector('.cp-answer')).toBe(answer);
     expect(answer.textContent).not.toContain('临时文字');
@@ -345,8 +354,7 @@ describe('投研搭子工作台', () => {
       headline: '财报的客观结论', facts: [{ label: '营收同比', value: '16.91%' }], citations: [citation],
       follow_ups: ['查一下现金流'], disclaimer: RESEARCH_DISCLAIMER,
     });
-    expect(answer.querySelector('h3')?.textContent).toBe('财报的客观结论');
-    expect(answer.textContent).toContain('营收同比：16.91%');
+    expect(answer.querySelector('.cp-facts')).toBeNull();
     expect(answer.textContent).toContain('已切换到有来源的历史事实。');
     expect(answer.textContent).toContain(RESEARCH_DISCLAIMER);
     expect(answer.querySelector('a')?.href).toBe(citation.source_url);
