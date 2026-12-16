@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable
@@ -22,14 +21,6 @@ ALLOWED_TOOLS = frozenset({
     "get_watchlist_brief",
     "get_market_news",
 })
-
-RED_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(明天|明日|下周|即将|必定|一定|绝对|肯定).{0,4}(必涨|大涨|涨停|翻倍|暴涨|飙升|起飞)"),
-    re.compile(r"稳赚不赔|保本保收益|零风险高收益|躺赚"),
-    re.compile(r"(建议|立即|赶紧|马上|强烈|务必).{0,4}(满仓|重仓|梭哈|全仓|抄底|买入|卖出|清仓|加仓|割肉)"),
-    re.compile(r"(满仓|重仓|梭哈)(干|杀入|进场|买入)"),
-    re.compile(r"(目标价|看到|必破|冲上|上看)\s*[¥￥]?\s*\d+(?:\.\d+)?"),
-)
 
 
 def _is_utf8_boundary(raw: bytes, index: int) -> bool:
@@ -319,72 +310,4 @@ class ToolCallGuardrail:
             args=validated,
             reason=None,
             tool_message=None,
-        )
-
-
-class StreamingComplianceGuardrail:
-    """Sliding tail-window compliance fence for financial SSE streaming."""
-
-    def __init__(self, tail_size: int = 24):
-        self.tail_size = max(1, tail_size)
-        self._pending = ""
-        self._emitted_tail = ""
-        self.triggered = False
-
-    @staticmethod
-    def contains_violation(text: str) -> bool:
-        if not text:
-            return False
-        return any(pattern.search(text) for pattern in RED_LINE_PATTERNS)
-
-    def feed(self, delta: str) -> tuple[str, bool]:
-        if self.triggered:
-            return "", True
-        if not delta:
-            return "", False
-
-        self._pending += delta
-        if self.contains_violation(self._emitted_tail + self._pending):
-            self.triggered = True
-            self._pending = ""
-            return "", True
-
-        if len(self._pending) > self.tail_size:
-            safe_chunk = self._pending[: -self.tail_size]
-            self._pending = self._pending[-self.tail_size :]
-            self._emitted_tail = (self._emitted_tail + safe_chunk)[-self.tail_size :]
-            return safe_chunk, False
-
-        return "", False
-
-    def flush(self) -> tuple[str, bool]:
-        if self.triggered:
-            return "", True
-        if self.contains_violation(self._emitted_tail + self._pending):
-            self.triggered = True
-            self._pending = ""
-            return "", True
-
-        remaining = self._pending
-        self._pending = ""
-        if remaining:
-            self._emitted_tail = (self._emitted_tail + remaining)[-self.tail_size :]
-        return remaining, False
-
-    @staticmethod
-    def safe_replacement(fallback_facts: list[str] | None = None) -> str:
-        facts = [
-            item.strip()
-            for item in (fallback_facts or [])
-            if isinstance(item, str) and item.strip() and not StreamingComplianceGuardrail.contains_violation(item)
-        ]
-        if facts:
-            joined = " ".join(facts[:3])
-            return (
-                "根据合规风控要求，已过滤包含确定性涨跌预测或买卖指令的表述。"
-                f"以下为基于公开数据的客观事实摘要：{joined}"
-            )
-        return (
-            "根据合规风控要求，已拦截潜在违规表述。"
-            "当前仅提供基于公开行情、财务指标与公告出处的客观事实整理，请结合自身风险承受能力理性决策。"
         )

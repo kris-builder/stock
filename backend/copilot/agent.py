@@ -19,7 +19,7 @@ from langgraph.types import RetryPolicy
 from backend.market.models import MarketError
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
-from .guardrails import StreamingComplianceGuardrail, ToolCallGuardrail
+from .guardrails import ToolCallGuardrail
 from .mcp_server import CopilotToolbox
 
 logger = logging.getLogger(__name__)
@@ -67,13 +67,6 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         logger.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
         return default
     return max(minimum, parsed)
-
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _is_retryable_llm_error(exc: Exception) -> bool:
@@ -270,7 +263,7 @@ def _chunk_text(text: str, size: int = 18) -> list[str]:
 
 
 class CopilotAgent:
-    """LangGraph-driven single-agent copilot with pre-tool and streaming compliance guardrails."""
+    """LangGraph-driven single-agent copilot with pre-tool guardrails and true SSE streaming."""
 
     def __init__(
         self,
@@ -827,9 +820,6 @@ class CopilotAgent:
         }
         final_state: dict[str, Any] = dict(initial_state)
         reducer_keys = ("messages", "tool_events", "evidence", "citations")
-        use_regex_guard = _env_bool("COPILOT_ENABLE_REGEX_OUTPUT_GUARD", default=False)
-        compliance = StreamingComplianceGuardrail() if use_regex_guard else None
-        compliance_triggered = False
         live_streamed = False
         emitted_tool_events_live = False
 
@@ -851,21 +841,7 @@ class CopilotAgent:
                     delta = payload.get("delta") or ""
                     if delta:
                         live_streamed = True
-                        if compliance is None:
-                            yield _sse_frame("token", {"delta": delta})
-                        elif not compliance_triggered:
-                            safe_chunk, violated = compliance.feed(delta)
-                            if violated:
-                                compliance_triggered = True
-                                yield _sse_frame(
-                                    "replace",
-                                    {
-                                        "reason": "compliance_guardrail",
-                                        "content": compliance.safe_replacement(final_state.get("evidence") or []),
-                                    },
-                                )
-                            elif safe_chunk:
-                                yield _sse_frame("token", {"delta": safe_chunk})
+                        yield _sse_frame("token", {"delta": delta})
                 continue
 
             if not isinstance(payload, dict):
@@ -888,48 +864,13 @@ class CopilotAgent:
             if not chunks:
                 chunks = _chunk_text(final_state.get("draft_text") or "")
             for chunk in chunks:
-                if compliance is None:
-                    yield _sse_frame("token", {"delta": chunk})
-                    continue
-                safe_chunk, violated = compliance.feed(chunk)
-                if violated:
-                    compliance_triggered = True
-                    yield _sse_frame(
-                        "replace",
-                        {
-                            "reason": "compliance_guardrail",
-                            "content": compliance.safe_replacement(evidence),
-                        },
-                    )
-                    break
-                if safe_chunk:
-                    yield _sse_frame("token", {"delta": safe_chunk})
-
-        if compliance is not None and not compliance_triggered:
-            remaining, violated = compliance.flush()
-            if violated:
-                compliance_triggered = True
-                yield _sse_frame(
-                    "replace",
-                    {
-                        "reason": "compliance_guardrail",
-                        "content": compliance.safe_replacement(evidence),
-                    },
-                )
-            elif remaining:
-                yield _sse_frame("token", {"delta": remaining})
+                yield _sse_frame("token", {"delta": chunk})
 
         card = dict(final_state.get("card") or {})
         headline = str(card.get("headline") or "")
-        if compliance is not None and StreamingComplianceGuardrail.contains_violation(headline):
-            compliance_triggered = True
-            headline = "已按合规风控要求过滤敏感预测表述，请参考以下客观事实。"
         sanitized_facts: list[Any] = []
         seen_facts: set[str] = set()
         for fact in card.get("facts") or []:
-            if compliance is not None and isinstance(fact, str) and StreamingComplianceGuardrail.contains_violation(fact):
-                compliance_triggered = True
-                continue
             fact_key = str(fact)
             if fact_key not in seen_facts:
                 seen_facts.add(fact_key)
@@ -950,7 +891,7 @@ class CopilotAgent:
             {
                 "run_id": run_id,
                 "evidence_count": len(evidence),
-                "compliance_triggered": compliance_triggered,
+                "compliance_triggered": False,
                 "duration_ms": duration_ms,
             },
         )
