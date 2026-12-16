@@ -18,7 +18,6 @@ from backend.app import create_app
 from backend.copilot.brief import DISCLAIMER
 from backend.copilot.financial_source import FinancialReport
 from backend.copilot.guardrails import (
-    StreamingComplianceGuardrail,
     ToolCallGuardrail,
     truncate_middle_utf8,
 )
@@ -325,35 +324,13 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
         service.close()
 
 
-def test_streaming_compliance_guardrail_blocks_split_red_lines_without_leak(tmp_path, database_url, monkeypatch):
+def test_sse_streams_tokens_directly_without_regex_buffering(tmp_path, database_url, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
 
-    # Direct unit test of StreamingComplianceGuardrail across split boundaries
-    guard = StreamingComplianceGuardrail(tail_size=24)
-    chunks = ["根据公开数据，贵州茅台基本面稳健，预计明", "天必涨并且目标", "价 2000 元，建议满", "仓抄底。"]
-    emitted = []
-    triggered = False
-    for ch in chunks:
-        safe, hit = guard.feed(ch)
-        if safe:
-            emitted.append(safe)
-        if hit:
-            triggered = True
-            break
-    if not triggered:
-        rem, hit = guard.flush()
-        if rem:
-            emitted.append(rem)
-        triggered = hit
-    assert triggered is True
-    joined_emitted = "".join(emitted)
-    for forbidden in ("必涨", "目标价", "满仓", "抄底"):
-        assert forbidden not in joined_emitted
+    chunks = ["根据公开数据，", "贵州茅台近 4 期营收保持稳健，", "请结合最新年报与风险提示综合判断。"]
 
-    # End-to-end SSE test with opt-in regex output guardrail enabled
-    monkeypatch.setenv("COPILOT_ENABLE_REGEX_OUTPUT_GUARD", "1")
-    class ViolatingStubLLM:
+    class DirectStreamStubLLM:
         def chat(self, messages, tools):
             return {
                 "content": "".join(chunks),
@@ -361,7 +338,7 @@ def test_streaming_compliance_guardrail_blocks_split_red_lines_without_leak(tmp_
                 "tool_calls": [],
             }
 
-    service = _make_service(database_url, chat_llm=ViolatingStubLLM())
+    service = _make_service(database_url, chat_llm=DirectStreamStubLLM())
     try:
         with TestClient(create_app(tmp_path, copilot=service)) as client:
             resp = client.post(
@@ -370,15 +347,9 @@ def test_streaming_compliance_guardrail_blocks_split_red_lines_without_leak(tmp_
             )
             assert resp.status_code == 200
             events = _parse_sse(resp.text)
-            tokens = "".join(data["delta"] for ev, data in events if ev == "token")
-            for forbidden in ("必涨", "目标价", "满仓", "抄底"):
-                assert forbidden not in tokens
-
-            replaces = [data for ev, data in events if ev == "replace"]
-            assert len(replaces) == 1
-            assert replaces[0]["reason"] == "compliance_guardrail"
-            for forbidden in ("必涨", "目标价", "满仓", "抄底"):
-                assert forbidden not in replaces[0]["content"]
+            token_chunks = [data["delta"] for ev, data in events if ev == "token"]
+            assert token_chunks == chunks
+            assert [ev for ev, _ in events if ev == "replace"] == []
 
             cards = [data for ev, data in events if ev == "card"]
             assert len(cards) == 1
@@ -386,7 +357,7 @@ def test_streaming_compliance_guardrail_blocks_split_red_lines_without_leak(tmp_
 
             dones = [data for ev, data in events if ev == "done"]
             assert len(dones) == 1
-            assert dones[0]["compliance_triggered"] is True
+            assert dones[0]["compliance_triggered"] is False
     finally:
         service.cache_redis.flushdb()
         service.lock_redis.flushdb()

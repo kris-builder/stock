@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**收官验收——Lesson 0/1、Wave 1（PR #18，PG16 pgvector + 双 Redis 物理隔离 + 任意 A 股/ETF 自选）、Wave 2（PR #19，财报确定性计算 + 混合 RAG/云端 Rerank/Small-to-Big + 前端大瘦身 2 页工作台）与 Wave 3（PR #20，6 工具只读 MCP + `LangGraph` SSE 事件流 + 确定性/合规护栏 + `GET /api/copilot/brief/eod` 盘后异动简报）均已合入 `main`；当前仅剩实盘数据修复 PR 合入后即可进入 Phase 5。
+- **当前里程碑**：**V2 个人投资搭子 Agent（Phase 4 P0）**收官完成——Lesson 0/1、Wave 1（PR #18）、Wave 2（PR #19）、Wave 3（PR #20）、实盘数据修复（PR #21）及冗余流式正则护栏清理均已合入 `main`；下一步请读 `.planning/phases/05-debate-and-memory/HANDOFF.md` 启动 **Phase 5 Wave 1（Lesson 2 + Agent Runtime 三件套）**。
 - **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
 
 ## 已生效的长期决策与隐性约束
@@ -27,5 +27,5 @@
 ## 已知技术债与待决事项
 
 - **V2 行情、财报与混合 RAG（Phase 4）**：自选/公告入库与幂等回执同事务提交；日线默认 BaoStock 优先、AKShare 回退；财报指标 100% 由 `Decimal` 确定性计算；公告采用 **官方 `langchain-text-splitters`（`MarkdownHeaderTextSplitter` + `RecursiveCharacterTextSplitter`）+ 20 行整表保护 + `announcement_parent`/`announcement_chunk` 双层父子块 + 批量 Embedding（每批 10 条）+ 阿里云百炼 `1024` 维混合 RRF + 云端 `qwen3-rerank` + `parent_id` 去重回表**；`search_announcements` 开放 `start_date`/`end_date` 由大模型实时决定查最新或历史公告。
-- **Wave 3 最新边界（Phase 4，PR #20 已合入 `main`，实测数据缺陷已修复）**：`FastMCP` 单一真相源 6 只读工具——`get_financial_metrics` 开放可选 `year` 参数供模型查询任意年份 ETF 重仓与行业分布（修复 AKShare 行业接口默认 `date='2023'`、脏日期行与 `as_of` 倒挂）；`get_market_news` 电报按时间降序、传 `query` 时走东财财经关键词搜索（Redis 短 TTL 缓存 + 单飞锁）且零命中显式返回 `NO_EVIDENCE`；`search_announcements` 公告与个股/ETF新闻独立配额互不截断。`LangGraph` 编排采用官方 `openai.OpenAI` SDK 真流式、并行查工具与实时推送、默认关闭 24 字输出正则憋字。
-- **Phase 5–6+ 后续规划备忘**：① 无宿主机磁盘权限下投研笔记走 PG `research_note` + 受控工具 `save_research_note`、前端 `.md`/`.csv` 导出、超长截断走 `redis-cache` + `read_cached_output` 分页回读、`LangGraph PostgresSaver` 与 `dangling_tool_call_middleware`；② 完整 Agent 建成后，按 `.planning/ROADMAP.md` 推进四层金融方向模型优化（推理分层路由 → 金融投研 Skill/三表上下文 → `FinS-Pilot` 自动化评测 → SFT+GRPO 轨迹微调实验）。
+- **Wave 3 最新边界（Phase 4，PR #20/#21 已合入 `main`）**：`FastMCP` 单一真相源 6 只读工具——`get_financial_metrics` 开放可选 `year` 参数供模型查询任意年份 ETF 重仓与行业分布；`get_market_news` 电报按时间降序、传 `query` 时走东财财经关键词搜索（Redis 短 TTL 缓存 + 单飞锁）且零命中显式返回 `NO_EVIDENCE`；`search_announcements` 公告与个股/ETF新闻独立配额互不截断。`LangGraph` 编排采用官方 `openai.OpenAI` SDK 真流式、并行查工具与实时推送，已移除冗余的 24 字流式正则护栏（合规交由 `SYSTEM_PROMPT` + 显式免责声明）。
+- **Phase 5–6+ 渐进式规划总览（详见 `.planning/ROADMAP.md`，¥0 免费数据方案）**：① **Phase 5 Wave 1（Runtime 底座）**：`PostgresSaver` 多轮上下文、`dangling_tool_call` 修复、KV-Cache 静态前缀锁 + 块级可恢复掩码、`read_cached_output` 分页回读、`steer`/`followUp` 双队列与 `run_id` 取消/会话互斥；② **Phase 5 Wave 2（资讯供给与 RAG 归位）**：公告目录 SQL 与正文 RAG 彻底解耦、东财短新闻剥离出 PG、三层渐进加载（`L1 index → L3 detail`）、SimHash 18h 去重 + `T1–T4` 权威分级 + 双时态 `as_of`、开源 Docling 离线/按需真长文解析唤醒父子块 RAG（禁 GraphRAG）、补个股单季环比/净现比；③ **Phase 5 Wave 3（记忆/产物/辩论）**：三表记忆与持仓诊断、`research_note` PG 笔记与 `.md`/`.csv` 导出、Sub-Agent 隔离版多空辩论（`max_rounds=2`）；④ **Phase 6 & 6+**：复盘 + 四层容错 + 2C2G 上线，全功能建成后集中做四层金融模型效果升级（推理路由 → 金融 Skill → `FinS-Pilot` 多 Seed 评测 → SFT+GRPO）。
