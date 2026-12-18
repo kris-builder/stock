@@ -1,38 +1,28 @@
-# Phase 5 新对话交接单（HANDOFF）
+# Phase 5 新对话交接单（HANDOFF · R2 Personal Agent 路线）
 
-> 本文件用于开启干净新对话无缝进入 **Phase 5（P1）**。请新对话启动时按顺序读取：`AGENTS.md` → `.planning/STATE.md` → `.planning/ROADMAP.md` → 本文件。
+> 2026-12-18 战略升级定稿：产品定位调整为 **「Personal Agent 为主体 × 专业投研能力为可调用子任务」**（参考 Meta Muse + Hermes + OpenClaw + Letta），采用 **R2 路线**——先完整建成 6 票 Personal Agent 主干，再集中做 Phase 5.5 自用加固与资讯 RAG 纠偏。
 
-## 1. 当前基线与环境真态
+## 1. 当前基线与已锁定架构决策
 
-- **主干基线**：`main` 已包含 Phase 4 全部交付（PR #18 / #19 / #20）、实盘数据缺陷修复（PR #21）以及冗余 24 字流式正则护栏清理 + 新版渐进路线图。
-- **本地服务**：Docker Compose `postgres`（`127.0.0.1:5432`, PG16 pgvector）、`redis`（`127.0.0.1:6379`, `allkeys-lru`）、`redis-lock`（`127.0.0.1:6380`, `noeviction`）；`.env.local` 含 DeepSeek 与阿里云百炼 Key（已 gitignore，严禁打印或入库）。
-- **本地参考源码仓**（已克隆在 `reference/repos/`）：
-  - `reference/repos/pi/packages/agent/src/agent-loop.ts` & `agent.ts`
-  - `reference/repos/deer-flow/backend/docs/summarization.md`、`LOOP_DETECTION.md`、`GUARDRAILS.md` 及 `reference/repos/deer-flow/backend/packages/harness/deerflow/agents/` 中间件实现
+- **当前分支**：`feat/05-01r-chat-entry-runtime`（基于 `main`），已完成 **Ticket 01R** 全部交付（`chat_entry` + `UUIDv7` + 通用 `Handoff v2` 瘦身）并获 `antigravity / gemini-4-hydrogen (medium)` 独立只读审查通过及全量回归 + `515880.SH` 真实 DeepSeek 冒烟全绿，已提 PR 面向 `main`。
+- **下一步**：PR 合入 `main` 后，切新分支启动 **Ticket `02-artifact-and-history-retrieval`**。
+- **核心架构铁律**：
+  1. **P3 单表真相源**：`chat_entry`（`UUIDv7` + `seq` 事务锁 + `request_id` 幂等）+ 无状态 `LangGraph 1.x` 主图；不给日常聊天挂 `PostgresSaver`（跨天审批类长任务独立编译顶层持久化工作流按需启用）。
+  2. **五层记忆与任务分离**：`User Profile`（可编辑自然语言）+ `Core Memory`（精选长期认知）+ `Daily Memory`（先记经历，不急于定长期价值）+ `Goals`（长期委托目标）+ `Chat History`（`chat_entry` 按需检索）；新 Epoch 冻结注入 Profile / Core / 活跃 Goals 索引 / 通用 Handoff v2（普通背景数据，不发第二条 `system`）。
+  3. **确定性盯盘与子 Agent 隔离**：行情监控由 Python 确定性调度程序触发，研究/辩论交由隔离上下文 Sub-Agent，仅回传结构化结论与 `report_id`，禁止子 Agent 直接改写核心用户画像。
 
-## 2. 本阶段已锁定的架构与预算底线
+## 2. Phase 5 · Personal Agent 6 票主干（R2 严格串行：`01R → 02 → 03 → 04 → 05 → 06`）
 
-1. **¥0 免费数据与资讯方案（个人自用 MVP）**：不接付费机构数据终端，不引入 GraphRAG（规避单跳百倍 Token 税）；保留 `BaoStock` + `AKShare` 免费接口 + 巨潮/东财公开披露 + 开源 `IBM Docling`（按需解真实长 PDF）+ 免费全网搜索可选熔断开关。
-2. **工具边界铁律**：参数全权交由大模型决策、Schema 描述清晰、工具如实返回 `as_of` 与 `NO_EVIDENCE`；不在工具层硬编码业务规则，不在 `SYSTEM_PROMPT` 写死机械步骤微操。
-3. **合规边界**：已删除冗余的 24 字流式正则护栏，合规红线由 `SYSTEM_PROMPT` + 显式免责声明承担，保持 0 延迟真流式体验。
-4. **先建完整 Agent，后做金融模型效果升级**：四层金融投资方向模型优化（推理分层路由 → 金融 Skill → `FinS-Pilot` 多 Seed 评测 → `Fin-R1` 路线 SFT+GRPO）已登记至 `.planning/ROADMAP.md` Phase 6+，暂不提前插队。
+全部票据位于 `.planning/phases/05-debate-and-memory/tickets/`：
 
-## 3. 新对话第一步：启动 Lesson 2 + Phase 5 Wave 1（Agent Runtime 三件套）
+1. `01-chat-entry-and-epoch-runtime.md`（**Ticket 01R**，`done`）：主 Agent 上下文基础设施（`chat_entry` `UUIDv7` + 无状态 LangGraph 1.x + 单主窗无限流 + 预算翻页 + 通用 Handoff v2 + DeepSeek 协议保真与 5 指标埋点）。
+2. `02-artifact-and-history-retrieval.md`（`Blocked by: 01R`）：分级外置 `ArtifactStore`（`>20KB` 外置 + `1KB–20KB` `entry_id` 回读）、`read_cached_output`、`search_chat_history`、`read_chat_history`、工具 Token 预算 + 截断/坏 JSON 硬拦截、读侧孤儿双修与预算紧急掩码。
+3. `03-personal-memory-mvp.md`（`Blocked by: 02`）：`User Profile` / `Core Memory` / `Daily Memory`、主 Agent 记忆工具、用户查看/编辑/遗忘、新 Epoch 冻结快照、后台异步 Dreaming 整理与 `Handoff Draft`。
+4. `04-goals-and-background-tasks.md`（`Blocked by: 03`）：`Goals` 长期委托、一次性/定时/事件触发后台任务（幂等/重试/超时熔断/取消查询）、主聊天基础运行控制（`RunRegistry` 停止取消 + `redis-lock` `409` 会话互斥）。
+5. `05-research-subagents-and-debate.md`（`Blocked by: 04`）：单标的深度研究、行业/宏观研究、财报与公告分析、2 轮无状态多空辩论、独立上下文隔离与报告归档。
+6. `06-proactive-service-and-workbench-ui.md`（`Blocked by: 05`）：Python 确定性监控触发、历史观点与新事件关联、L1–L4 主动通知过滤（免打扰/频控/去重）、单主窗 + 记忆/目标/产物前端工作台与真数据全链路冒烟。
 
-> **先讲透源码再动手**：遵循人机共研与 4 行签字卡铁律，先不要写业务代码，按以下顺序推进：
+## 3. 明确延后至 Phase 5.5 的自用加固项（与上方 6 票零重叠）
 
-1. **Lesson 2 源码共研（必先完成）**：对照读取并带人类讲透三份真实源码/机制——
-   - `Pi Agent` `agent-loop.ts` / `agent.ts` 的双层事件循环（`steer` 运行中插话纠偏、`followUp` 排队续问）与 `AbortSignal` 中断取消机制；
-   - `DeerFlow` `summarization` + `dangling_tool_call_middleware`（断流后孤儿 `tool_calls` 自动修补）；
-   - `LangGraph PostgresSaver` 多轮会话持久化 + **KV-Cache 经济学**（静态前缀锁定禁止放动态时间戳、短程 ≤20 轮 Append-Only、长程每 ~10 轮或达水位阈值触发块级可恢复掩码 Block Masking、`redis-cache` + `read_cached_output` 分页回读）。
-2. **锁定 Wave 1 Spec 与 4 行签字卡**：产出 `.planning/phases/05-debate-and-memory/` Spec 与切片票据，明确 `session_id` / `run_id` / `cancel/{run_id}` / 并发互斥 / `steer` & `followUp` API 契约与测试接缝，获人类拍板后再切新分支编码。
-3. **后续 Wave 衔接（均已在 `.planning/ROADMAP.md` 逐项锁死，不漏项）**：
-   - **Wave 2（Lesson 3）**：¥0 免费资讯供给与 RAG 边界重构（公告目录 SQL vs 正文 RAG 解耦、东财新闻剥离出 PG、L1 索引卡 → L3 精读渐进加载、SimHash 18h 去重 + `T1–T4` 权威分级 + 双时态 `as_of`、异步/按需真长文 Docling 唤醒父子块 RAG、补个股单季环比/净现比与五元组溯源）。
-   - **Wave 3（Lesson 4）**：三表记忆（`user_portfolio`/`trade_journal`/`user_profile`）动态注入用户侧 + 确定性仓位诊断、`research_note` PG 表与 `.md`/`.csv` 导出、Sub-Agent 上下文隔离版多空辩论冷静器（`max_rounds=2`）。
-
-## 4. 新对话操作红线提醒
-
-- **先查证再开口**：任何代码、依赖或接口结论必须先读源码或跑命令核实。
-- **4 行签字卡门禁**：动代码前先交 4 行签字卡（对标来源、是否真实现与妥协点、参数可配性、照抄 vs 自加边界）获批再写。
-- **真数据端到端冒烟门禁**：凡改外部数据/RAG/SSE/Runtime/前端，除单测外必须用真实标的（如 `515880` / `600519`）实测并核对日期、条数、耗时与流式中断/多轮恢复行为。
-- **单会话控长度**：聚焦当前单个 Lesson/Wave（约 15–20 轮内），切 Wave 时及时写交接单开新对话。
+- **交互双队列增强**：运行中插话纠偏（`steer`）与排队续问（`follow-up`）。
+- **¥0 资讯供给与 RAG 纠偏**：公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线/ETF 持仓/EOD 快照落 PG。

@@ -6,14 +6,14 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L22
-- 核心表目录：L23–L37
-- Redis 缓存键与并发边界：L38–L44
+- 核心表目录：L23–L38
+- Redis 缓存键与并发边界：L39–L45
 
 ## 通用建表与精度约定
 
 - **数据库引擎**：统一采用 **`PostgreSQL 16`（启用 `vector` 扩展）** 作为主持久化存储，配合两套物理隔离的 **`Redis 7`** 实例存放缓存和锁（历史阶段 `SQLite/DuckDB` 迁移保留在归档记录）。
 - **数值精度与时间**：资金、持仓成本、份额、财务比率统一使用 `NUMERIC(20, 6)`（Python 层映射为 `Decimal`），严禁使用浮点近似累计；时间戳统一存 `TIMESTAMPTZ`（UTC），交易日使用 `DATE`（A 股自然日 `Asia/Shanghai`）。
-- **主键策略**：业务表统一使用 UUIDv7 文本或 `UUID` 主键，禁止暴露连续自增数字 ID。
+- **主键策略**：新增业务表必须使用时间有序的 RFC 9562 **`UUIDv7`**（PostgreSQL 16 统一采用原生 `UUID` 列配合 `copilot_uuidv7()`，禁止在新增表中继续使用无序 `UUIDv4` `gen_random_uuid()` 主键），并严禁暴露连续自增数字 ID；已合入主干的历史迁移表（`001–004`）保持原样不回溯修改。
 
 ## 迁移文件与版本控制
 
@@ -33,6 +33,7 @@
 | `user_profile` | 个人风险偏好、常犯错误标签与动态系统提示词模板 | `PRIMARY KEY(id)` | `rag_memory` |
 | `debate_session` | 多空 2 轮交叉辩论记录、3 大反证假设、模型路由与耗时/Token 审计 | `INDEX(symbol, created_at)` | `copilot_agent` |
 | `eval_run` | `FinS-Pilot` 风格 50–100 题防幻觉评测执行记录与分项得分 | `INDEX(created_at)` | `copilot_agent` |
+| `chat_entry` | 个人投研单主窗 Append-Only 对话事件日志（消息、冻结模型文本、协议字段、卡片、用量与 `handoff`） | `UNIQUE(conversation_id, seq)`, `UNIQUE(conversation_id, request_id) WHERE request_id IS NOT NULL`, `GIN(fts_tsv)` | `copilot_agent` |
 | `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## Redis 缓存键与并发边界

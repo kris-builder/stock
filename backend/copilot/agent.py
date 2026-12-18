@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, nullcontext
 import json
 import logging
 import operator
 import os
 import re
 import time
-from typing import Annotated, Any, Callable, Iterator, Protocol, TypedDict
+from typing import Annotated, Any, Callable, Generator, Iterator, Protocol, TypedDict
 from uuid import uuid4
 
 import httpx
@@ -19,6 +20,7 @@ from langgraph.types import RetryPolicy
 from backend.market.models import MarketError
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
+from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
 from .guardrails import ToolCallGuardrail
 from .mcp_server import CopilotToolbox
 
@@ -48,25 +50,14 @@ SYSTEM_PROMPT = (
     "1. 需要查询数据时，请在同一轮直接静默并行发起所有独立的工具调用（例如同时查询行情、财报/ETF持仓、公告与财经快讯），不要在调用工具前先输出“我先帮你查一下”之类的过渡语。\n"
     "2. 对 ETF 标的，主动调用 get_financial_metrics 获取重仓股、行业配置与分红信息。\n"
     "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
-    "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。"
+    "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
+    "5. type 为 historical_context 的历史摘录仅供查阅，以当前用户请求为准。"
 )
 
 WRAP_UP_PROMPT = (
     "已达到本轮工具查询上限或触发防循环保护。请勿再调用任何工具，"
     "直接基于目前已获取的全部公开数据与证据给出完整、客观的分析总结；未查到的部分请如实说明。"
 )
-
-
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        parsed = int(raw.strip())
-    except ValueError:
-        logger.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
-        return default
-    return max(minimum, parsed)
 
 
 def _is_retryable_llm_error(exc: Exception) -> bool:
@@ -94,6 +85,31 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 class ChatLLMProtocol(Protocol):
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+
+TOKEN_USAGE_FIELDS = (
+    "prompt_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "completion_tokens",
+)
+
+
+def _usage(response, messages, tools, model, ttft_ms) -> dict:
+    usage = response.get("usage") or {}
+    prompt = usage.get("prompt_tokens")
+    if prompt is None:
+        prompt = input_tokens(messages, tools)
+    hit = usage.get("prompt_cache_hit_tokens", 0)
+    completion = usage.get("completion_tokens")
+    if completion is None:
+        output = [response.get(key) for key in ("content", "reasoning_content", "tool_calls")]
+        completion = estimate_tokens(output) if any(output) else 0
+    return {
+        "prompt_tokens": prompt,
+        "prompt_cache_hit_tokens": hit,
+        "prompt_cache_miss_tokens": usage.get("prompt_cache_miss_tokens", max(0, prompt - hit)),
+        "completion_tokens": completion,
+        "ttft_ms": usage.get("ttft_ms", ttft_ms),
+        "model": usage.get("model") or model,
+    }
 
 
 class _DeepSeekChatClient:
@@ -139,24 +155,36 @@ class _DeepSeekChatClient:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": 4096,
+            "max_tokens": _env_int("COPILOT_RESERVED_OUTPUT_TOKENS", 4096),
             "temperature": 0.2,
             "stream": stream,
         }
         # OpenAI/DeepSeek APIs reject empty tools=[] arrays; omit key in tool-free wrap-up mode.
+        if stream:
+            kwargs["stream_options"] = {"include_usage": True}
         if tools:
             kwargs["tools"] = tools
         return kwargs
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         client = self._make_client()
-        completion = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=False))
+        started = time.perf_counter()
+        with (client if self._http_client is None else nullcontext(client)):
+            completion = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=False))
         message = completion.choices[0].message
-        raw_calls = [tc.model_dump() for tc in (message.tool_calls or [])]
-        return {
+        response = {
             "content": message.content or "",
-            "tool_calls": raw_calls,
+            "tool_calls": [tc.model_dump(exclude_none=True) for tc in (message.tool_calls or [])],
+            "usage": completion.usage.model_dump(exclude_none=True) if completion.usage else {},
         }
+        reasoning = getattr(message, "reasoning_content", None)
+        if reasoning is not None:
+            response["reasoning_content"] = reasoning
+        response["usage"] = _usage(
+            response, messages, tools, completion.model or self.model,
+            int((time.perf_counter() - started) * 1000),
+        )
+        return response
 
     def chat_stream(
         self,
@@ -168,41 +196,71 @@ class _DeepSeekChatClient:
         content_parts: list[str] = []
         tool_calls_by_index: dict[int, dict[str, Any]] = {}
 
-        stream = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=True))
-        for chunk in stream:
-            choices = chunk.choices or []
-            if not choices:
-                continue
-            delta = choices[0].delta
-            if delta is None:
-                continue
+        started = time.perf_counter()
+        reasoning_parts: list[str] = []
+        usage = {}
+        ttft_ms = None
+        model = self.model
+        try:
+            with (client if self._http_client is None else nullcontext(client)), client.chat.completions.create(
+                **self._create_kwargs(messages, tools, stream=True),
+            ) as stream:
+                for chunk in stream:
+                    model = chunk.model or model
+                    if chunk.usage is not None:
+                        usage = chunk.usage.model_dump(exclude_none=True)
+                    choices = chunk.choices or []
+                    if not choices:
+                        continue
+                    delta = choices[0].delta
+                    if delta is None:
+                        continue
 
-            for tc in delta.tool_calls or []:
-                idx = int(tc.index or 0)
-                slot = tool_calls_by_index.setdefault(
-                    idx,
-                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                )
-                if tc.id:
-                    slot["id"] = tc.id
-                if tc.function is not None:
-                    if tc.function.name:
-                        slot["function"]["name"] += tc.function.name
-                    if tc.function.arguments:
-                        slot["function"]["arguments"] += tc.function.arguments
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if ttft_ms is None and (reasoning or delta.content or delta.tool_calls):
+                        ttft_ms = int((time.perf_counter() - started) * 1000)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                    for tc in delta.tool_calls or []:
+                        idx = int(tc.index or 0)
+                        slot = tool_calls_by_index.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.id:
+                            slot["id"] = tc.id
+                        if tc.function is not None:
+                            if tc.function.name:
+                                slot["function"]["name"] += tc.function.name
+                            if tc.function.arguments:
+                                slot["function"]["arguments"] += tc.function.arguments
 
-            text_delta = delta.content
-            if text_delta:
-                content_parts.append(text_delta)
-                if not tool_calls_by_index:
-                    yield {"type": "delta", "delta": text_delta}
+                    text_delta = delta.content
+                    if text_delta:
+                        content_parts.append(text_delta)
+                        if not tool_calls_by_index:
+                            yield {"type": "delta", "delta": text_delta}
+
+        except Exception:
+            if ttft_ms is not None:
+                partial = {
+                    "content": "".join(content_parts), "reasoning_content": "".join(reasoning_parts),
+                    "tool_calls": list(tool_calls_by_index.values()), "usage": usage,
+                }
+                yield {"type": "partial_usage", "usage": _usage(partial, messages, tools, model, ttft_ms)}
+            raise
 
         assembled_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
-        yield {
+        response = {
             "type": "done",
             "content": "".join(content_parts),
             "tool_calls": assembled_calls,
+            "usage": usage,
         }
+        if reasoning_parts:
+            response["reasoning_content"] = "".join(reasoning_parts)
+        response["usage"] = _usage(response, messages, tools, model, ttft_ms)
+        yield response
 
 
 class AgentState(TypedDict, total=False):
@@ -221,6 +279,7 @@ class AgentState(TypedDict, total=False):
     mode: str
     wrap_up_done: bool
     streamed_live: bool
+    final_reasoning: str | None
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -262,12 +321,30 @@ def _chunk_text(text: str, size: int = 18) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)]
 
 
+class _ChatStream(Iterator[str]):
+    def __init__(self, frames: Generator[str, None, None], on_abandoned: Callable[[], None]):
+        self._frames = frames
+        self._on_abandoned = on_abandoned
+        self._started = False
+
+    def __next__(self) -> str:
+        self._started = True
+        return next(self._frames)
+
+    def close(self):
+        self._frames.close()
+        if not self._started:
+            self._started = True
+            self._on_abandoned()
+
+
 class CopilotAgent:
     """LangGraph-driven single-agent copilot with pre-tool guardrails and true SSE streaming."""
 
     def __init__(
         self,
         toolbox: CopilotToolbox,
+        chat_store: ChatEntryStore,
         *,
         chat_llm: ChatLLMProtocol | None = None,
         tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
@@ -275,6 +352,7 @@ class CopilotAgent:
         max_calls_per_turn: int | None = None,
     ):
         self.toolbox = toolbox
+        self.chat_store = chat_store
         self.chat_llm = chat_llm
         self.tool_policy_hook = tool_policy_hook
         self.max_steps = max_steps if max_steps is not None else _env_int("COPILOT_MAX_STEPS", DEFAULT_MAX_STEPS)
@@ -439,11 +517,18 @@ class CopilotAgent:
                 names = "、".join(f"{it['symbol']}({it['name']})" for it in items[:3])
                 evidence.append(f"匹配到相关标的：{names}。")
 
-    def _build_graph(self, guardrail: ToolCallGuardrail):
+    def _build_graph(self, guardrail: ToolCallGuardrail, turn: ChatTurn, turn_usage: dict):
         llm = self._resolve_llm()
         tool_schemas = self.toolbox.openai_tool_schemas()
         transient_attempts = 0
         max_transient_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
+
+        def record_usage(usage: dict) -> None:
+            if not turn_usage:
+                turn_usage.update(usage)
+                return
+            for field in TOKEN_USAGE_FIELDS:
+                turn_usage[field] += usage[field]
 
         def plan_or_model(state: AgentState) -> dict[str, Any]:
             nonlocal transient_attempts
@@ -468,76 +553,46 @@ class CopilotAgent:
                         call_messages.append({"role": "user", "content": loop_warning})
                     active_tools = tool_schemas
 
+                if not self.chat_store.within_model_budget(input_tokens(call_messages, active_tools)):
+                    raise MarketError(400, "CONTEXT_BUDGET_EXCEEDED", "Conversation exceeds the model input budget")
                 writer = get_stream_writer()
+                started = time.perf_counter()
+                ttft_ms = None
                 streamed_live = False
                 partial_chunks: list[str] = []
+                partial_usage = None
                 try:
                     if callable(getattr(llm, "chat_stream", None)):
-                        resp: dict[str, Any] = {"content": "", "tool_calls": []}
+                        resp: dict[str, Any] | None = None
                         for item in llm.chat_stream(call_messages, active_tools):
                             kind = item.get("type")
                             if kind == "delta":
                                 text_delta = item.get("delta") or ""
                                 if text_delta:
+                                    if ttft_ms is None:
+                                        ttft_ms = int((time.perf_counter() - started) * 1000)
                                     streamed_live = True
                                     partial_chunks.append(text_delta)
                                     writer({"type": "llm_delta", "delta": text_delta})
+                            elif kind == "partial_usage":
+                                partial_usage = item["usage"]
                             elif kind == "done":
-                                resp = {
-                                    "content": item.get("content") or "".join(partial_chunks),
-                                    "tool_calls": item.get("tool_calls") or [],
-                                }
+                                resp = {**item, "content": item.get("content") or "".join(partial_chunks)}
+                        if resp is None:
+                            raise RuntimeError("Model stream ended without a final response")
                     else:
                         resp = llm.chat(call_messages, active_tools)
-
-                    transient_attempts = 0
-                    raw_calls = [] if force_wrap_up else (resp.get("tool_calls") or [])
-                    if raw_calls and step < self.max_steps:
-                        normalized = [_normalize_tool_call(c) for c in raw_calls]
-                        assistant_msg: dict[str, Any] = {
-                            "role": "assistant",
-                            "content": resp.get("content") or "",
-                            "tool_calls": [
-                                {
-                                    "id": c["id"],
-                                    "type": "function",
-                                    "function": {
-                                        "name": c["name"],
-                                        "arguments": json.dumps(c["arguments"], ensure_ascii=False),
-                                    },
-                                }
-                                for c in normalized
-                            ],
-                        }
-                        return {
-                            "mode": "llm",
-                            "pending_tool_calls": normalized,
-                            "messages": [assistant_msg],
-                            "streamed_live": streamed_live,
-                        }
-                    content = (resp.get("content") or "").strip()
-                    chunks = resp.get("chunks")
-                    return {
-                        "mode": "llm",
-                        "pending_tool_calls": [],
-                        "draft_text": content,
-                        "draft_chunks": chunks if isinstance(chunks, list) else None,
-                        "wrap_up_done": force_wrap_up,
-                        "streamed_live": streamed_live,
-                    }
+                        ttft_ms = int((time.perf_counter() - started) * 1000)
                 except Exception as exc:
+                    if partial_usage is not None:
+                        record_usage(partial_usage)
+                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
                     if streamed_live:
-                        logger.warning(
-                            "Chat LLM stream interrupted after partial output (%s); keeping received text",
-                            type(exc).__name__,
-                        )
-                        return {
-                            "mode": "llm",
-                            "pending_tool_calls": [],
-                            "draft_text": "".join(partial_chunks).strip(),
-                            "wrap_up_done": True,
-                            "streamed_live": True,
-                        }
+                        record_usage(_usage(
+                            {"content": "".join(partial_chunks)}, call_messages, active_tools,
+                            getattr(llm, "model", type(llm).__name__), ttft_ms,
+                        ))
+                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
                     if _is_retryable_llm_error(exc):
                         transient_attempts += 1
                         if transient_attempts < max_transient_attempts:
@@ -548,6 +603,52 @@ class CopilotAgent:
                         )
                     else:
                         logger.warning("Chat LLM failed (%s); falling back to deterministic mode", type(exc).__name__)
+
+                else:
+                    transient_attempts = 0
+                    record_usage(_usage(
+                        resp, call_messages, active_tools, getattr(llm, "model", type(llm).__name__),
+                        ttft_ms,
+                    ))
+                    raw_calls = [] if force_wrap_up else (resp.get("tool_calls") or [])
+                    reasoning = resp.get("reasoning_content")
+                    if raw_calls and step < self.max_steps:
+                        normalized = [_normalize_tool_call(call) for call in raw_calls]
+                        protocol_calls = []
+                        for raw, call in zip(raw_calls, normalized, strict=True):
+                            arguments = (raw.get("function") or {}).get("arguments")
+                            protocol_calls.append({
+                                "id": call["id"], "type": "function",
+                                "function": {
+                                    "name": call["name"],
+                                    "arguments": arguments if isinstance(arguments, str) else json.dumps(
+                                        call["arguments"], ensure_ascii=False,
+                                    ),
+                                },
+                            })
+                        content = resp.get("content") or ""
+                        payload = {"tool_calls": protocol_calls}
+                        if reasoning is not None:
+                            payload["reasoning_content"] = reasoning
+                        self.chat_store.append(
+                            turn.conversation_id, turn.turn_id, "assistant_tool_call", content, payload=payload,
+                        )
+                        return {
+                            "mode": "llm",
+                            "pending_tool_calls": normalized,
+                            "messages": [{"role": "assistant", "content": content, **payload}],
+                            "streamed_live": streamed_live,
+                        }
+                    chunks = resp.get("chunks")
+                    return {
+                        "mode": "llm",
+                        "pending_tool_calls": [],
+                        "draft_text": (resp.get("content") or "").strip(),
+                        "draft_chunks": chunks if isinstance(chunks, list) else None,
+                        "wrap_up_done": force_wrap_up,
+                        "streamed_live": streamed_live,
+                        "final_reasoning": reasoning,
+                    }
 
             if step == 0:
                 planned = self._plan_deterministic(state)
@@ -691,6 +792,18 @@ class CopilotAgent:
 
             # Phase 3 (ordered): reassemble tool messages & evidence in exact original tool_call_id order.
             new_messages = [m for m in slot_messages if m is not None]
+            outcomes = {event["data"]["tool_call_id"]: event["data"]
+                        for event in emitted_events if event["event"] == "tool_end"}
+            entries = []
+            for msg, evidence in zip(slot_messages, slot_evidence, strict=True):
+                if msg is None:
+                    continue
+                outcome = outcomes[msg["tool_call_id"]]
+                payload = {key: outcome[key] for key in ("tool_call_id", "tool_name", "status", "source", "as_of")}
+                payload["evidence"] = evidence
+                payload["model_call"] = state.get("mode") == "llm"
+                entries.append(ChatEntry("tool_result", msg["content"], payload))
+            self.chat_store.append_batch(turn.conversation_id, turn.turn_id, entries)
             new_evidence = [ev for group in slot_evidence for ev in group]
             new_citations = [cit for group in slot_citations for cit in group]
             return {
@@ -783,30 +896,65 @@ class CopilotAgent:
         message: str,
         symbol: str | None = None,
         session_id: str | None = None,
-    ):
+        *,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+    ) -> _ChatStream:
         started = time.perf_counter()
-        run_id = uuid4().hex
-        active_session = session_id or uuid4().hex
+        active_conversation = conversation_id or session_id or "main"
+        active_session = session_id or active_conversation
         canon_symbol = canonical_symbol(symbol) if symbol else None
+        self.toolbox.service.ready()
+        turn = self.chat_store.begin_turn(active_conversation, uuid4().hex, message, canon_symbol, request_id)
+        return _ChatStream(
+            self._stream_turn(message, canon_symbol, active_session, turn, started),
+            lambda: self._record_closed_stream(turn, {}),
+        )
 
-        yield _sse_frame("agent_start", {"run_id": run_id, "session_id": active_session})
+    def _record_closed_stream(self, turn: ChatTurn, usage: dict) -> None:
+        self.chat_store.append(turn.conversation_id, turn.turn_id, "turn_failed",
+                               payload={"error": "stream_closed"}, usage=usage)
+
+    def _stream_turn(self, message, symbol, session_id, turn: ChatTurn, started) -> Generator[str, None, None]:
+        usage: dict[str, Any] = {}
+        finished = False
+        try:
+            with closing(self._turn_events(message, symbol, session_id, turn, started, usage)) as events:
+                for event, data in events:
+                    if event == "card":
+                        finished = True  # The final entry was committed before yielding the card.
+                    yield _sse_frame(event, data)
+        except GeneratorExit:
+            if not finished:
+                self._record_closed_stream(turn, usage)
+            raise
+        except Exception as exc:
+            logger.exception("Copilot turn failed (%s)", turn.turn_id)
+            code = exc.code if isinstance(exc, MarketError) else "TURN_FAILED"
+            if not finished:
+                self.chat_store.append(turn.conversation_id, turn.turn_id, "turn_failed",
+                                       payload={"error": code, "reason": type(exc).__name__}, usage=usage)
+            yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
+
+    def _turn_events(self, message, symbol, session_id, turn: ChatTurn, started, usage):
+        run_id = uuid4().hex
+        yield "agent_start", {
+            "run_id": run_id, "session_id": session_id,
+            "conversation_id": turn.conversation_id, "turn_id": turn.turn_id,
+            "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
+        }
 
         guardrail = ToolCallGuardrail(
             max_calls_per_turn=self.max_calls_per_turn,
             fail_closed=True,
             policy_hook=self.tool_policy_hook,
         )
-        graph = self._build_graph(guardrail)
-
-        user_content = f"[{canon_symbol}] {message}" if canon_symbol else message
+        graph = self._build_graph(guardrail, turn, usage)
         initial_state: AgentState = {
             "message": message,
-            "symbol": canon_symbol,
-            "session_id": active_session,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
+            "symbol": symbol,
+            "session_id": session_id,
+            "messages": turn.messages,
             "pending_tool_calls": [],
             "tool_events": [],
             "evidence": [],
@@ -836,12 +984,12 @@ class CopilotAgent:
                 kind = payload.get("type")
                 if kind == "tool_event":
                     emitted_tool_events_live = True
-                    yield _sse_frame(payload["event"], payload["data"])
+                    yield payload["event"], payload["data"]
                 elif kind == "llm_delta":
                     delta = payload.get("delta") or ""
                     if delta:
                         live_streamed = True
-                        yield _sse_frame("token", {"delta": delta})
+                        yield "token", {"delta": delta}
                 continue
 
             if not isinstance(payload, dict):
@@ -856,7 +1004,7 @@ class CopilotAgent:
                         final_state[key] = value
                 if not emitted_tool_events_live:
                     for item in node_delta.get("tool_events") or []:
-                        yield _sse_frame(item["event"], item["data"])
+                        yield item["event"], item["data"]
 
         evidence = final_state.get("evidence") or []
         if not live_streamed:
@@ -864,7 +1012,7 @@ class CopilotAgent:
             if not chunks:
                 chunks = _chunk_text(final_state.get("draft_text") or "")
             for chunk in chunks:
-                yield _sse_frame("token", {"delta": chunk})
+                yield "token", {"delta": chunk}
 
         card = dict(final_state.get("card") or {})
         headline = str(card.get("headline") or "")
@@ -883,15 +1031,23 @@ class CopilotAgent:
             "follow_ups": card.get("follow_ups") or [],
             "disclaimer": DISCLAIMER,
         }
-        yield _sse_frame("card", sanitized_card)
-
-        duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-        yield _sse_frame(
-            "done",
-            {
-                "run_id": run_id,
-                "evidence_count": len(evidence),
-                "compliance_triggered": False,
-                "duration_ms": duration_ms,
-            },
+        if not usage:
+            usage.update({field: 0 for field in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
+        payload = {
+            "card": sanitized_card, "symbol": symbol or _extract_symbol_from_text(message),
+            "headline": sanitized_card["headline"],
+        }
+        if final_state.get("final_reasoning") is not None:
+            payload["reasoning_content"] = final_state["final_reasoning"]
+        self.chat_store.append(
+            turn.conversation_id, turn.turn_id, "assistant_final", final_state["draft_text"],
+            payload=payload, usage=usage,
         )
+        yield "card", sanitized_card
+        yield "done", {
+            "run_id": run_id,
+            "evidence_count": len(evidence),
+            "compliance_triggered": False,
+            "duration_ms": max(1, int((time.perf_counter() - started) * 1000)),
+            "usage": usage,
+        }
