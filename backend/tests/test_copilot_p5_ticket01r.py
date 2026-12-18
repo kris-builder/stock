@@ -115,16 +115,23 @@ def test_epoch_gate_and_history(stack, monkeypatch, hours, minimum, maximum, act
         assert [message["role"] for message in model.prompts[-1]] == ["system", "user", "user"]
         handoff = json.loads(model.prompts[-1][1]["content"])
         assert handoff["type"] == "historical_context"
-        assert handoff["schema_version"] == 1
+        assert handoff["schema_version"] == 2
+        assert handoff["source_seq_start"] == 1
         assert handoff["source_seq_end"] == 2
+        assert isinstance(handoff["summary"], str) and handoff["summary"]
+        assert len(handoff["summary"]) <= 600
         assert handoff["recent_exchanges"][0]["content"].startswith("initial")
         assert handoff["recent_exchanges"][1]["content"].startswith("answer")
-        assert handoff["active_hypotheses"] == ["关注成交量"]
-        assert handoff["invalidation_conditions"] == ["量能回落"]
-        assert handoff["open_questions"] == ["持续几天"]
+        assert handoff["related_refs"] == []
         assert len(json.dumps(handoff["recent_exchanges"], ensure_ascii=False, separators=(",", ":"))) <= 100
-        assert {"focus_symbols", "confirmed_facts", "active_hypotheses", "invalidation_conditions",
-                "open_questions", "evidence_refs", "as_of"} <= handoff.keys()
+        assert set(handoff.keys()) == {
+            "type", "schema_version", "source_seq_start", "source_seq_end",
+            "summary", "recent_exchanges", "related_refs", "as_of",
+        }
+        assert not ({
+            "focus_symbols", "confirmed_facts", "active_hypotheses",
+            "invalidation_conditions", "open_questions", "evidence_refs",
+        } & handoff.keys())
 
 
 def test_concurrent_sequence_and_hard_budget(stack, monkeypatch):
@@ -308,3 +315,128 @@ def test_chat_entry_primary_key_uses_time_ordered_uuidv7(stack):
         assert entry_id.version == 7
         assert entry_id.variant == uuid.RFC_4122
     assert str(first_id) < str(second_id)
+
+
+def test_handoff_v2_generic_schema_multi_turn_refs_and_no_prior_inheritance(stack, monkeypatch):
+    import json
+
+    client, service, _, _ = stack
+    store = service.chat_store
+    now = datetime(2026, 12, 18, 8, 20, tzinfo=timezone.utc)
+    store.now_fn = lambda: now
+    monkeypatch.setenv("COPILOT_EPOCH_MAX_TOKENS", "60000")
+    monkeypatch.setenv("COPILOT_EPOCH_IDLE_MIN_TOKENS", "20000")
+
+    class Model:
+        prompts = []
+
+        def chat(self, messages, tools):
+            self.prompts.append(deepcopy(messages))
+            call_no = len(self.prompts)
+            if call_no == 1:
+                return {"content": "", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "search_symbol", "arguments": '{"query":"159915"}'},
+                }]}
+            if call_no == 2:
+                return {"content": "已查询 159915。投资假设：放量延续"}
+            if call_no == 3:
+                return {"content": "", "tool_calls": [{
+                    "id": "call_2", "type": "function",
+                    "function": {"name": "search_symbol", "arguments": '{"query":"159915"}'},
+                }]}
+            if call_no == 4:
+                return {"content": "再次确认创业板ETF信息。反证条件：跌破均线"}
+            return {"content": "好的，明天上午先处理文档，下午再安排沟通。"}
+
+    model = service.agent.chat_llm = Model()
+    send(
+        client,
+        "查一下 159915\n投资假设：关注成交量\n反证条件：量能回落\n待验证问题：持续几天",
+        symbol="159915.SZ",
+        conversation_id="handoff-v2",
+    )
+    send(client, "再核对一次创业板ETF", conversation_id="handoff-v2")
+
+    # Force rotation into Epoch 2 with an unrelated topic that invokes no tools.
+    monkeypatch.setenv("COPILOT_EPOCH_MAX_TOKENS", "1")
+    turn3 = send(client, "帮我安排明天的日程", conversation_id="handoff-v2")
+    assert turn3["agent_start"]["epoch_rotated"] is True
+    prompt3 = model.prompts[-1]
+    assert sum(message["role"] == "system" for message in prompt3) == 1
+    assert [message["role"] for message in prompt3] == ["system", "user", "user"]
+
+    handoff1 = json.loads(prompt3[1]["content"])
+    forbidden = {
+        "focus_symbols", "confirmed_facts", "active_hypotheses",
+        "invalidation_conditions", "open_questions", "evidence_refs",
+    }
+    assert handoff1["type"] == "historical_context"
+    assert handoff1["schema_version"] == 2
+    assert handoff1["source_seq_start"] == 1
+    assert handoff1["source_seq_end"] == 8
+    assert isinstance(handoff1["summary"], str) and handoff1["summary"]
+    assert len(handoff1["summary"]) <= 600
+    assert len(handoff1["recent_exchanges"]) == 4
+    assert len(handoff1["related_refs"]) == 2
+    assert all(set(ref.keys()) == {"entry_id", "source", "as_of"} for ref in handoff1["related_refs"])
+    assert len({ref["entry_id"] for ref in handoff1["related_refs"]}) == 2
+    assert handoff1["as_of"] == now.isoformat()
+    assert not (forbidden & handoff1.keys())
+
+    # Rotate again into Epoch 3: Epoch 2 had no tools, so old Epoch 1 refs must NOT be inherited.
+    now += timedelta(minutes=5)
+    turn4 = send(client, "继续聊周末安排", conversation_id="handoff-v2")
+    assert turn4["agent_start"]["epoch_rotated"] is True
+    prompt4 = model.prompts[-1]
+    assert sum(message["role"] == "system" for message in prompt4) == 1
+    assert [message["role"] for message in prompt4] == ["system", "user", "user"]
+
+    handoff2 = json.loads(prompt4[1]["content"])
+    assert handoff2["type"] == "historical_context"
+    assert handoff2["schema_version"] == 2
+    assert handoff2["source_seq_start"] == 10
+    assert handoff2["source_seq_end"] == 11
+    assert "帮我安排明天的日程" in handoff2["summary"]
+    assert handoff2["related_refs"] == []
+    assert not (forbidden & handoff2.keys())
+
+
+def test_handoff_v2_draft_summary_hook_and_ref_cap():
+    from backend.copilot import chat_store
+    from backend.copilot.chat_store import ChatEntryStore
+
+    assert not hasattr(chat_store, "HANDOFF_LABELS")
+    now = datetime(2026, 12, 18, 16, 20, tzinfo=timezone(timedelta(hours=8)))
+    rows = [
+        {"id": "u1", "seq": 10, "turn_id": "t1", "entry_type": "user_message", "role": "user",
+         "content": "hello", "payload_json": {}},
+        {"id": "a1", "seq": 11, "turn_id": "t1", "entry_type": "assistant_final", "role": "assistant",
+         "content": "world", "payload_json": {}},
+        {"id": "tr_skip", "seq": 12, "turn_id": "t1", "entry_type": "tool_result", "role": "tool",
+         "content": "err", "payload_json": {"source": None, "as_of": None}},
+    ]
+    for idx in range(12):
+        rows.append({
+            "id": f"ref-{idx}", "seq": 13 + idx, "turn_id": f"t{idx}",
+            "entry_type": "tool_result", "role": "tool", "content": "ok",
+            "payload_json": {"source": f"src-{idx}", "as_of": f"2026-12-18T10:{idx:02d}:00+08:00"},
+        })
+    # Duplicate of last row to verify deduplication.
+    rows.append(dict(rows[-1]))
+
+    handoff = ChatEntryStore._handoff(rows, 25, now, draft_summary="  Precomputed dreaming draft summary  ")
+    assert handoff["schema_version"] == 2
+    assert handoff["source_seq_start"] == 10
+    assert handoff["source_seq_end"] == 25
+    assert handoff["summary"] == "Precomputed dreaming draft summary"
+    assert len(handoff["related_refs"]) == 10
+    assert [ref["entry_id"] for ref in handoff["related_refs"]] == [f"ref-{idx}" for idx in range(2, 12)]
+    assert handoff["as_of"] == "2026-12-18T16:20:00+08:00"
+
+    empty_handoff = ChatEntryStore._handoff([], 42, now)
+    assert empty_handoff["source_seq_start"] == 42
+    assert empty_handoff["source_seq_end"] == 42
+    assert empty_handoff["summary"] == ""
+    assert empty_handoff["recent_exchanges"] == []
+    assert empty_handoff["related_refs"] == []

@@ -19,11 +19,37 @@ ROLES = {
     "tool_result": "tool", "assistant_final": "assistant",
     "turn_failed": "system_event", "handoff": "system_event", "mask_cursor": "system_event",
 }
-HANDOFF_LABELS = {
-    "投资假设": "active_hypotheses",
-    "反证条件": "invalidation_conditions",
-    "待验证问题": "open_questions",
-}
+
+
+def _clip_text(text: str, max_chars: int) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= max_chars:
+        return compact
+    if max_chars <= 1:
+        return compact[:max_chars]
+    return compact[: max_chars - 1].rstrip() + "…"
+
+
+def _summarize_epoch(rows: list[dict], max_chars: int) -> str:
+    turns: dict[str, dict[str, str]] = {}
+    for row in rows:
+        kind = row["entry_type"]
+        if kind == "user_message":
+            turns.setdefault(row["turn_id"], {})["user"] = row["content"]
+        elif kind == "assistant_final":
+            turns.setdefault(row["turn_id"], {})["assistant"] = row["content"]
+    completed = [turn for turn in turns.values() if "assistant" in turn]
+    selected = completed or list(turns.values())
+    lines = []
+    for turn in selected:
+        parts = []
+        if turn.get("user"):
+            parts.append(f"U: {_clip_text(turn['user'], 100)}")
+        if turn.get("assistant"):
+            parts.append(f"A: {_clip_text(turn['assistant'], 140)}")
+        if parts:
+            lines.append(" / ".join(parts))
+    return _clip_text("; ".join(lines), max_chars) if lines else ""
 
 
 def env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -213,7 +239,7 @@ class ChatEntryStore:
                 )
             if rotated:
                 epoch_seq = latest_seq + 1
-                payload = self._handoff(handoff, rows, latest_seq, now)
+                payload = self._handoff(rows, latest_seq, now)
                 self._insert(conn, conversation_id, turn_id, epoch_seq, ChatEntry("handoff", payload=payload), now)
                 latest_seq = epoch_seq
                 messages = self._project({"payload_json": payload}, [])
@@ -224,42 +250,38 @@ class ChatEntryStore:
         return ChatTurn(conversation_id, turn_id, epoch_seq, rotated, [*messages, user])
 
     @staticmethod
-    def _handoff(previous: dict | None, rows: list[dict], source_seq_end: int, now: datetime) -> dict:
-        prior = previous["payload_json"] if previous else {}
+    def _handoff(
+        rows: list[dict],
+        source_seq_end: int,
+        now: datetime,
+        *,
+        draft_summary: str | None = None,
+    ) -> dict:
         keep = env_int("COPILOT_EPOCH_KEEP_RECENT_TURNS", 2, minimum=0)
         max_chars = env_int("COPILOT_HANDOFF_RECENT_MAX_CHARS", 2400, minimum=2)
+        summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 600, minimum=1)
+        max_refs = env_int("COPILOT_HANDOFF_MAX_REFS", 10, minimum=0)
+
+        source_seq_start = rows[0]["seq"] if rows else source_seq_end
         turn_ids = [row["turn_id"] for row in rows if row["entry_type"] == "user_message"]
         recent = set(turn_ids[-keep:]) if keep else set()
         exchanges = []
-        symbols = {}
-        facts = []
-        evidence_refs = []
-        research = {key: [] for key in HANDOFF_LABELS.values()}
-        evidence_turn = next(
-            (row["turn_id"] for row in reversed(rows)
-             if row["entry_type"] == "tool_result"
-             and row["payload_json"].get("as_of") and row["payload_json"].get("evidence")),
-            None,
-        )
+        related_refs = []
+        seen_refs: set[tuple[str, Any, Any]] = set()
         for row in rows:
-            payload = row["payload_json"]
-            if payload.get("symbol"):
-                symbols[payload["symbol"]] = None
-            if row["entry_type"] in {"assistant_final", "user_message"}:
-                if row["turn_id"] in recent:
-                    exchanges.append({"role": row["role"], "content": row["content"]})
-                for line in row["content"].splitlines():
-                    label, _, value = line.strip().lstrip("-* ").replace("：", ":", 1).partition(":")
-                    key = HANDOFF_LABELS.get(label.strip("* "))
-                    value = value.strip("* ")
-                    if key and value:
-                        research[key] = [value]
-            elif (row["entry_type"] == "tool_result" and row["turn_id"] == evidence_turn
-                  and payload.get("as_of") and payload.get("evidence")):
-                ref = str(row["id"])
-                evidence_refs.append({"entry_id": ref, "source": payload.get("source"), "as_of": payload["as_of"]})
-                facts.extend({"fact": fact, "as_of": payload["as_of"], "evidence_ref": ref}
-                             for fact in payload["evidence"])
+            kind = row["entry_type"]
+            if kind in {"assistant_final", "user_message"} and row["turn_id"] in recent:
+                exchanges.append({"role": row["role"], "content": row["content"]})
+            elif kind == "tool_result":
+                payload = row["payload_json"]
+                source = payload.get("source")
+                as_of = payload.get("as_of")
+                if source or as_of:
+                    entry_id = str(row["id"])
+                    ref_key = (entry_id, source, as_of)
+                    if ref_key not in seen_refs:
+                        seen_refs.add(ref_key)
+                        related_refs.append({"entry_id": entry_id, "source": source, "as_of": as_of})
 
         bounded = []
         remaining = max_chars - 2  # JSON list delimiters.
@@ -283,13 +305,19 @@ class ChatEntryStore:
             bounded.append(clipped)
             remaining -= len(_json(clipped)) + (len(bounded) > 1)
 
+        summary = (
+            _clip_text(draft_summary, summary_max_chars)
+            if draft_summary is not None and draft_summary.strip()
+            else _summarize_epoch(rows, summary_max_chars)
+        )
         return {
-            "schema_version": 1, "source_seq_end": source_seq_end,
-            "focus_symbols": list(symbols) or prior.get("focus_symbols", []),
-            "confirmed_facts": facts or prior.get("confirmed_facts", []),
-            **{key: values or prior.get(key, []) for key, values in research.items()},
-            "evidence_refs": evidence_refs or prior.get("evidence_refs", []),
-            "recent_exchanges": list(reversed(bounded)), "as_of": now.isoformat(),
+            "schema_version": 2,
+            "source_seq_start": source_seq_start,
+            "source_seq_end": source_seq_end,
+            "summary": summary,
+            "recent_exchanges": list(reversed(bounded)),
+            "related_refs": related_refs[-max_refs:] if max_refs else [],
+            "as_of": now.isoformat(),
         }
 
     def list_messages(self, conversation_id: str, *, limit: int = 50, before_seq: int | None = None) -> dict:
