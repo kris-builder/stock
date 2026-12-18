@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import time
+import uuid
 
 import httpx
 import pytest
@@ -287,3 +289,22 @@ def test_sse_disconnect_before_first_frame_records_terminal_entry(stack):
         entries = conn.execute("SELECT entry_type, payload_json FROM chat_entry ORDER BY seq").fetchall()
     assert [entry["entry_type"] for entry in entries] == ["user_message", "turn_failed"]
     assert entries[-1]["payload_json"]["error"] == "stream_closed"
+
+
+def test_chat_entry_primary_key_uses_time_ordered_uuidv7(stack):
+    _, service, _, _ = stack
+    service.database.migrate()
+    service.chat_store.append("uuidv7-conv", "turn-1", "user_message", "first")
+    time.sleep(0.005)
+    service.chat_store.append("uuidv7-conv", "turn-2", "assistant_final", "second")
+    with service.database.connect() as conn:
+        rows = conn.execute(
+            "SELECT id FROM chat_entry WHERE conversation_id = %s ORDER BY seq",
+            ("uuidv7-conv",),
+        ).fetchall()
+    assert len(rows) == 2
+    first_id, second_id = (uuid.UUID(str(row["id"])) for row in rows)
+    for entry_id in (first_id, second_id):
+        assert entry_id.version == 7
+        assert entry_id.variant == uuid.RFC_4122
+    assert str(first_id) < str(second_id)

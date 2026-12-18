@@ -1,5 +1,20 @@
+CREATE OR REPLACE FUNCTION copilot_uuidv7() RETURNS UUID AS $$
+DECLARE
+    ts_ms BIGINT := floor(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT;
+    raw_bytes BYTEA := overlay(
+        uuid_send(gen_random_uuid())
+        PLACING substring(int8send(ts_ms) FROM 3 FOR 6)
+        FROM 1 FOR 6
+    );
+BEGIN
+    raw_bytes := set_byte(raw_bytes, 6, (get_byte(raw_bytes, 6) & 15) | 112);
+    raw_bytes := set_byte(raw_bytes, 8, (get_byte(raw_bytes, 8) & 63) | 128);
+    RETURN encode(raw_bytes, 'hex')::UUID;
+END;
+$$ LANGUAGE plpgsql VOLATILE;
+
 CREATE TABLE chat_entry (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT copilot_uuidv7(),
     conversation_id TEXT NOT NULL,
     seq BIGINT NOT NULL,
     turn_id TEXT NOT NULL,
