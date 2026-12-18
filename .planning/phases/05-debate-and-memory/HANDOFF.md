@@ -1,27 +1,28 @@
-# Phase 5 新对话交接单（HANDOFF）
+# Phase 5 新对话交接单（HANDOFF · R2 Personal Agent 路线）
 
-> 本文件用于开启干净新对话无缝推进 **Phase 5 Wave 1 编码执行**（新对话同时自动加载已更新的全局 `~/.gemini/config/GEMINI.md`）。启动请按顺序读取：`AGENTS.md` → `.planning/STATE.md` → `docs/specs/0006-agent-runtime-resilience.md` → 本文件及当前待办票据。
+> 2026-12-18 战略升级定稿：产品定位调整为 **「Personal Agent 为主体 × 专业投研能力为可调用子任务」**（参考 Meta Muse + Hermes + OpenClaw + Letta），采用 **R2 路线**——先完整建成 6 票 Personal Agent 主干，再集中做 Phase 5.5 自用加固与资讯 RAG 纠偏。
 
-## 1. 当前基线与已完成前置工作
+## 1. 当前基线与已锁定架构决策
 
-- **主干基线**：`main` 包含 Phase 4 全部交付（PR #18/#19/#20/#21）与最新文档基线；本次仅落盘规划与规格文档，**尚未修改任何业务代码**。
-- **Lesson 2 源码共研**：已完成（覆盖 `Pi` `agent-loop.ts`/`agent.ts`、`DeerFlow` `dangling_tool_call_middleware`/`dynamic_context_middleware`/`TOOL_OUTPUT_PERSISTENCE`、`LangGraph PostgresSaver`、`Hermes` 分层记忆与财搭子分角色对比）。
-- **已冻结规格与 4 行签字卡**：[docs/specs/0006-agent-runtime-resilience.md](../../../docs/specs/0006-agent-runtime-resilience.md) 已置为 `Approved`，核心决策全部拍板锁定：
-  1. 保留现有双 Redis（`redis-cache` + `redis-lock`）不返工；超长工具输出（>20KB）改落**本地持久化文件卷 `ArtifactStore`**（SHA-256 寻址，严禁 `/tmp`），通过 `read_cached_output` 分页回读。
-  2. 严格照抄 Pi（`finish_reason == "length"` 整批工具禁执行、取消后按 `#9986` 为未执行工具补写中止结果、内层 `steer` / 外层 `follow-up` 双队列）与 DeerFlow（只读投影层断流孤儿双修 + 坏参数限长 500 字符 + 首轮冻结日期），并废除 `_normalize_tool_call` 坏 JSON 静默降级 `{}`。
-  3. 落地 **P3 改进版：单表 Append-Only 事件日志 `chat_entry` + 无状态 `LangGraph 1.x` 主图 + 单主 Agent 无限滚动（`3C`）+ 预算驱动无感翻页（`>=60K` OR `idle>=4h & >=20K`）+ 冻结单轮时间戳与 DeepSeek `reasoning_content` 协议保真 + 新版确定性 Structured Handoff**，为 Wave 3 独立持久化审批工作流、异步冷记忆与多空辩论子图预留干净接缝。
-  4. K 线 `raw + adjust_factor` / 15:35 窗口、ETF 持仓落 PG、EOD 日报快照落 PG 与 `halfvec`/中文分词已登记至 `.planning/ROADMAP.md` Wave 2 顺手消化，不打断 Wave 1 主线。
+- **当前分支**：`feat/05-01r-chat-entry-runtime`（基于 `main`），已完成 **Ticket 01R** 全部交付（`chat_entry` + `UUIDv7` + 通用 `Handoff v2` 瘦身）并获 `antigravity / gemini-4-hydrogen (medium)` 独立只读审查通过及全量回归 + `515880.SH` 真实 DeepSeek 冒烟全绿，已提 PR 面向 `main`。
+- **下一步**：PR 合入 `main` 后，切新分支启动 **Ticket `02-artifact-and-history-retrieval`**。
+- **核心架构铁律**：
+  1. **P3 单表真相源**：`chat_entry`（`UUIDv7` + `seq` 事务锁 + `request_id` 幂等）+ 无状态 `LangGraph 1.x` 主图；不给日常聊天挂 `PostgresSaver`（跨天审批类长任务独立编译顶层持久化工作流按需启用）。
+  2. **五层记忆与任务分离**：`User Profile`（可编辑自然语言）+ `Core Memory`（精选长期认知）+ `Daily Memory`（先记经历，不急于定长期价值）+ `Goals`（长期委托目标）+ `Chat History`（`chat_entry` 按需检索）；新 Epoch 冻结注入 Profile / Core / 活跃 Goals 索引 / 通用 Handoff v2（普通背景数据，不发第二条 `system`）。
+  3. **确定性盯盘与子 Agent 隔离**：行情监控由 Python 确定性调度程序触发，研究/辩论交由隔离上下文 Sub-Agent，仅回传结构化结论与 `report_id`，禁止子 Agent 直接改写核心用户画像。
 
-## 2. 已拆分的 Wave 1 切片票据（严格串行：`01R → 02 → 03 → 04`）
+## 2. Phase 5 · Personal Agent 6 票主干（R2 严格串行：`01R → 02 → 03 → 04 → 05 → 06`）
 
-全部票据位于 `.planning/phases/05-debate-and-memory/tickets/`，状态均为 `ready-for-agent`：
+全部票据位于 `.planning/phases/05-debate-and-memory/tickets/`：
 
-1. `01-postgres-saver-personas-and-silent-epoch.md`（Ticket 01R，`Blocked by: None`）：升级 `langgraph>=1.0,<2` + `psycopg-pool`、PG 迁移 `005` 单权威表 `chat_entry`、无状态主图上下文构建器（冻结时间戳 / `reasoning_content` 保真 / 预算驱动翻页 / Structured Handoff / `usage_json` 埋点）与 `before_seq` 游标分页历史接口。
-2. `02-projection-resilience-masking-and-artifacts.md`（`Blocked by: 01`）：`finish_reason="length"` 与坏 JSON 拦截、只读投影层（断流孤儿双修 / 取消固定 10 轮掩码改为预算紧急掩码）、分级外置 `ArtifactStore`（`>20KB` 外置 + `1KB-20KB` 靠 `entry_id` 回读 + 财报结构化预览）与 `read_cached_output`。
-3. `03-run-control-cancel-mutex-and-dual-queues.md`（`Blocked by: 02`）：`RunRegistry` + `redis-lock` `409` 并发互斥、全链路优雅取消（零孤儿）、Pi `steer` / `follow-up` 双队列。
-4. `04-workbench-runtime-ui-and-e2e-smoke.md`（`Blocked by: 03`）：前端单主窗 `before_seq` 无限流 + 场景快捷胶囊 / 停止生成 / 插话与续问联动 + Vitest + 真实标的（`515880` / `600519`）与真实 DeepSeek 全链路 5 大指标冒烟。
+1. `01-chat-entry-and-epoch-runtime.md`（**Ticket 01R**，`done`）：主 Agent 上下文基础设施（`chat_entry` `UUIDv7` + 无状态 LangGraph 1.x + 单主窗无限流 + 预算翻页 + 通用 Handoff v2 + DeepSeek 协议保真与 5 指标埋点）。
+2. `02-artifact-and-history-retrieval.md`（`Blocked by: 01R`）：分级外置 `ArtifactStore`（`>20KB` 外置 + `1KB–20KB` `entry_id` 回读）、`read_cached_output`、`search_chat_history`、`read_chat_history`、工具 Token 预算 + 截断/坏 JSON 硬拦截、读侧孤儿双修与预算紧急掩码。
+3. `03-personal-memory-mvp.md`（`Blocked by: 02`）：`User Profile` / `Core Memory` / `Daily Memory`、主 Agent 记忆工具、用户查看/编辑/遗忘、新 Epoch 冻结快照、后台异步 Dreaming 整理与 `Handoff Draft`。
+4. `04-goals-and-background-tasks.md`（`Blocked by: 03`）：`Goals` 长期委托、一次性/定时/事件触发后台任务（幂等/重试/超时熔断/取消查询）、主聊天基础运行控制（`RunRegistry` 停止取消 + `redis-lock` `409` 会话互斥）。
+5. `05-research-subagents-and-debate.md`（`Blocked by: 04`）：单标的深度研究、行业/宏观研究、财报与公告分析、2 轮无状态多空辩论、独立上下文隔离与报告归档。
+6. `06-proactive-service-and-workbench-ui.md`（`Blocked by: 05`）：Python 确定性监控触发、历史观点与新事件关联、L1–L4 主动通知过滤（免打扰/频控/去重）、单主窗 + 记忆/目标/产物前端工作台与真数据全链路冒烟。
 
-## 3. 新会话第一步
+## 3. 明确延后至 Phase 5.5 的自用加固项（与上方 6 票零重叠）
 
-1. 先核实本地 Docker Compose（`postgres` `5432`、`redis` `6379`、`redis-lock` `6380`）健康运行。
-2. 切新分支 `feat/05-01-postgres-saver-personas-epoch`，严格按 TDD 红绿闭环推进 **Ticket `01`**；每票完成后执行独立审查与 `SUMMARY.md` / `VERIFICATION.md` 闭环，再按序推进下一票。
+- **交互双队列增强**：运行中插话纠偏（`steer`）与排队续问（`follow-up`）。
+- **¥0 资讯供给与 RAG 纠偏**：公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线/ETF 持仓/EOD 快照落 PG。

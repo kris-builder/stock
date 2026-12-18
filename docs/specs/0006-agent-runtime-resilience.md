@@ -1,156 +1,61 @@
-# Spec 0006: Agent Runtime 三件套与单主窗事件日志上下文管理（P3 定稿）
+# Spec 0006: Personal Agent 主干架构规格说明书（R2 定稿）
 
-- **Status**：`Approved`（已按 2026-12-18 双模型交叉验证定稿：`P3 改进版` 单表 `chat_entry` 事件日志 + 无状态 LangGraph 1.x 主图 + 预算驱动无感翻页 + Artifact 外置 + 紧急掩码）
+- **Status**：`Approved`（2026-12-18 人类审核通过并锁定 R2 路线：Personal Agent 为主体 × 专业投研能力为子任务；已补齐生产工程护栏并清除旧路线残留）
 - **Owner**：Orchestrator / Product Owner
-- **Scope**：将个人投研搭子从“无状态单轮工作台”升级为生产级有状态 Agent Runtime（Phase 5 Wave 1）：`LangGraph 1.x` 无状态执行主图 + PostgreSQL 单一权威 Append-Only 事件日志 `chat_entry`、单主 Agent 无限滚动连续时间线、预算驱动无感 Epoch 翻页（冻结结构化 Handoff + DeepSeek `reasoning_content` 协议完整保留 + 冻结单轮时间戳）、本地持久化 Artifact 外置与 `entry_id` 分级回读、工具调用截断/坏 JSON 一票拦截、紧急预算掩码、双队列（插话纠偏与排队续问）以及运行取消与同会话并发互斥。
+- **Scope**：建立以 **Personal Agent 为主体** 的完整 6 票端到端主干（产品设计参考 Meta Muse、上下文工程参考 Hermes Agent、记忆分层参考 OpenClaw、后台整理参考 Letta Dreaming）：`01R` 单主窗上下文底座 → `02` 分级 Artifact、历史检索与工具健壮性 → `03` Personal Memory MVP → `04` Goals、后台任务与主聊天运行控制 → `05` 专业投研 Sub-Agent 与多空辩论 → `06` 确定性触发主动服务与工作台 UI。
 
 ---
 
-## 1. 问题陈述（Problem Statement）
+## 1. 产品定位与核心原则（Problem & Positioning）
 
-Phase 4 已跑通任意 A 股/ETF 的行情、财报、混合 RAG 与真流式 SSE 单轮闭环，但作为面向个人投资者的长期投研搭子，当前运行时存在五类核心短板：
-
-1. **无状态失忆与“双写分裂”陷阱**：单轮无状态图无法连续追问；而如果把日常只读问答强塞进 `LangGraph PostgresSaver` 同时再建明文历史表，会在进程崩溃时制造两套持久化状态源的一致性分裂（执行态有记录但前端历史缺失，或反之）。日常投研的永久资产是**研究历史与结论卡片**，而非每一步可重试的图节点执行态。
-2. **上下文膨胀与缓存经济学误区**：不封顶地把历史全量塞给模型会导致成本暴涨与注意力退化；但固定频率改写历史前缀（如每 10 轮强制掩码）或动态改写旧消息时间戳会击穿 Prefix KV-Cache，在 DeepSeek 30–50 倍缓存命中/未命中价差下反而让账单变贵；同时盲目按固定闲置时长翻页也会误伤短会话或跨午间连续研究。
-3. **DeepSeek 协议兼容与工具边界脆弱**：DeepSeek 思考模式携带 `tools` 时要求同段历史完整回传 `reasoning_content`，粗暴剥离协议字段并伪造原生 `assistant` 消息会触发 HTTP 400；同时 `finish_reason="length"`、坏 JSON 静默降级 `{}` 及断流悬空 `tool_calls` 均会导致误调用或 400 死锁。
-4. **超长观测不可回读**：>20KB 的财报明细与公告正文被截断后无法按需回读，1KB–20KB 中等观测在紧急折叠时也缺乏稳定回读句柄。
-5. **缺少运行中交互控制与并发保护**：用户无法在推理中插话纠偏、排队续问或随时优雅停止，同会话并发提交缺乏互斥与请求幂等门禁。
-
----
-
-## 2. 解决方案（Solution）
-
-按**数据生命周期解耦**（长期研究历史、短期工作上下文、瞬态执行态、长期业务记忆各归其位），建设单一权威数据源的四层解耦 Runtime：
-
-1. **单一真相源事件日志 + 无状态 LangGraph 主图（Ticket 01R）**：
-   - 日常主对话废除 `PostgresSaver` 强耦合，保留 `LangGraph 1.x` 无状态执行图；PostgreSQL 单表 **`chat_entry`**（`id, conversation_id, seq, turn_id, request_id, entry_type, role, content, payload_json, usage_json, created_at, fts_tsv`）成为前端展示、全文检索与模型上下文构建的**唯一权威数据源**（通过事务内会话级 `pg_advisory_xact_lock` 分配严格递增 `seq` 与 `request_id` 唯一幂等约束）。
-   - 未来 Wave 3 若需跨天人工审批等长时中断恢复任务，单独编译独立顶层持久化工作流并按需启用 `PostgresSaver`，完成后把结论写回 `chat_entry`，不让日常聊天背负双写复杂度。
-2. **上下文构建器 + 协议保真 + 预算驱动无感翻页（Ticket 01R）**：
-   - 每次调用从最新有效 `handoff` 事件起向后投影构建模型输入；同一段内**历史消息严格不可变**：每条 `user_message` 在创建时把请求时间戳冻结进 `payload_json.model_content`（`content` 留干净原文给前端与 FTS），绝不重算历史消息；同段内完整保留供应商协议字段（`tool_calls`、`reasoning_content`）。
-   - 翻页仅在完整 Turn 边界按**预算驱动**触发：`projected_input_tokens >= 60_000` **OR**（`idle_hours >= 4` **AND** `projected_input_tokens >= 20_000`），写入 `entry_type='handoff'` 事件；新版确定性 Structured Handoff 保存聚焦标的、带日期/证据引用的已确认事实、当前假设与反证条件、未决问题以及带 Token 预算的 `recent_exchanges`，并在新段以**非指令权限的普通背景摘录**注入（绝不伪装成剥离协议字段的原生 `assistant` 消息，绝不注入为第二条 `system` 消息）。
-   - `usage_json` 全量记录 `prompt_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`completion_tokens`、`ttft_ms`，支撑后续 5 项核心成本与体验指标观测。
-3. **源头控体（Artifact + `entry_id` 分级回读）、工具硬门禁与紧急掩码（Ticket 02）**：
-   - 区分持久化阈值与展示阈值：`<=1KB` 内联展示；`1KB–20KB` 落 `chat_entry` 且支持按 `entry_id` 稳定回读；`>20KB` 外置本地持久化文件卷 `ArtifactStore`（SHA-256 寻址、原子写、严禁 `/tmp`），财报类优先输出结构化字段/章节预览并通过 `read_cached_output` 分页/按节回读。
-   - **取消固定 20 轮/10 轮强制阶梯掩码**（避免 30–50 倍缓存未命中惩罚），默认严格 Append-Only，仅在单轮工具循环或单段投影触及硬窗口安全预算（`input + reserved_output + safety_margin > model_context_limit`）时触发**紧急掩码**（写 `mask_cursor` 事件，保持 AI/Tool 完整协议组不被拆开）。
-   - 同步补齐 `finish_reason="length"` 一票拦截、坏 JSON 禁止降级 `{}` 以及只读投影层断流孤儿双修。
-4. **Pi 双队列 + 优雅取消 + 同会话互斥（Ticket 03） & 单主窗无限滚动 UI + 真测（Ticket 04）**：
-   - 保留 `redis-lock` 409 会话互斥、`RunRegistry` 取消与 `steer`/`follow-up` 双队列（区分浏览器断开与后台任务状态）；前端按 `seq` 游标无限上翻历史，最后用真实标的与真实 DeepSeek 验证 5 大成本/延迟指标。
+1. **Personal Agent 为主体，投研能力为可调用能力**：主 Agent 最核心的长期资产是对用户的理解（`User Profile`）、共同经历与认知（`Core Memory` + `Daily Memory`）、长期委托目标（`Goals`）以及可控主动性（L1–L4）；单标的财报拆解、长公告研读与多空辩论交由隔离上下文的研究子 Agent 执行。
+2. **四类数据按生命周期解耦**：
+   - **长期对话与研究事实**：PostgreSQL 单表 Append-Only `chat_entry`（RFC 9562 `UUIDv7` 主键 + 会话级 `pg_advisory_xact_lock` 分配递增 `seq` + `request_id` 幂等）；
+   - **瞬态执行态**：日常主图保持无状态 `LangGraph 1.x`（不挂 `PostgresSaver`），仅跨天人工审批等长任务按需独立编译顶层持久化工作流；
+   - **短期工作上下文**：从最近一次 `handoff` 向后投影，段内历史前缀与单轮时间戳严格冻结，同段保留 DeepSeek `reasoning_content` 与工具调用协议组；
+   - **实时业务事实（行情/持仓/资金）**：涉及实际判断时必须实时查库/调工具，严禁依赖冻结旧仓位；行情监控由确定性 Python 程序触发，严禁 LLM 常驻轮询盯盘。
 
 ---
 
-## 3. 用户故事列表（User Stories）
+## 2. Phase 5 · 6 票主干规格（`01R → 06`，含必配工程护栏）
 
-1. **单主窗无限滚动与刷新恢复**：As a 个人投资者, I want 在单一主搭子聊天窗里持续追问、刷新页面自动恢复并通过向上滚动分页翻阅历史卡片, so that 无需开新对话或切换多个聊天窗。
-2. **静默不乱翻页、长聊不失忆**：As a 个人投资者, I want 平时碎片化问两句不莫名其妙摘要失真，深度聊长后系统自动以包含标的、投资假设、反证条件与近期问答的结构化交接无感翻页, so that 回答始终连贯且费用可控。
-3. **超长结果按需翻阅与财报结构化预览**：As a 个人投资者, I want 财报/公告过长时先看核心指标与章节目录，需要时搭子能精准分页或按章节回读原文, so that 关键财务条款不会丢失。
-4. **坏参数、思考模式与断流自愈**：As a 个人投资者, I want 无论模型截断、坏 JSON、思考模式多轮还是中途断流，下一轮继续提问都稳定不报 HTTP 400, so that 投研对话永不死锁。
-5. **运行中插话、排队续问与优雅停止**：As a 个人投资者, I want 生成中随时停止、插话纠偏或排队下一问，且连点发送时系统幂等/互斥防乱写, so that 交互丝滑且记录始终准确。
+### 2.1 Ticket 01R：主 Agent 上下文基础设施（`chat_entry` + 通用 `Handoff v2`）
+- **单一真相源表 `chat_entry`**（`005_copilot_p5_runtime.sql`）：`id UUID PRIMARY KEY DEFAULT copilot_uuidv7()`、`conversation_id`、`seq`（事务锁严格递增）、`turn_id`、`request_id`（部分唯一索引防重复提交 -> `409 DUPLICATE_REQUEST`）、`entry_type`（`user_message` / `assistant_tool_call` / `tool_result` / `assistant_final` / `turn_failed` / `handoff` / `mask_cursor`）、`role`、`content`、`payload_json`、`usage_json`、`created_at`、`fts_tsv`。
+- **无状态 LangGraph 1.x 主图 + 协议保真**：`LangGraph 1.3.x` 无状态编译 + 工具 Schema 键序递归排序；每轮 `user_message` 创建时把北京时间冻结进 `payload_json.model_content`；同段保留 DeepSeek `reasoning_content` 与 `tool_calls`；`usage_json` 记录 `prompt_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`completion_tokens`、`ttft_ms`。
+- **预算驱动翻页与通用 `Handoff v2`**：仅在完整 Turn 边界按 `projected_input_tokens >= 60_000` **OR**（`idle_hours >= 4` **AND** `projected_input_tokens >= 20_000`）触发，外加独立硬预算校验。彻底去除金融强耦合（删除 `HANDOFF_LABELS`、强制标的提取、无条件 `prior` 继承与单证据轮次限制），降级为通用上下文压缩记录 `{ schema_version: 2, source_seq_start, source_seq_end, summary, recent_exchanges, related_refs, as_of }`（优先采用 Ticket 03 后台预生成的 `Handoff Draft`，无草稿时零延迟确定性截取近期原文与引用，以非指令 `historical_context` 普通背景注入）。
+- **HTTP / SSE 契约**：`POST /api/copilot/chat/stream`（兼容 `session_id`，默认 `"main"`）与 `GET /api/copilot/conversations/{conversation_id}/messages?limit=50&before_seq=...`。
 
----
+### 2.2 Ticket 02：分级 Artifact 外置、历史检索与工具健壮性防线
+- **分级外置 `ArtifactStore`**：`<=1KB` 内联；`1KB–20KB` 存 `chat_entry` 靠 `entry_id` 稳定回读；`>20KB`（`COPILOT_TOOL_OUTPUT_MAX_BYTES=20480`）按 SHA-256 原子写落本地持久卷 `.data/tool_artifacts`（严禁 `/tmp`，先写文件再提交引用，活跃引用受生命周期清理保护），财报类优先生成结构化字段/章节预览。
+- **只读回读与历史检索工具**：`read_cached_output(artifact_id?, entry_id?, offset_bytes?, limit_bytes?, section?)`（受单次与单轮累计 Token 预算约束，缺失返回 `ARTIFACT_EXPIRED`）、`search_chat_history(query)`、`read_chat_history(before_seq?, after_seq?, limit?)`。
+- **必配工具与投影护栏**：捕获 `finish_reason`，一旦 `finish_reason == "length"` 且含 `tool_calls` 整批零执行并逐条返回错误 `tool` 消息；废除坏 JSON 静默降级 `{}`；读侧只读投影执行断流孤儿双修（不篡改 `chat_entry` 原文，保持 AI/Tool 协议组与 `reasoning_content` 完整）；**取消固定 10 轮阶梯掩码**，仅在触及硬窗口安全预算时执行一次性紧急掩码（写 `mask_cursor` 事件）。
 
-## 4. 实现决策（Implementation Decisions）
+### 2.3 Ticket 03：Personal Memory MVP（提前落地）
+- **三类个人记忆（`006_personal_memory.sql`，统一 `copilot_uuidv7()` 主键）**：
+  - `User Profile`（可编辑自然语言文档，预算 `500–800` tokens，敏感画像推断先落 `status='candidate'` 待用户确认）；
+  - `Core Memory`（精选长期认知，预算 `1000–1500` tokens，保留来源 `source_entry_id`、乐观锁 `version` 与演进记录）；
+  - `Daily Memory`（按日 `YYYY-MM-DD` 记录经历与临时兴趣，默认不占常驻前缀，按需召回）。
+- **双写入通道**：通道一为主 Agent 记忆工具（`memory_search` / `memory_write` / `memory_update` / `memory_forget`，落库成功后方确认）+ 用户查看/编辑/确认/遗忘 HTTP 接口；通道二为后台异步 Dreaming（`redis-lock` 单飞 + `last_processed_seq` 增量水位线，静默期/翻页前/长任务完成后同时产出 `Daily Memory`、`Core Memory` 候选与 `Handoff Draft`）。
+- **新 Epoch 冻结注入顺序**：`System Prompt` → `固定工具 Schema` → `User Profile 冻结快照` → `Core Memory 冻结快照` → `活跃 Goals 简要索引` → `Handoff v2` → `当前段消息`；均以普通带来源背景注入（绝不发第二条 `system`）；段内用户纠正/遗忘通过新消息与实时工具立即生效。
 
-### 4.1 单一权威事件日志（`chat_entry`）与无状态主图（Ticket 01R）
+### 2.4 Ticket 04：Goals 长期委托、后台任务与主聊天运行控制
+- **Goals 与后台任务（`007_goals_and_tasks.sql`，统一 `copilot_uuidv7()` 主键）**：`agent_goal`（`goal_create` / `goal_update` / `goal_list`，跨翻页不失效）与 `background_task`（支持一次性/定时/事件触发、部分唯一 `idempotency_key` 防重、超时熔断、有限重试、完成回调与取消查询）；主聊天流绝不被后台任务阻塞；跨天人工审批长任务预留独立顶层持久化工作流入口。
+- **主聊天基础运行控制**：进程内 `RunRegistry` + `redis-lock` 会话写锁（`409 SESSION_BUSY` 防同会话并发写乱）+ `POST /api/copilot/chat/cancel/{run_id}`（`202`/`200`/`404`，流式中断立即关流、保留半截文本并落盘终态，区分浏览器刷新与显式取消）。
 
-1. **依赖与连接池**：
-   - `pyproject.toml` 升级 `langgraph>=1.0,<2`、`langgraph-checkpoint-sqlite>=3.0,<4`，新增 `psycopg-pool>=3.2,<4`；**本阶段不引入 `langgraph-checkpoint-postgres`**（日常主图保持无状态编译 `builder.compile()`，Wave 3 按需为独立顶层持久化工作流引入）。
-   - `CopilotDatabase` 维护单例 `psycopg_pool.ConnectionPool`（保留测试 `search_path` 连接参数，启用 `dict_row`），在 `CopilotService.close()` 统一关闭。
-2. **PostgreSQL 迁移 `005_copilot_p5_runtime.sql`**：
-   - 建单表 `chat_entry`：
-     - `id UUID PRIMARY KEY DEFAULT gen_random_uuid()`
-     - `conversation_id TEXT NOT NULL`（长度 `1..255`，未传默认 `"main"`，兼容 `session_id`）
-     - `seq BIGINT NOT NULL`（单会话内严格递增，写入事务内先取 `pg_advisory_xact_lock(hashtextextended('copilot:conv:' || conversation_id, 0))` 再分配 `COALESCE(MAX(seq), 0) + 1`）
-     - `turn_id TEXT NOT NULL`（归属同一次用户提问及其完整工具/回答周期）
-     - `request_id TEXT`（可选客户端幂等键）
-     - `entry_type TEXT NOT NULL CHECK (entry_type IN ('user_message', 'assistant_tool_call', 'tool_result', 'assistant_final', 'turn_failed', 'handoff', 'mask_cursor'))`
-     - `role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system_event'))`
-     - `content TEXT NOT NULL DEFAULT ''`（供前端展示与全文检索的干净正文）
-     - `payload_json JSONB NOT NULL DEFAULT '{}'::jsonb`（冻结 `model_content`、`reasoning_content`、`tool_calls`、`tool_call_id`、`tool_name`、`card`、`symbol`、`headline`、`handoff`、`error` 等结构化载荷）
-     - `usage_json JSONB NOT NULL DEFAULT '{}'::jsonb`（记录 `prompt_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`completion_tokens`、`ttft_ms`、`model`）
-     - `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`
-     - `fts_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, coalesce(payload_json->>'symbol', '') || ' ' || content || ' ' || coalesce(payload_json->>'headline', ''))) STORED`
-   - 约束与索引：`UNIQUE (conversation_id, seq)`；部分唯一索引 `UNIQUE (conversation_id, request_id) WHERE request_id IS NOT NULL`；`(conversation_id, entry_type, seq DESC)`；`(conversation_id, turn_id, seq)`；`GIN (fts_tsv)`。
-3. **持久化粒度（严禁逐 Token 写库）**：
-   - 请求接收校验通过（且 `request_id` 未重复）时持久化 `user_message`（`content` 存原始输入，`payload_json["model_content"]` 存创建时冻结的含上海时间戳模型文本）；
-   - 工具调用解析完成后持久化 `assistant_tool_call`（保留 `tool_calls` 与 `reasoning_content`）；
-   - 工具批次执行完成后持久化对应 `tool_result`；
-   - 回答收尾时**单事务原子持久化** `assistant_final`（含完整正文、`card`、`symbol`、`headline`、`reasoning_content` 与 `usage_json`）；
-   - 未恢复异常时持久化 `turn_failed`（记录错误原因与已消耗用量），便于识别未完整轮次。
+### 2.5 Ticket 05：专业投研 Sub-Agent 与无状态多空辩论
+- **独立报告归档与隔离上下文（`008_research_reports.sql`，`copilot_uuidv7()` 主键）**：支持单标的深度研究、行业/宏观研究、财报公告分析与 **2 轮无状态多空辩论（`max_rounds=2` + 3 大反证假设）**；
+- **权限与回传契约**：子 Agent 仅拿任务最小上下文、只读调用既有 FastMCP 投研工具与确定性 `Decimal` 计算，**严禁直接修改 `User Profile` / `Core Memory`**；仅回传精简结构化契约 `{ task_id, summary, key_findings, uncertainties, evidence_refs, report_id, as_of }`，完整报告存 `research_report` 供按需回读；严格遵守零荐股/附出处合规红线。
 
-### 4.2 上下文构建器、协议保真与预算驱动翻页（Ticket 01R）
-
-1. **静态前缀与冻结动态上下文**：
-   - 唯一 `SYSTEM_PROMPT` 与键序递归排序后的工具 Schema 100% 静态固定；
-   - 每次用户提问在写入 `user_message` 时将 `[请求时间: YYYY-MM-DD HH:MM Asia/Shanghai]` 冻结在 `payload_json["model_content"]` 中，后续轮次原样回放历史 `model_content`，绝不移除或重算旧消息时间戳。
-2. **DeepSeek 协议字段保真**：
-   - `_DeepSeekChatClient`（同步与流式）完整捕获并透传 `reasoning_content`（若有）、`usage.prompt_tokens`、`usage.prompt_cache_hit_tokens`、`usage.prompt_cache_miss_tokens`、`usage.completion_tokens` 及 `ttft_ms`（流式启用 `stream_options={"include_usage": True}`，未返回 `usage` 时按字符确定性估算 `prompt_tokens` 兜底）。
-   - 同 Epoch 回放 `assistant_tool_call` 与 `assistant_final` 时，若 `payload_json` 存在非空 `reasoning_content`，必须原样回传给模型；若测试或普通模型无该字段则不强行伪造。
-3. **预算驱动翻页与硬预算保护（全部环境变量可配，支持注入时钟）**：
-   - **正常翻页条件**（仅在完整 Turn 边界、不存在未闭合活跃轮次时触发）：
-     - `projected_input_tokens >= COPILOT_EPOCH_MAX_TOKENS`（默认 `60000`），**OR**
-     - `idle_hours >= COPILOT_EPOCH_IDLE_HOURS`（默认 `4`）**AND** `projected_input_tokens >= COPILOT_EPOCH_IDLE_MIN_TOKENS`（默认 `20000`）。
-   - **独立硬预算检查**：每次调用 LLM 前校验 `projected_input_tokens + COPILOT_RESERVED_OUTPUT_TOKENS(4096) + COPILOT_CONTEXT_SAFETY_MARGIN(2048) <= COPILOT_MODEL_CONTEXT_LIMIT(128000)`（供 Ticket 02 紧急掩码挂接）。
-   - **确定性 Structured Handoff 模板**（落盘为 `entry_type='handoff'`，作为新段首条 `type="historical_context"` 非指令背景用户消息注入，绝不作为第二条 `system` 消息，绝不伪造剥离协议字段的 `assistant` 消息）：
-     - 字段：`schema_version` (`1`)、`source_seq_end`、`focus_symbols`、`confirmed_facts`（每项带 `fact`、`as_of`、`evidence_ref`）、`active_hypotheses`、`invalidation_conditions`、`open_questions`、`evidence_refs`、`recent_exchanges`（受 `COPILOT_EPOCH_KEEP_RECENT_TURNS=2` 与 `COPILOT_HANDOFF_RECENT_MAX_CHARS=2400` 预算双重限制）、`as_of`。
-
-### 4.3 工具健壮性门禁、分级外置与紧急掩码（Ticket 02）
-
-1. **工具调用执行前硬门禁**：
-   - 捕获 `finish_reason`：若 `finish_reason == "length"` 且含 `tool_calls`，整批零执行并逐条返回可恢复错误 `tool` 消息；
-   - 坏 JSON / 非 `dict` 参数严禁静默降级为 `{}`，保留 `parse_error` 由护栏拦截并返回截断后的错误提示（上限 `COPILOT_RECOVERY_ERROR_MAX_CHARS=500`）。
-2. **只读投影层断流孤儿双修与紧急掩码（取消固定 10 轮强制掩码）**：
-   - 正向为悬空 `tool_calls` 原位补合成错误 `tool` 消息，反向清孤儿 `tool` 消息，保持完整 AI/Tool 协议组不被拆开，且不篡改 `chat_entry` 原始记录；
-   - **取消固定 20/10 轮强制阶梯掩码**，仅当接近或触及单次调用硬上下文预算时，对较早完整工具组执行一次性紧急折叠（可落 `mask_cursor` 事件并指向 `artifact_id` 或 `entry_id`）。
-3. **分级外置 `ArtifactStore` 与 `read_cached_output`**：
-   - `<=1KB` 内联展示；`1KB–20KB` 存 `chat_entry` 支持按 `entry_id` 回读；`>20KB`（`COPILOT_TOOL_OUTPUT_MAX_BYTES=20480`）落本地持久化卷 `COPILOT_ARTIFACT_DIR`（默认 `.data/tool_artifacts`，SHA-256 原子写，严禁 `/tmp`），财报类工具优先生成结构化字段/章节预览 + `artifact_id`。
-   - 新增只读工具 `read_cached_output`（支持按 `artifact_id` 或 `entry_id` 分页/按节回读，单次读取与单轮累计受预算上限约束；缺失或过期返回 `ARTIFACT_EXPIRED`）。
-
-### 4.4 双队列、优雅取消与同会话并发互斥（Ticket 03）
-
-1. **同会话并发互斥**：复用 `redis-lock`（`lock:copilot:session:{conversation_id}`，TTL `180s`）+ `RunRegistry`；并发发起返回 `409 (SESSION_BUSY)` 含 `active_run_id`；`finally` 必释放。
-2. **优雅取消与零孤儿**：`POST /api/copilot/chat/cancel/{run_id}`（`202` / `200` / `404`）；流式取消立即关流、保留半截文本并写 `assistant_final`（标记 `cancelled`）或 `turn_failed`；工具阶段取消为未执行 `tool_call_id` 补写中止结果；区分浏览器刷新断开与后台任务显式取消。
-3. **Pi 双队列**：`steering_queue`（工具批写完后安全边界注入并推 `steer_applied`）与 `follow_up_queue`（本轮回答与 `card` 完成后推 `turn_start` 续跑直至清空再发 `done`）。
-
-### 4.5 对外 HTTP / SSE 接口与前端最小联动契约
-
-| 端点 | 方法 | 请求 / 参数 | 响应与错误码 |
-| --- | --- | --- | --- |
-| `/api/copilot/chat/stream` | `POST` | `{ message, symbol?, session_id?, conversation_id?, request_id? }`（`session_id` 兼容映射为 `conversation_id`，均未传默认 `"main"`） | `text/event-stream`；参数非法返回 `400`；重复 `request_id` 返回 `409 (DUPLICATE_REQUEST)`；同会话并发（Ticket 03）返回 `409 (SESSION_BUSY)` |
-| `/api/copilot/conversations/{conversation_id}/messages` | `GET` | `limit`（默认 `50`，`1..200`）、`before_seq`（可选，正整数游标） | 返回 `{ conversation_id, epoch_seq, latest_seq, has_more, next_before_seq, projected_input_tokens, items }`（按 `seq` 正序返回跨 Epoch 可见问答与卡片） |
-| `/api/copilot/chat/cancel/{run_id}` | `POST` | 路径参数 `run_id`（Ticket 03） | `202` / `200` / `404` |
-| `/api/copilot/chat/{run_id}/steer` | `POST` | `{ message }`（Ticket 03） | `202` / `404` / `409` |
-| `/api/copilot/chat/{run_id}/follow-up` | `POST` | `{ message }`（Ticket 03） | `202` / `404` / `409` |
-
-- **SSE 事件契约**：
-  - `agent_start`：`run_id`、`session_id`、`conversation_id`、`turn_id`、`epoch_seq`、`epoch_rotated`；
-  - `done`：保留原有 `run_id`、`evidence_count`、`compliance_triggered`、`duration_ms`，新增 `usage`（含 `prompt_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`completion_tokens`、`ttft_ms`）；
-  - Ticket 03 增量事件：`turn_start`、`steer_applied`、`run_cancelled`。
+### 2.6 Ticket 06：确定性触发主动服务与完整工作台 UI
+- **确定性监控触发 + 历史观点关联**：行情异动阈值、自选新公告与活跃 `Goals` 到期由 Python 调度程序确定性检查（严禁 LLM 常驻轮询盯盘），仅命中实质变化才触发研究 Agent 并检索 `Core`/`Daily Memory` 历史观点。
+- **L1–L4 自主性与防骚扰三门禁（`009_proactive_notifications.sql`）**：L1–L2 自动整理与关联，L3 在授权目标内执行研究与提醒，L4（新增长期外联/付费/实际交易）硬拦截需显式授权；叠加免打扰时段（默认 `22:00–08:00`）、每日主动消息上限（`COPILOT_PROACTIVE_DAILY_LIMIT=3`）与 24h 事件指纹去重冷静期。
+- **单主窗完整工作台 UI + 真测验收**：单无限滚动主聊天（`before_seq` 上翻 + 停止生成）+ Memory（可编辑/确认/遗忘）/ Goals & Tasks / Artifacts & Reports 轻量视图 + Vitest 绿灯 + 真实标的与 DeepSeek 全链路 5 指标冒烟。
 
 ---
 
-## 5. 测试决策（Testing Decisions）
+## 3. 明确延后至 Phase 5.5 / Phase 6 的项（与上方 6 票零重叠、零残留）
 
-测试以 FastAPI HTTP+SSE 路由与真实 `PostgreSQL 16` + 双 `Redis` 为核心接缝，仅外缘 LLM/行情源用可控测试替身（交付前补真 DeepSeek + 真实标的冒烟）：
-
-1. **Ticket 01R 必测**：
-   - `chat_entry` 迁移空库初始化 + `001..004 -> 005` 增量升级 + Phase 4 全套零回归；
-   - 多轮连续追问：第 2 轮收到第 1 轮冻结的 `model_content`（历史时间戳**零改写**）与完整 `reasoning_content` / `tool_calls` 协议组；单轮卡片证据不串台；`request_id` 重复提交幂等拦截（`409 DUPLICATE_REQUEST`）；
-   - 并发 `seq` 分配无冲突；`/messages` 按 `before_seq` 游标分页正序返回跨 Epoch 可见历史且不泄露内部协议行；
-   - 预算翻页边界：短会话（`idle >= 4h` 但 `< 20K` tokens）**不误翻页**；`idle >= 4h` 且 `>= 20K` 触发翻页；`>= 60K` 触发翻页；活跃未闭合轮次不翻页；翻页后新段仅 1 条 `system` 消息，Structured Handoff（含聚焦标的/事实/假设/反证/未决问题/受限 `recent_exchanges`）作为非指令背景摘录注入，且不伪造剥离协议字段的 `assistant` 消息；
-   - `usage_json` 正确记录缓存命中/未命中 Token 与 `ttft_ms`。
-2. **Ticket 02–04 必测**：分级外置与 `entry_id`/`artifact_id` 回读、财报结构化预览、截断与坏 JSON 拦截、孤儿双修、紧急掩码、取消与双队列、前端 `seq` 游标上翻、以及真实标的 + 真实 DeepSeek 的 5 项成本/延迟指标实测。
-
----
-
-## 6. 范围之外（Out of Scope）
-
-1. **Phase 5 Wave 2**：公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、`halfvec(1024)`、Docling 长 PDF 解析、SimHash 去重。
-2. **Phase 5 Wave 3**：个人持仓 `user_portfolio`（仓位判断必须实时查表，禁止冻结过期持仓）、交易日志、异步冷记忆 `episodic_memory`/`research_note` + `search_memory`、个人投研 Wiki、无状态 2 轮多空辩论子图、以及需要跨天人工审批时独立编译的顶层持久化工作流（按需启用 `PostgresSaver`）。
-3. **明确暂不实施**：通用事件溯源框架、分支会话树（`parent_id`）、模型主动调用 `compact` 工具、链式不可变摘要块、固定 10 轮强制掩码。
-
----
-
-## 7. 补充说明（Further Notes）
-
-1. **向后兼容**：`POST /api/copilot/chat/stream` 兼容旧 `session_id`（不传默认 `"main"`），既有 Phase 4 测试全绿。
-2. **成本观测优先于单一缓存命中率**：重点监控「单次完整投研任务成本、每次任务模型调用次数、缓存未命中 Token、首 Token 延迟 P95、跨 Epoch 研究连续性」5 项核心指标。
+1. **Phase 5.5（自用体验驱动加固）**：
+   - 运行中交互双队列增强：Pi 插话纠偏（`steer`）与排队续问（`follow-up`）；
+   - ¥0 免费资讯供给与 RAG 纠偏：公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线 `raw+adjust_factor` / ETF 持仓 / EOD 快照落 PG。
+2. **Phase 6 & 6+**：持仓实时查询诊断与交易复盘闭环、2C2G 云端部署与飞书/邮件推送、L1–L4 金融模型效果升级（推理路由 → 金融 Skill → `FinS-Pilot` 多 Seed 评测 → SFT+GRPO）。
