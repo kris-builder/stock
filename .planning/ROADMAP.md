@@ -19,9 +19,18 @@
 
 | 顺序 | 对应课程（源码共研） | 核心工程交付（逐项清单，不漏项） | 面试/架构进阶重点 |
 | --- | --- | --- | --- |
-| **Wave 1** | **Lesson 2**：`Pi` `agent-loop.ts`/`agent.ts` + `DeerFlow` `summarization`/`dangling_tool_call` + `LangGraph PostgresSaver` | **Agent Runtime 运行时三件套**：① **上下文管理**（`PostgresSaver` 按 `session_id` 多轮持久化、`dangling_tool_call` 断流孤儿消息修复、静态前缀锁 KV-Cache 禁止放动态时间戳、短程 ≤20 轮 Append-Only、长程块级可恢复掩码 Block Masking、超长截断存 `redis-cache` + `read_cached_output` 分页回读）；② **消息队列**（`steer` 运行中插话纠偏 + `followUp` 排队续问）；③ **运行控制**（活跃 Run 注册表、`cancel/{run_id}` 优雅中断、同会话并发互斥锁） | 有状态 Agent 生命周期、KV-Cache 经济学、中断恢复与并发控制 |
-| **Wave 2** | **Lesson 3**：金融 AI Agent 三区边界 + Progressive Disclosure + 双时态/四级信源治理 | **¥0 免费资讯供给与 RAG 边界重构**：① **目录 SQL 与正文 RAG 彻底解耦**（东财短新闻剥离出 PG 公告表；公告目录走结构化 SQL `ORDER BY published_at DESC` + 报告期/类型硬过滤，停止对 1 行标题做 RAG）；② **三层渐进加载**（工具默认 `response_format="index"` 返回 50–70 tokens L1 索引卡，按需调 `read_document_detail(doc_id)` 精读 L3）；③ **新闻供给治理**（URL/标题/64-bit SimHash ≤18h 去重折叠 + `T1–T4` 权威分级 + 双时态 `as_of` 与查询感知衰减 + 免费全网搜索可选每日硬熔断开关）；④ **唤醒真长文 RAG**（入库移出对话关键路径异步化，支持重点公告真实正文 + 手动上传 PDF 研报经开源 IBM Docling 解析入库，让既有父子块 + 整表保护真正生效；禁 GraphRAG）；⑤ **补齐小缺口**（个股 `get_financial_metrics` 附单季净利润环比/净现比 + 五元组数值溯源绑定） | Agentic RAG 落位、Token 成本压降 85%+、防“数对账错”与信源冲突消解 |
-| **Wave 3** | **Lesson 4**：`DeerFlow 2.0` / `TradingAgents` Sub-Agent 上下文隔离与循环收敛 | **三表记忆 + 持仓诊断 + 投研产物 + 多空辩论冷静器**：① `user_portfolio` / `trade_journal` / `user_profile` 三表落库，动态注入用户侧（保护静态前缀缓存）+ 确定性仓位集中度/回撤诊断与纪律提醒；② PG `research_note` 表 + 无路径工具 `save_research_note`（长笔记可进父子块 RAG）+ 前端 `.md`/`.csv` 一键导出；③ **多空辩论冷静器**（`LangGraph` 并行扇出多头/空头隔离 Sub-Agent，仅回传 ≤1,000 tokens 结论与 `doc_id`，`max_rounds=2` 收敛 + 冲突观点并列呈现） | 多 Agent 上下文隔离、结构化状态记忆、循环图收敛控制 |
+| **Wave 1** | **Lesson 2**：`Pi` `agent-loop.ts`/`agent.ts` + `DeerFlow` `summarization`/`dangling_tool_call` + `LangGraph PostgresSaver` + `Hermes` 分层记忆 | **Agent Runtime 运行时三件套 + 连续多角色底座（`Spec 0006`）**：① **多轮持久化与免开新对话**（`PostgresSaver` + `psycopg-pool`、少而精轻多角色 `main`/`financial`/`radar`、按角色隔离 `conversation_id` 与跨日/闲置6h/满40轮后台静默换 `epoch_id`、`chat_turn_archive` 跨角色零延迟动态同步）；② **上下文投影与工具健壮性**（`finish_reason="length"` 整批禁执行 + 坏 JSON 禁静默降级 `{}`、静态前缀锁与冻结日期、`DanglingToolCall` 断流孤儿双修、短程 ≤20 轮 Append-Only + 长程块级可恢复掩码、本地持久化卷 `ArtifactStore` + `read_cached_output` 分页回读）；③ **Pi 双队列与运行控制**（`steer`/`follow-up`、`cancel/{run_id}` 源头零孤儿中断、`redis-lock` 同会话 `409` 互斥、前端最小联动） | 有状态 Agent 生命周期、KV-Cache 经济学、中断恢复、并发控制与跨角色共享记忆 |
+| **Wave 2** | **Lesson 3**：金融 AI Agent 三区边界 + Progressive Disclosure + 双时态/四级信源治理 | **¥0 免费资讯供给与 RAG 边界重构**：① **目录 SQL 与正文 RAG 彻底解耦**（东财短新闻剥离出 PG 公告表；公告目录走结构化 SQL `ORDER BY published_at DESC` + 报告期/类型硬过滤，停止对 1 行标题做 RAG）；② **三层渐进加载**（工具默认 `response_format="index"` 返回 50–70 tokens L1 索引卡，按需调 `read_document_detail(doc_id)` 精读 L3）；③ **新闻供给治理**（URL/标题/64-bit SimHash ≤18h 去重折叠 + `T1–T4` 权威分级 + 双时态 `as_of` 与查询感知衰减 + 财联社 14–30 天无向量滚动 SQL 表 + 免费全网搜索可选每日硬熔断开关）；④ **唤醒真长文 RAG 与底层优化**（入库移出对话关键路径异步化，支持重点公告真实正文 + 手动上传 PDF 研报经开源 IBM Docling 解析入库，`halfvec(1024)` + 中文分词 `tsvector`；禁 GraphRAG）；⑤ **数据存储顺手加固**（ETF 持仓快照落 PG、盘后日报快照表 `eod_brief_snapshot`、K 线 `raw + adjust_factor` 与 15:35 交易日历窗口重构、补个股单季环比/净现比与五元组数值溯源） | Agentic RAG 落位、Token 成本压降 85%+、防“数对账错”与信源冲突消解 |
+| **Wave 3** | **Lesson 4**：`DeerFlow 2.0` / `TradingAgents` Sub-Agent 上下文隔离 + `Hermes` 四层记忆与个人投研 Wiki | **Hermes 四层记忆 + 个人投研 Wiki + 多空辩论冷静器**：① `user_portfolio` / `trade_journal` / `user_profile` 三表落库，每个 Epoch 开头冻结注入用户侧（保护静态前缀缓存）+ 确定性仓位集中度/回撤诊断与纪律提醒；② `search_past_conversations` 跨角色历史冷检索 + 个人投研 Wiki（`wiki_page` 按标的/主题/复盘沉淀互联 Markdown 知识库并接入混合 RAG，支持 `.md`/`.csv` 导出）；③ **完整搭子矩阵与多空辩论冷静器**（启用 `debate` 与 `portfolio` 角色；`LangGraph` 并行扇出多头/空头隔离 Sub-Agent，仅回传 ≤1,000 tokens 结论与 `doc_id`，`max_rounds=2` 收敛 + 冲突观点并列呈现） | 多 Agent 上下文隔离、复利型个人知识库、循环图收敛控制 |
+
+## Phase 5 Wave 1 Dependency Wave 映射（`Spec 0006`）
+
+| 顺序 | 票据 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| Wave 1.1 | `01-postgres-saver-personas-and-silent-epoch` | `None` | `ready-for-agent` |
+| Wave 1.2 | `02-projection-resilience-masking-and-artifacts` | `01` | `ready-for-agent` |
+| Wave 1.3 | `03-run-control-cancel-mutex-and-dual-queues` | `02` | `ready-for-agent` |
+| Wave 1.4 | `04-workbench-runtime-ui-and-e2e-smoke` | `03` | `ready-for-agent` |
 
 ## Phase 4 Dependency Wave 映射（已收官）
 
