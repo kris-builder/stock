@@ -2,8 +2,10 @@
 import logging
 from typing import Annotated, Literal
 
+import anyio
 import psycopg
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -18,6 +20,9 @@ from .service import CopilotService
 logger = logging.getLogger(__name__)
 DisplayText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
 IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=200)]
+ChatIdentifier = Annotated[str, StringConstraints(
+    min_length=1, max_length=255, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$",
+)]
 
 
 class AnnouncementRequest(BaseModel):
@@ -37,13 +42,33 @@ class WatchlistRequest(BaseModel):
 
 
 class ChatStreamRequest(BaseModel):
-    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000, pattern=r"^[^\x00]+$")]
+    message: Annotated[str, StringConstraints(
+        min_length=1, max_length=2000, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$",
+    )]
     symbol: str | None = None
-    session_id: str | None = None
+    session_id: ChatIdentifier | None = None
+    conversation_id: ChatIdentifier | None = None
+    request_id: ChatIdentifier | None = None
 
 
 def error_response(status, code, message, details=None):
     return JSONResponse({"error": {"code": code, "message": message, "details": details or []}}, status_code=status)
+
+
+class ChatStreamingResponse(StreamingResponse):
+    def __init__(self, stream):
+        super().__init__(
+            stream, media_type="text/event-stream; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self.stream = stream
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.stream.close)
 
 
 class CopilotRoute(APIRoute):
@@ -164,10 +189,19 @@ def create_copilot_router() -> APIRouter:
     @router.post("/chat/stream")
     def chat_stream(payload: ChatStreamRequest, service: Service):
         symbol = canonical_symbol(payload.symbol) if payload.symbol is not None else None
-        return StreamingResponse(
-            service.agent.stream_chat(payload.message, symbol, payload.session_id),
-            media_type="text/event-stream; charset=utf-8",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        return ChatStreamingResponse(
+            service.agent.stream_chat(
+                payload.message, symbol, payload.session_id,
+                conversation_id=payload.conversation_id, request_id=payload.request_id,
+            ),
         )
+
+    @router.get("/conversations/{conversation_id:path}/messages")
+    def conversation_messages(
+        conversation_id: ChatIdentifier, service: Service,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        before_seq: Annotated[int | None, Query(ge=1)] = None,
+    ):
+        return service.chat_store.list_messages(conversation_id, limit=limit, before_seq=before_seq)
 
     return router

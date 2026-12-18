@@ -37,7 +37,7 @@ class CopilotToolbox:
         """Derive OpenAI-compatible tool schemas from FastMCP (single source of truth)."""
         if self._cached_openai_schemas is None:
             mcp = create_mcp_server(self.service, max_output_bytes=self.max_output_bytes)
-            self._cached_openai_schemas = export_openai_tool_schemas(mcp)
+            self._cached_openai_schemas = json.loads(json.dumps(export_openai_tool_schemas(mcp), sort_keys=True))
         return list(self._cached_openai_schemas)
 
     def search_symbol(self, query: str, limit: int = 10) -> dict[str, Any]:

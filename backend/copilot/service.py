@@ -7,7 +7,8 @@ from redis import Redis
 
 from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
-from .agent import ChatLLMProtocol, CopilotAgent
+from .agent import SYSTEM_PROMPT, ChatLLMProtocol, CopilotAgent
+from .chat_store import ChatEntryStore
 from .announcements import Announcements
 from .breakdown import FinancialBreakdown
 from .brief import EodBriefService
@@ -90,8 +91,9 @@ class CopilotService:
             self.database, self.watchlist, self.market, self.announcements, self.cache_redis,
         )
         self.toolbox = CopilotToolbox(self)
+        self.chat_store = ChatEntryStore(self.database, SYSTEM_PROMPT, self.toolbox.openai_tool_schemas)
         self.agent = CopilotAgent(
-            self.toolbox, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
+            self.toolbox, self.chat_store, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
         )
         self._initialize = Lock()
         self._ready = False
@@ -119,6 +121,7 @@ class CopilotService:
         return self
 
     def close(self):
+        self.database.close()
         self.cache_redis.close()
         self.lock_redis.close()
 

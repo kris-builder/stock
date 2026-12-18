@@ -1,16 +1,37 @@
 
 from importlib.resources import files
+from threading import Lock
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 
 class CopilotDatabase:
     def __init__(self, url: str):
         self.url = url
+        self.pool = ConnectionPool(
+            url, kwargs={"row_factory": dict_row, "connect_timeout": 5},
+            min_size=0, max_size=12, timeout=5, open=False,
+        )
+        self._pool_lock = Lock()
+        self._closed = False
 
     def connect(self, *, autocommit: bool = False):
-        return psycopg.connect(self.url, connect_timeout=5, row_factory=dict_row, autocommit=autocommit)
+        with self._pool_lock:
+            if self._closed:
+                raise psycopg.OperationalError("Copilot database is closed")
+            if not autocommit:
+                self.pool.open()
+                return self.pool.connection()
+        # The legacy sync paths hold session-level locks until disconnect and
+        # may borrow a pooled transaction while the lock is held.
+        return psycopg.connect(self.url, connect_timeout=5, row_factory=dict_row, autocommit=True)
+
+    def close(self):
+        with self._pool_lock:
+            self._closed = True
+            self.pool.close()
 
     def migrate(self) -> list[str]:
         migrations = sorted(

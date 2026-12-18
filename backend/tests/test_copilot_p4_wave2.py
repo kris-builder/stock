@@ -31,6 +31,7 @@ INITIAL = "001_copilot_p0_core.sql"
 ADDITIVE = "002_copilot_p4_financials_rag.sql"
 RAG_WINDOW = "003_copilot_p4_rag_window.sql"
 PARENT_CHILD = "004_copilot_p4_parent_child.sql"
+RUNTIME = "005_copilot_p5_runtime.sql"
 
 
 def report(period, revenue, profit, cost, equity, cash, pe=None, pb=None):
@@ -246,7 +247,7 @@ def test_migration_blank_database_and_retry(database_url):
     database = CopilotDatabase(database_url)
     with ThreadPoolExecutor(max_workers=3) as pool:
         applied = list(pool.map(lambda _: database.migrate(), range(3)))
-    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW, PARENT_CHILD]) == 1
+    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME]) == 1
     assert applied.count([]) == 2
 
 
@@ -268,7 +269,7 @@ def test_migration_upgrades_existing_rows(database_url):
             INSERT INTO financial_metric_snapshot (symbol, report_period, revenue, roe, source_title, source_url)
             VALUES ('600519.SH', '2026-09-30', 120.123456, 99, 'legacy', 'https://example.test/legacy')
         """)
-    assert database.migrate() == [ADDITIVE, RAG_WINDOW, PARENT_CHILD]
+    assert database.migrate() == [ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME]
     assert Announcements(database, None).search("600519.SH", "净利润", 1)["items"][0]["has_table"]
     with database.connect() as conn:
         row = conn.execute("SELECT revenue, operating_cost FROM financial_metric_snapshot").fetchone()
