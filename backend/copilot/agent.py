@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
 import json
 import logging
+import math
 import operator
 import os
 import re
@@ -18,11 +19,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from backend.market.models import MarketError
+from .artifacts import preview_output
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
 from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
-from .guardrails import ToolCallGuardrail
-from .mcp_server import CopilotToolbox
+from .guardrails import (ToolCallGuardrail, TurnToolBudget, parse_tool_arguments, recovery_error,
+                         truncate_middle_utf8)
+from .mcp_server import HISTORY_TOOLS, CopilotToolbox, ToolExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -171,15 +174,18 @@ class _DeepSeekChatClient:
         started = time.perf_counter()
         with (client if self._http_client is None else nullcontext(client)):
             completion = client.chat.completions.create(**self._create_kwargs(messages, tools, stream=False))
-        message = completion.choices[0].message
+        choice = completion.choices[0]
+        message = choice.message
         response = {
             "content": message.content or "",
+            "finish_reason": getattr(choice, "finish_reason", None),
             "tool_calls": [tc.model_dump(exclude_none=True) for tc in (message.tool_calls or [])],
             "usage": completion.usage.model_dump(exclude_none=True) if completion.usage else {},
         }
         reasoning = getattr(message, "reasoning_content", None)
         if reasoning is not None:
             response["reasoning_content"] = reasoning
+        response["actual_prompt_tokens"] = response["usage"].get("prompt_tokens")
         response["usage"] = _usage(
             response, messages, tools, completion.model or self.model,
             int((time.perf_counter() - started) * 1000),
@@ -201,6 +207,7 @@ class _DeepSeekChatClient:
         usage = {}
         ttft_ms = None
         model = self.model
+        finish_reason = None
         try:
             with (client if self._http_client is None else nullcontext(client)), client.chat.completions.create(
                 **self._create_kwargs(messages, tools, stream=True),
@@ -212,6 +219,7 @@ class _DeepSeekChatClient:
                     choices = chunk.choices or []
                     if not choices:
                         continue
+                    finish_reason = getattr(choices[0], "finish_reason", None) or finish_reason
                     delta = choices[0].delta
                     if delta is None:
                         continue
@@ -241,20 +249,25 @@ class _DeepSeekChatClient:
                         if not tool_calls_by_index:
                             yield {"type": "delta", "delta": text_delta}
 
-        except Exception:
-            if ttft_ms is not None:
-                partial = {
-                    "content": "".join(content_parts), "reasoning_content": "".join(reasoning_parts),
-                    "tool_calls": list(tool_calls_by_index.values()), "usage": usage,
-                }
-                yield {"type": "partial_usage", "usage": _usage(partial, messages, tools, model, ttft_ms)}
-            raise
+        except (httpx.HTTPError, openai.APIError):
+            if not tool_calls_by_index:
+                if ttft_ms is not None:
+                    partial = {
+                        "content": "".join(content_parts), "reasoning_content": "".join(reasoning_parts),
+                        "usage": usage,
+                    }
+                    yield {"type": "partial_usage", "usage": _usage(partial, messages, tools, model, ttft_ms)}
+                raise
+            finish_reason = None
 
         assembled_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
         response = {
             "type": "done",
             "content": "".join(content_parts),
             "tool_calls": assembled_calls,
+            "finish_reason": finish_reason,
+            "stream_complete": finish_reason is not None,
+            "actual_prompt_tokens": usage.get("prompt_tokens"),
             "usage": usage,
         }
         if reasoning_parts:
@@ -280,6 +293,7 @@ class AgentState(TypedDict, total=False):
     wrap_up_done: bool
     streamed_live: bool
     final_reasoning: str | None
+    token_calibration: float
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -297,22 +311,47 @@ def _extract_symbol_from_text(text: str) -> str | None:
 
 
 def _normalize_tool_call(raw: dict[str, Any]) -> dict[str, Any]:
-    if "function" in raw and isinstance(raw["function"], dict):
-        name = raw["function"].get("name", "")
-        args = raw["function"].get("arguments", {})
-    else:
-        name = raw.get("name", "")
-        args = raw.get("arguments", {})
-    if isinstance(args, str):
-        try:
-            args = json.loads(args) if args.strip() else {}
-        except json.JSONDecodeError:
-            args = {}
+    function = raw.get("function")
+    fields = function if isinstance(function, dict) else raw
+    name = fields.get("name")
+    arguments = fields.get("arguments", "{}")
+    parse_error = None
+    try:
+        parsed = parse_tool_arguments(arguments)
+    except (ValueError, TypeError, RecursionError) as exc:
+        parsed = None
+        parse_error = str(exc)
     return {
-        "id": raw.get("id") or f"call_{uuid4().hex[:12]}",
-        "name": name,
-        "arguments": args if isinstance(args, dict) else {},
+        "id": raw.get("id"),
+        "name": name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) else "unknown",
+        "arguments": parsed,
+        "parse_error": parse_error,
+        "raw_arguments": arguments,
     }
+
+
+def _valid_tool_call_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value))
+        and value.lower() not in {"none", "null", "undefined", "missing", "missing_tool_call_id", "unknown"}
+    )
+
+
+def _tool_batch_error(response: dict, calls: list[dict]) -> tuple[str, str] | None:
+    terminal = response.get("finish_reason")
+    if terminal is None or response.get("stream_complete") is False:
+        return "TOOL_CALL_MISSING_FINISH_REASON", "Model did not finish the tool batch"
+    if terminal == "length":
+        return "TOOL_CALL_TRUNCATED", "Model reached its output limit before completing tool calls"
+    if terminal not in ("tool_calls", "stop"):
+        return "TOOL_CALL_ABORTED_TERMINAL_STATE", f"Model ended the batch with finish_reason={terminal}"
+    ids = [call["id"] for call in calls]
+    if not all(map(_valid_tool_call_id, ids)):
+        return "INVALID_TOOL_CALL_ID", "Tool batch contains a missing or invalid call ID"
+    if len(ids) != len(set(ids)):
+        return "DUPLICATE_TOOL_CALL_ID", "Tool batch contains a duplicate call ID"
+    return None
 
 
 def _chunk_text(text: str, size: int = 18) -> list[str]:
@@ -521,6 +560,12 @@ class CopilotAgent:
         llm = self._resolve_llm()
         tool_schemas = self.toolbox.openai_tool_schemas()
         transient_attempts = 0
+        consecutive_bad_batches = 0
+        max_bad_batches = _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
+        budget = TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000))
+        execution_context = ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq)
+        calibration = turn.token_calibration
+        applied_mask_seq = 0
         max_transient_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
 
         def record_usage(usage: dict) -> None:
@@ -531,12 +576,13 @@ class CopilotAgent:
                 turn_usage[field] += usage[field]
 
         def plan_or_model(state: AgentState) -> dict[str, Any]:
-            nonlocal transient_attempts
+            nonlocal transient_attempts, consecutive_bad_batches, calibration, applied_mask_seq
             step = state.get("step", 0)
             force_wrap_up = (
                 step >= self.max_steps
                 or guardrail.loop_hard_stopped
                 or guardrail.calls_exhausted
+                or consecutive_bad_batches >= max_bad_batches
             )
 
             if llm is not None:
@@ -553,8 +599,16 @@ class CopilotAgent:
                         call_messages.append({"role": "user", "content": loop_warning})
                     active_tools = tool_schemas
 
-                if not self.chat_store.within_model_budget(input_tokens(call_messages, active_tools)):
-                    raise MarketError(400, "CONTEXT_BUDGET_EXCEEDED", "Conversation exceeds the model input budget")
+                for index, message in enumerate(call_messages):
+                    if 0 < message.get("_mask_group_seq", 0) <= applied_mask_seq:
+                        call_messages[index] = dict(message, content=message["_mask_content"])
+                        call_messages[index].pop("_mask_group_seq")
+                        call_messages[index].pop("_mask_content")
+                call_messages, new_mask_seq = self.chat_store.apply_emergency_mask(
+                    turn, call_messages, active_tools, calibration,
+                )
+                applied_mask_seq = max(applied_mask_seq, new_mask_seq)
+                estimated = input_tokens(call_messages, active_tools)
                 writer = get_stream_writer()
                 started = time.perf_counter()
                 ttft_ms = None
@@ -610,35 +664,53 @@ class CopilotAgent:
                         resp, call_messages, active_tools, getattr(llm, "model", type(llm).__name__),
                         ttft_ms,
                     ))
+                    actual = resp.get("actual_prompt_tokens", (resp.get("usage") or {}).get("prompt_tokens"))
+                    if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
+                        calibration = min(2.5, max(0.5, actual / max(1, estimated)))
                     raw_calls = [] if force_wrap_up else (resp.get("tool_calls") or [])
                     reasoning = resp.get("reasoning_content")
                     if raw_calls and step < self.max_steps:
                         normalized = [_normalize_tool_call(call) for call in raw_calls]
+                        batch_error = _tool_batch_error(resp, normalized)
+                        consecutive_bad_batches = consecutive_bad_batches + 1 if batch_error else 0
                         protocol_calls = []
-                        for raw, call in zip(raw_calls, normalized, strict=True):
-                            arguments = (raw.get("function") or {}).get("arguments")
+                        assigned_ids = set()
+                        for call in normalized:
+                            if batch_error:
+                                # Rejected batches still need unambiguous IDs in the model protocol.
+                                if not _valid_tool_call_id(call["id"]) or call["id"] in assigned_ids:
+                                    call["id"] = f"recovery_{uuid4().hex}"
+                                call["batch_error"] = batch_error
+                            assigned_ids.add(call["id"])
+                            args = call["raw_arguments"]
+                            safe_args = "{}"
+                            if not call["parse_error"] and (not isinstance(args, str) or args.strip()):
+                                safe_args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
                             protocol_calls.append({
                                 "id": call["id"], "type": "function",
-                                "function": {
-                                    "name": call["name"],
-                                    "arguments": arguments if isinstance(arguments, str) else json.dumps(
-                                        call["arguments"], ensure_ascii=False,
-                                    ),
-                                },
+                                "function": {"name": call["name"], "arguments": safe_args},
                             })
                         content = resp.get("content") or ""
-                        payload = {"tool_calls": protocol_calls}
+                        protocol = {"tool_calls": protocol_calls}
                         if reasoning is not None:
-                            payload["reasoning_content"] = reasoning
+                            protocol["reasoning_content"] = reasoning
+                        # Serialize the raw provider payload as a string so malformed JSON remains auditable.
+                        payload = {
+                            **protocol, "raw_tool_calls": json.dumps(raw_calls, ensure_ascii=True),
+                            "finish_reason": resp.get("finish_reason"),
+                        }
                         self.chat_store.append(
                             turn.conversation_id, turn.turn_id, "assistant_tool_call", content, payload=payload,
                         )
                         return {
                             "mode": "llm",
                             "pending_tool_calls": normalized,
-                            "messages": [{"role": "assistant", "content": content, **payload}],
+                            "messages": [{"role": "assistant", "content": content, **protocol}],
                             "streamed_live": streamed_live,
+                            "token_calibration": calibration,
                         }
+                    if resp.get("stream_complete") is False:
+                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted")
                     chunks = resp.get("chunks")
                     return {
                         "mode": "llm",
@@ -648,6 +720,7 @@ class CopilotAgent:
                         "wrap_up_done": force_wrap_up,
                         "streamed_live": streamed_live,
                         "final_reasoning": reasoning,
+                        "token_calibration": calibration,
                     }
 
             if step == 0:
@@ -694,8 +767,11 @@ class CopilotAgent:
                 writer({"type": "tool_event", **start_event})
 
                 started = time.perf_counter()
-                decision = guardrail.check(tool_call_id, tool_name, raw_args)
-                if not decision.allowed:
+                batch_error = call.get("batch_error")
+                decision = None if batch_error else guardrail.check(
+                    tool_call_id, tool_name, call.get("arguments"), parse_error=call.get("parse_error"),
+                )
+                if batch_error or not decision.allowed:
                     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
                     end_event = {
                         "event": "tool_end",
@@ -710,7 +786,12 @@ class CopilotAgent:
                     }
                     emitted_events.append(end_event)
                     writer({"type": "tool_event", **end_event})
-                    if decision.tool_message is not None:
+                    if batch_error:
+                        slot_messages[idx] = {
+                            "role": "tool", "tool_call_id": tool_call_id, "name": tool_name,
+                            "content": recovery_error(*batch_error, tool_call_id),
+                        }
+                    else:
                         slot_messages[idx] = decision.tool_message
                 else:
                     allowed_tasks.append((idx, call, decision))
@@ -725,7 +806,8 @@ class CopilotAgent:
                 ev_list: list[str] = []
                 cit_list: list[dict[str, str]] = []
                 try:
-                    res = self.toolbox.execute(tool_name, decision.args)
+                    kwargs = {"context": execution_context} if tool_name in HISTORY_TOOLS else {}
+                    res = self.toolbox.execute(tool_name, decision.args, **kwargs)
                 except Exception as exc:
                     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
                     end_event = {
@@ -743,10 +825,7 @@ class CopilotAgent:
                         "role": "tool",
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
-                        "content": json.dumps(
-                            {"status": "error", "tool_call_id": tool_call_id, "reason": str(exc)},
-                            ensure_ascii=False,
-                        ),
+                        "content": recovery_error("TOOL_EXECUTION_FAILED", str(exc), tool_call_id),
                     }
                     return idx, msg, ev_list, cit_list, end_event
 
@@ -766,7 +845,7 @@ class CopilotAgent:
                     "role": "tool",
                     "tool_call_id": tool_call_id,
                     "name": tool_name,
-                    "content": res.text,
+                    "content": getattr(res, "raw_text", None) or res.text,
                 }
                 self._collect_evidence(tool_name, res.data, ev_list, cit_list)
                 return idx, msg, ev_list, cit_list, end_event
@@ -791,10 +870,10 @@ class CopilotAgent:
                         emitted_events.append(end_event)
 
             # Phase 3 (ordered): reassemble tool messages & evidence in exact original tool_call_id order.
-            new_messages = [m for m in slot_messages if m is not None]
             outcomes = {event["data"]["tool_call_id"]: event["data"]
                         for event in emitted_events if event["event"] == "tool_end"}
             entries = []
+            new_messages = []
             for msg, evidence in zip(slot_messages, slot_evidence, strict=True):
                 if msg is None:
                     continue
@@ -802,8 +881,37 @@ class CopilotAgent:
                 payload = {key: outcome[key] for key in ("tool_call_id", "tool_name", "status", "source", "as_of")}
                 payload["evidence"] = evidence
                 payload["model_call"] = state.get("mode") == "llm"
-                entries.append(ChatEntry("tool_result", msg["content"], payload))
-            self.chat_store.append_batch(turn.conversation_id, turn.turn_id, entries)
+                entry_id = self.chat_store.allocate_entry_id()
+                stored = msg["content"]
+                projection = stored
+                max_bytes = _env_int("COPILOT_TOOL_OUTPUT_MAX_BYTES", self.toolbox.max_output_bytes)
+                if len(stored.encode("utf-8")) > max_bytes:
+                    if msg["name"] in HISTORY_TOOLS:
+                        # Retrieval results already have stable source cursors and must not recursively externalize.
+                        stored = truncate_middle_utf8(stored, max_bytes) if msg["name"] != "read_cached_output" else stored
+                    else:
+                        try:
+                            artifact_id = self.toolbox.service.artifact_store.put(stored)
+                        except OSError:
+                            logger.warning("Artifact write failed for %s", msg["name"], exc_info=True)
+                            stored = truncate_middle_utf8(stored, max_bytes)
+                        else:
+                            stored, metadata = preview_output(stored, msg["name"], artifact_id)
+                            payload.update(metadata, artifact_id=artifact_id)
+                    projection = stored
+                if outcome["status"] == "ok":
+                    pointer = {"artifact_id": payload["artifact_id"]} if "artifact_id" in payload else {"entry_id": str(entry_id)}
+                    projection = budget.settle(projection, pointer=pointer)
+                if projection != stored:
+                    payload["model_content"] = projection
+                entries.append(ChatEntry("tool_result", stored, payload, entry_id=entry_id))
+                new_messages.append(dict(msg, content=projection))
+            first_seq = self.chat_store.append_batch(turn.conversation_id, turn.turn_id, entries)
+            group_seq = first_seq + len(entries) - 1
+            for msg, entry in zip(new_messages, entries, strict=True):
+                mask = self.chat_store.masked_content(msg["content"], entry.entry_id, entry.payload)
+                if mask:
+                    msg.update(_mask_content=mask, _mask_group_seq=group_seq)
             new_evidence = [ev for group in slot_evidence for ev in group]
             new_citations = [cit for group in slot_citations for cit in group]
             return {
@@ -1037,6 +1145,8 @@ class CopilotAgent:
             "card": sanitized_card, "symbol": symbol or _extract_symbol_from_text(message),
             "headline": sanitized_card["headline"],
         }
+        if "token_calibration" in final_state:
+            payload["token_calibration"] = final_state["token_calibration"]
         if final_state.get("final_reasoning") is not None:
             payload["reasoning_content"] = final_state["final_reasoning"]
         self.chat_store.append(

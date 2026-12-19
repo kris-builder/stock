@@ -206,6 +206,9 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "search_announcements",
         "get_watchlist_brief",
         "get_market_news",
+        "read_cached_output",
+        "search_chat_history",
+        "read_chat_history",
     }
 
     async def _call_all():
@@ -277,7 +280,7 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
             if self.calls == 1:
                 return {
                     "content": "",
-                    "tool_calls": [
+                    "finish_reason": "tool_calls", "tool_calls": [
                         {"id": "call_blocked_99", "name": "get_market_snapshot", "arguments": {"symbol": "600519.SH"}},
                     ],
                 }
@@ -287,7 +290,7 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
                 assert json.loads(tool_msgs[0]["content"])["status"] == "blocked"
                 return {
                     "content": "",
-                    "tool_calls": [
+                    "finish_reason": "tool_calls", "tool_calls": [
                         {"id": "call_ok_100", "name": "search_symbol", "arguments": {"query": "600519", "limit": 5}},
                     ],
                 }
@@ -505,7 +508,7 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
                 return {"content": "已停止重复查询，基于已有数据完成总结。", "tool_calls": []}
             return {
                 "content": "",
-                "tool_calls": [
+                "finish_reason": "tool_calls", "tool_calls": [
                     {"id": f"loop_{self.calls}", "name": "search_symbol", "arguments": {"query": "600519", "limit": 5}},
                 ],
             }
@@ -648,12 +651,12 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             if step_idx == 0:
                 return {
                     "content": "",
-                    "tool_calls": [{"id": "c1", "name": "search_symbol", "arguments": {"query": "600519", "limit": 3}}],
+                    "finish_reason": "tool_calls", "tool_calls": [{"id": "c1", "name": "search_symbol", "arguments": {"query": "600519", "limit": 3}}],
                 }
             if step_idx == 1:
                 return {
                     "content": "",
-                    "tool_calls": [{"id": "c2", "name": "search_symbol", "arguments": {"query": "300750", "limit": 3}}],
+                    "finish_reason": "tool_calls", "tool_calls": [{"id": "c2", "name": "search_symbol", "arguments": {"query": "300750", "limit": 3}}],
                 }
             assert tools == []
             return {"content": "已达查询步数上限，综合两家公司检索结果完成优雅总结。", "tool_calls": []}
@@ -667,8 +670,8 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             events = _parse_sse(resp.text)
             tokens = "".join(data["delta"] for ev, data in events if ev == "token")
             assert len(step_llm.calls) == 3
-            assert step_llm.calls[0]["tools_len"] == 6
-            assert step_llm.calls[1]["tools_len"] == 6
+            assert step_llm.calls[0]["tools_len"] == 9
+            assert step_llm.calls[1]["tools_len"] == 9
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
             assert "优雅总结" in tokens
