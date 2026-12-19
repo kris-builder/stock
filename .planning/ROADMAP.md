@@ -1,10 +1,8 @@
-# Personal Investment Agent — 里程碑与学习排期（R2 路线定稿）
+# Personal Investment Agent — 里程碑与学习排期
 
-> 产品定位已于 2026-12-18 升级为 **「Personal Agent 为主体 × 专业投研能力为可调用子任务」**（产品参考 **Meta Muse**、上下文工程参考 **Hermes Agent**、记忆分层参考 **OpenClaw**、后台整理参考 **Letta Dreaming**）。
-> 遵循“先完整建成 Personal Agent 端到端主干 → 再真实自用并按体验迭代加固”，并保持「初版架构 → 外部 GPT 交叉找漏洞 → 修正 Spec 后派 T3 执行 → 异构审查」的工程闭环。
-> 原 Phase 1–3 量化回测与滚动机器学习实验引擎已全部归档至 `.archive/`，纯 Python 引擎独立存放在 `E:\stocknode\python-quant-lab\`。
+个人主窗负责长期上下文和委派。个股深度研究可独立使用，研究报告也能回到主窗继续追问。历史量化实验不属于本阶段研究功能，默认应用中的旧路由尚待分离。
 
-## 活跃路线图（V2：Personal Agent 主干优先 → 自用加固 → 效果升级）
+## 活跃路线图
 
 > **预算与工程底线**：个人自用阶段数据/资讯源**全面锁定 ¥0 免费方案**（BaoStock + AKShare 免费接口 + 巨潮/东财公开披露 + 开源 IBM Docling），不引入付费机构终端与高 Token 税 GraphRAG。
 
@@ -12,23 +10,28 @@
 | --- | --- | --- | --- |
 | **`Lesson 0 & 1`** | `reference/repos/` | **源码共研前置课**：已吃透 `Pi Agent`（极简工具 / 事件循环 / UTF-8 截断）与 `DeerFlow`（前置护栏 / 指纹防死循环） | `done` |
 | **`Phase 4`（P0）** | `.planning/phases/04-copilot-slim-and-p0/` | **专业投研数据能力底座**：PG16 + 双 Redis 物理隔离 + 任意 A 股/ETF 行情与确定性财报 + 6 只读 FastMCP 工具 + LangGraph 真流式 SSE + 盘后异动简报（归位为主 Agent 与研究子 Agent 的工具层） | `done` |
-| **`Phase 5`（P1 · 主干优先）** | `.planning/phases/05-debate-and-memory/` | **Personal Agent 完整 6 票主干（R2 路线）**：单主窗上下文底座（`01R`）→ Artifact 与历史检索（`02`）→ Personal Memory MVP 提前落地（`03`）→ Goals 与后台任务（`04`）→ 专业投研 Sub-Agent 与多空辩论（`05`）→ 主动服务与完整工作台 UI 闭环（`06`） | `in_progress` |
-| **`Phase 5.5`（P1.5 · 自用加固）** | `.planning/phases/05-debate-and-memory/` | **按自用体验集中做交互双队列与资讯 RAG 纠偏**：① 运行中交互双队列增强（Pi `steer` 插话纠偏与 `follow-up` 排队续问）；② ¥0 免费资讯与 RAG 归位（公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线/ETF 持仓/EOD 快照加固） | `pending` |
+| **Phase 5** | `.planning/phases/05-debate-and-memory/` | 个人主窗、后台任务、双入口个股深度研究与自愿持续跟踪 | `in_progress` |
+| **Phase 5.5** | `.planning/phases/05-debate-and-memory/` | 运行中插话与续问、资讯去重与分级、复杂表格、存储及行情快照加固。行业、跨公司与多空辩论另行排期 | `pending` |
 | **`Phase 6`（P2）** | `.planning/phases/06-eval-review-and-cloud/` | **实盘自用复盘 + 生产观测 + 2C2G 云端上线**：持仓实时查询与纪律提醒、买入逻辑双时态复盘、5 项成本/延迟观测面板、四层容错降级、2C2G 容器部署与飞书/邮件推送 | `pending` |
 | **`Phase 6+`（专项）** | `.planning/phases/06-eval-review-and-cloud/` | **金融投资方向四层模型效果升级**（全功能建成后集中推进）：L1 推理模型分层路由 → L2 金融投研 Skill → L3 `FinS-Pilot` 多 Seed 评测 → L4 SFT+GRPO 轨迹微调 | `pending` |
 
-## Phase 5 · Personal Agent 6 票主干排期（R2 严格串行：`01R → 02 → 03 → 04 → 05 → 06`）
+## Phase 5 · Dependency Wave
 
-> 优先验证核心主链路：**自然交流 → 沉淀记忆 → 无感翻页 → 隔天继续交流 → 主动关联此前想法**，再挂载专业研究子 Agent 与主动服务。
+按依赖顺序推进。ready-for-agent 表示票据已具备执行条件，开发前仍需核对前置交付。已完成票不重复派发。
 
-| 顺序 | 票据 | 依赖 | 核心交付范围 | 状态 |
+| Wave | 票据 | 依赖 | 新迁移 | 状态 |
 | --- | --- | --- | --- | --- |
-| Wave 5.1 | `01-chat-entry-and-epoch-runtime`（`01R`） | `None` | 单表 `chat_entry`（`UUIDv7` + `seq` 事务锁 + `request_id` 幂等）、无状态 `LangGraph 1.x`、单主窗无限流、冻结单轮时间戳、DeepSeek `reasoning_content` 保真、预算驱动翻页 + 通用 `Handoff v2`（去金融标签与 `prior` 继承）+ `usage_json` 5 指标埋点 | `done`（待合入 PR） |
-| Wave 5.2 | `02-artifact-and-history-retrieval` | `01R` | 分级外置 `ArtifactStore`（`>20KB` 本地持久卷原子写 + `1KB–20KB` 靠 `entry_id` 稳定回读）、`read_cached_output`、`search_chat_history`、`read_chat_history`、工具 Token 预算 + 截断/坏 JSON 硬拦截、读侧孤儿双修与预算紧急掩码 | `ready-for-agent` |
-| Wave 5.3 | `03-personal-memory-mvp` | `02` | **Personal Memory 提前落地**：自然语言可编辑 `User Profile` + 精选 `Core Memory` + `Daily Memory` 日常经历、主 Agent 记忆工具（`memory_search`/`write`/`update`/`forget`）、用户查看/修改/遗忘接口、敏感画像 `candidate` 审核机制、新 Epoch 冻结记忆快照、后台异步 Dreaming 整理与 `Handoff Draft` | `planned` |
-| Wave 5.4 | `04-goals-and-background-tasks` | `03` | `Goals` 长期委托管理（`goal_create`/`update`/`list`）、一次性/定时/事件后台任务（幂等/重试/超时熔断/取消查询）、主聊天基础运行控制（`RunRegistry` 停止取消 + `redis-lock` `409` 会话互斥，主聊天永不被后台任务阻塞） | `planned` |
-| Wave 5.5 | `05-research-subagents-and-debate` | `04` | 专业投研 Sub-Agent（单标的深度研究、行业/宏观研究、财报与公告分析、2 轮无状态多空辩论）、独立研究上下文隔离（仅回传结构化结论与 `report_id`）、研究报告归档，子 Agent 禁止直接修改核心用户画像 | `planned` |
-| Wave 5.6 | `06-proactive-service-and-workbench-ui` | `05` | 确定性 Python 监控程序触发（非 LLM 常驻盯盘）→ 历史观点与新事件关联 → 主 Agent L1–L4 分级通知价值判断 + 免打扰/日频限额/去重 + 单主窗前端工作台（无限滚动、记忆/目标/Artifacts 视图）+ 真实标的与 DeepSeek 端到端冒烟 | `planned` |
+| 1 | 01R 主窗与上下文 | 无 | 005 | `done` |
+| 2 | 02 Artifact 与历史检索 | 01R | 无 | `done` |
+| 3 | 03 个人记忆与 Dreaming | 02 | 006 | `done` |
+| 4 | [04 目标、后台任务与中断恢复](phases/05-debate-and-memory/tickets/04-goals-and-background-tasks.md) | `03` | `007_goals_and_tasks.sql` | `ready-for-agent` |
+| 5 | [05A 个股研究计划、执行与报告](phases/05-debate-and-memory/tickets/05A-stock-research-engine.md) | `04` | `008_research_reports.sql` | `ready-for-agent` |
+| 6 | [05B 公告全文、公开搜索与金融证据核验](phases/05-debate-and-memory/tickets/05B-research-evidence.md) | `05A` | `009_research_sources.sql` | `ready-for-agent` |
+| 7 | [05C 独立研究入口、进度与报告阅读](phases/05-debate-and-memory/tickets/05C-stock-research-workbench.md) | `05B` | 无 | `ready-for-agent` |
+| 8 | [05D 主 Agent 自主委派与报告复用](phases/05-debate-and-memory/tickets/05D-main-agent-research-tools.md) | `05C` | 无 | `ready-for-agent` |
+| 9 | [06 从研究报告到持续跟踪与完整工作台](phases/05-debate-and-memory/tickets/06-proactive-service-and-workbench-ui.md) | `05D` | `010_proactive_notifications.sql` | `ready-for-agent` |
+
+第一条验收路径为独立页选股、编辑计划、后台调研、查证报告和追加问题。第二条为主 Agent 判断复杂度、发起或复用研究、返回任务卡、按章节追问。两条路径共享同一任务、预算和报告。长期跟踪须另行授权。
 
 ## Phase 4 Dependency Wave 映射（已收官，归位为投研能力底座）
 

@@ -115,7 +115,9 @@ class EodBriefService:
                 (symbol, target_date),
             ).fetchall()
 
-    def _latest_announcements_in_window(self, symbol: str, since: datetime, until: datetime) -> list[dict]:
+    def _latest_announcements_in_window(
+        self, symbol: str, since: datetime, until: datetime, exclude_instant: datetime,
+    ) -> list[dict]:
         with self.database.connect() as conn:
             return conn.execute(
                 """
@@ -123,63 +125,53 @@ class EodBriefService:
                        title, published_at, source_name, source_url, content_markdown
                 FROM announcement_chunk
                 WHERE symbol = %s AND published_at >= %s AND published_at < %s
+                  AND published_at <> %s
                 ORDER BY published_at DESC, title, source_url, chunk_index ASC
                 LIMIT 3
                 """,
-                (symbol, since, until),
+                (symbol, since, until, exclude_instant),
             ).fetchall()
 
     def _attribute_anomaly(self, symbol: str, name: str, bar_date: date) -> tuple[str, list[dict]]:
         since = datetime.combine(bar_date - timedelta(days=3), time.min, SHANGHAI)
-        until = datetime.combine(bar_date + timedelta(days=2), time.min, SHANGHAI)
+        until = datetime.combine(bar_date, time(15), SHANGHAI)
+        # A date-only disclosure is stored at Shanghai midnight. We cannot
+        # establish that a same-day disclosure was available before close.
+        midnight = datetime.combine(bar_date, time.min, SHANGHAI)
         search_res = self.announcements.search(
             symbol,
             f"{name} 公告 业绩 异动 增减持 订单",
             5,
             since=since,
             until=until,
+            exclude_instant=midnight,
         )
-        hits = search_res.get("items") or []
 
-        citations: list[dict] = []
-        primary_title: str | None = None
-        primary_excerpt: str | None = None
+        def eligible(item):
+            value = item["published_at"]
+            if isinstance(value, str):
+                value = datetime.fromisoformat(value)
+            return since <= value < until and value != midnight
 
-        if hits:
-            for item in hits:
-                citation = {
-                    "title": item["title"],
-                    "published_at": _format_published_date(item["published_at"]),
-                    "source_name": item["source_name"],
-                    "source_url": item["source_url"],
-                }
-                if citation not in citations:
-                    citations.append(citation)
-            primary_title = hits[0]["title"]
-            primary_excerpt = (hits[0].get("context_excerpt") or hits[0].get("excerpt") or "").strip()
-        else:
-            fallback_rows = self._latest_announcements_in_window(symbol, since, until)
-            for row in fallback_rows:
-                citation = {
-                    "title": row["title"],
-                    "published_at": _format_published_date(row["published_at"]),
-                    "source_name": row["source_name"],
-                    "source_url": row["source_url"],
-                }
-                if citation not in citations:
-                    citations.append(citation)
-            if fallback_rows:
-                primary_title = fallback_rows[0]["title"]
-                primary_excerpt = (fallback_rows[0].get("content_markdown") or "").strip()
-
-        if not citations or not primary_title:
+        hits = [item for item in search_res.get("items", []) if eligible(item)]
+        if not hits:
+            hits = [item for item in self._latest_announcements_in_window(symbol, since, until, midnight)
+                    if eligible(item)]
+        if not hits:
             return "暂未查到直接公开公告催化", []
 
-        cleaned_excerpt = " ".join(primary_excerpt.split())[:160]
-        if cleaned_excerpt:
-            attribution = f"近3日公告《{primary_title}》提及：{cleaned_excerpt}"
-        else:
-            attribution = f"近3日披露公告：《{primary_title}》"
+        citations = []
+        for item in hits:
+            citation = {field: item[field] for field in CITATION_FIELDS}
+            citation["published_at"] = _format_published_date(item["published_at"])
+            if citation not in citations:
+                citations.append(citation)
+        first = hits[0]
+        excerpt = first.get("context_excerpt") or first.get("excerpt") or first.get("content_markdown") or ""
+        summary = " ".join(excerpt.split())[:160]
+        attribution = f"同期资料 · {first['source_name']}《{first['title']}》"
+        if summary:
+            attribution += f"提及{summary}"
         return attribution, citations
 
     def get_brief(self, trade_date: str | None = None) -> dict:
@@ -202,7 +194,7 @@ class EodBriefService:
         target_date = requested_date or self._latest_watchlist_trade_date(symbols)
 
         if target_date is not None:
-            cache_key = f"brief:eod:{target_date}"
+            cache_key = f"brief:eod:v2:{target_date}"
             cached = self.cache_redis.get(cache_key)
             if cached:
                 return json.loads(cached)
@@ -269,7 +261,7 @@ class EodBriefService:
 
         if target_date is not None:
             self.cache_redis.set(
-                f"brief:eod:{target_date}",
+                f"brief:eod:v2:{target_date}",
                 json.dumps(result, ensure_ascii=False),
                 ex=300,
             )

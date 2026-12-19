@@ -1,36 +1,34 @@
-# 04-goals-and-background-tasks — Goals 长期委托、后台任务调度与主聊天运行控制
+# 04-goals-and-background-tasks — 目标、后台任务与中断恢复
 
-- **所属阶段**：`.planning/phases/05-debate-and-memory/`
-- **关联 Spec**：`docs/specs/0006-agent-runtime-resilience.md`
-- **Status**：`planned`
+- **Status**：`ready-for-agent`
 - **Blocked by**：`03-personal-memory-mvp`
+- **交付物**：阶段目录 `04-SUMMARY.md` 与独立复核 `04-VERIFICATION.md`，分别记录实测、未验项和审查结论。
 
 ## 必读文档指针
 
-- **Spec 章节**：`docs/specs/0006-agent-runtime-resilience.md`（`L41–L44`）
-- **架构 / 数据**：`docs/ARCHITECTURE.md`（`L29–L34`）、`docs/DATABASE.md`（`L12–L44`）
+- `docs/specs/0006-agent-runtime-resilience.md` L41–44
+- `docs/ARCHITECTURE.md` L13–18、L34–49
+- `docs/DATABASE.md` L12–22、L36–49
+- `docs/ENGINEERING.md` L17–29、L79–85
 
 ## 并行隔离边界
 
-- **工作树 / 分支**：基线已合入 `03` 的 `main`；新分支 `feat/05-04-goals-background-tasks`
-- **独占 / 共享文件**：PG 迁移 `007_goals_and_tasks.sql`（`copilot_uuidv7()` 主键）、`backend/copilot/goals.py`、`backend/copilot/task_runner.py`、主聊天 `RunRegistry` 取消与 `redis-lock` 并发保护
+- 前置交付可用后，在独立工作树 `../stock-p5-04` 使用分支 `feat/p5-04-goals-and-background-tasks`。测试 API / Web 默认端口 8104 / 5204，使用独立测试 schema 和隔离 Redis，端口允许覆盖。
+- PG 迁移 `007_goals_and_tasks.sql`，新主键使用 copilot_uuidv7()。本票负责通用任务、目标、对话运行控制和任务事件，研究侧仅通过任务接口接入。
 
 ## What to build
 
-落地 Muse 式的「长期目标（Goals）+ 非阻塞后台任务 + 可随时打断的主聊天控制」，并补齐任务幂等、超时熔断与零孤儿取消等生产细节：
+用户创建一次性任务或长期目标，在任务执行中仍能聊天。取消与崩溃后可以继续下一轮。
 
-1. **PG 迁移 `007_goals_and_tasks.sql`（统一 `copilot_uuidv7()` 主键）**：
-   - `agent_goal`：`id`, `conversation_id`, `title`, `objective`, `status['active'|'paused'|'completed'|'cancelled']`, `schedule`, `notification_policy`, `source_entry_id`, `next_run_at`, `created_at`, `updated_at`；
-   - `background_task`：`id`, `goal_id`, `conversation_id`, `task_type`, `trigger_type['once'|'schedule'|'event']`, `idempotency_key`（部分唯一索引防定时/事件重复触发）, `status['pending'|'running'|'completed'|'failed'|'cancelled']`, `input_json`, `result_json`, `error_text`, `attempts`, `max_attempts`, `timeout_seconds`, `created_at`, `started_at`, `finished_at`。
-2. **Goals 工具与后台任务执行器**：
-   - 主 Agent 工具：`goal_create`、`goal_update`、`goal_list` 与任务派发/查询/取消接口；活跃 `Goals` 简要索引自动接入新 Epoch 冻结快照（翻页不丢目标）；
-   - 后台任务支持一次性研究、定时触发与事件触发，具备超时熔断、有限重试、完成回调与失败恢复，**主聊天流绝不被后台任务阻塞**；
-   - 预留跨天人工审批类长任务的独立顶层持久化工作流边界（不污染无状态主图）。
-3. **主聊天运行控制基础护栏**：
-   - 引入进程内 `RunRegistry` + `redis-lock` 会话写锁（`409 SESSION_BUSY` 防同会话并发写乱）与 `POST /api/copilot/chat/cancel/{run_id}`（`202`/`200`/`404`），触发取消时立刻关上游流、保留半截已输出文本并落盘完整终态，区分浏览器刷新与显式取消。
+1. 支持 goal_create / goal_update / goal_list 与 HTTP 管理。目标有 active、paused、completed、cancelled，保存来源、时间表、授权范围、通知偏好和版本。翻页注入有效目标简表，实时读取校正段内变化。暂停、取消阻止再次派发。
+2. 通用任务支持无目标的一次性运行、定时和事件触发。统一使用 /api/copilot 前缀，提供 POST /tasks、GET /tasks/{id} 与 POST /tasks/{id}/cancel。保存 owner、发起渠道、目标和会话可选关联、载荷摘要、状态、阶段、进度、错误、重试次数、心跳、租约版本、取消请求及结果引用。提供处理器接入点，用只读简报任务跑通，不在本票实现研究工具。
+3. pending → running → succeeded / failed / cancelled。按用户和幂等键唯一登记，原子领取，续租超时后有限重试，超过上限写明原因。处理器按阶段检查取消，提交时核验租约代次与状态，防止旧执行者迟到覆盖。终态回调可重投，消费端按任务去重。网络调用期间不持 PG 事务。
+4. 同一主窗并发写返回 409 SESSION_BUSY。POST /api/copilot/chat/cancel/{run_id} 对有效请求返回 202，已结束 200，不可见 404。主动停止关闭上游并保留已验证片段，刷新不等于取消独立任务。启动、定期及新轮次进入前，在会话锁内核对执行者和持久租约，对确认失活的未闭合轮追加唯一 turn_failed。旧数据无租约时结合最后活动时间与存活检查，禁止直接扫掉全部未闭合轮次。
+5. 超时、重试、并发、心跳和租约可配。服务端校验所有资源归属。仅预留跨天审批工作流接入点，日常主图保持无状态。
 
 ## Acceptance criteria
 
-- [ ] **场景 1（Goals 跨翻页持久与快照注入）**：通过工具或 API 创建/更新 Goal 后，经历 Epoch 翻页仍保留在新段活跃目标索引中；取消目标后立即停止后续调度。
-- [ ] **场景 2（非阻塞后台任务与幂等/取消）**：派发耗时后台任务期间主聊天可正常并行响应；相同 `idempotency_key` 不重复执行；取消运行中任务后状态准确流转为 `cancelled` 且无僵尸状态；失败重试达上限后标记 `failed` 并可查原因。
-- [ ] **场景 3（主聊天取消与互斥）**：流式生成中调用 `cancel/{run_id}` 立即中止且下一轮追问无协议报错；同会话并发流式提交返回 `409 SESSION_BUSY`，结束后锁自动释放。
+- [ ] 同请求重试只产生一个任务，异参 409。并行抢占、旧执行者迟到和取消撞上成功时，仅一个终态、一次有效回调。其他用户读或取消返回同构 404。
+- [ ] 任务运行时主聊天仍能正常回复。显式取消、关页重开、同会话双发各自行为正确，后台任务可查询。目标跨段保留，暂停后事件不派发。
+- [ ] 复现遗留未闭合轮接三轮已完成对话，模拟进程重启并清理失效租约。仅追加一条终态，Dreaming 水位继续推进，压低预算后能翻页。重复恢复不重复写入，仍在心跳的轮次不受影响。
+- [ ] 验证空库与 006 升级、双 Redis、重试耗尽、断网和进程重启。保留既有消息、用量与取消协议回归。

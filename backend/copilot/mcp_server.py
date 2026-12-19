@@ -12,7 +12,7 @@ from pydantic import Field
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
-from .guardrails import MEMORY_WRITE_TOOLS, _validate_tool_args, truncate_middle_utf8
+from .guardrails import HISTORY_TOOLS, MEMORY_TOOLS, _validate_tool_args, truncate_middle_utf8
 from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
@@ -26,10 +26,6 @@ class ToolExecutionContext:
     epoch_seq: int
     owner_id: str = "default"
     tool_call_id: str | None = None
-
-
-MEMORY_TOOLS = MEMORY_WRITE_TOOLS | {"memory_search"}
-HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
 
 
 @dataclass(frozen=True)
@@ -96,7 +92,13 @@ class CopilotToolbox:
             profile = self.service.etf_profile.read(canon, year=year)
             if profile.get("status") == "OK":
                 return profile
-        result, _ = self.service.financials.read(canon, periods)
+        result, latest = self.service.financials.read(canon, periods)
+        if latest and all(latest.get(k) for k in ("source_title", "source_name", "source_url", "published_at")):
+            result["citation"] = {
+                "title": latest["source_title"], "source_name": latest["source_name"],
+                "source_url": latest["source_url"],
+                "published_at": latest["published_at"].astimezone(SHANGHAI).date().isoformat(),
+            }
         return result
 
     def search_announcements(

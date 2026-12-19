@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
@@ -73,23 +73,13 @@ def _decimal_str(value: Any) -> str | None:
     return f"{parsed:.2f}"
 
 
-def _parse_published_at(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=SHANGHAI)
-    text = str(value or "").strip()
-    if text:
-        cleaned = text.replace("/", "-")
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(cleaned[: len(fmt)], fmt).replace(tzinfo=SHANGHAI)
-            except ValueError:
-                continue
-        try:
-            dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
-            return dt if dt.tzinfo else dt.replace(tzinfo=SHANGHAI)
-        except ValueError:
-            pass
-    return datetime.now(timezone.utc).astimezone(SHANGHAI)
+def _parse_published_at(value: Any) -> datetime | None:
+    text = str(value or "").strip().replace("/", "-")
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.astimezone(SHANGHAI) if dt.tzinfo else dt.replace(tzinfo=SHANGHAI)
 
 
 def _normalize_title_key(title: str) -> str:
@@ -357,6 +347,11 @@ class AKShareAnnouncementSync:
         for entry in raw_items or []:
             kind = entry.get("kind")
             row = entry.get("row") or {}
+            field = {"fund_announcement": "公告日期", "cninfo_disclosure": "公告时间",
+                     "eastmoney_news": "发布时间"}.get(kind)
+            pub = _parse_published_at(row.get(field)) if field else None
+            if pub is None:
+                continue
             if kind == "fund_announcement":
                 if disclosure_count >= limit:
                     continue
@@ -368,7 +363,6 @@ class AKShareAnnouncementSync:
                     continue
                 seen_titles.add(key)
                 fund_name = str(row.get("基金名称") or symbol).strip()
-                pub = _parse_published_at(row.get("公告日期"))
                 report_id = str(row.get("报告ID") or "").strip()
                 url = (
                     f"https://np-cnotice-fund.eastmoney.com/api/content/ann?art_code={report_id}"
@@ -388,7 +382,6 @@ class AKShareAnnouncementSync:
                 if key in seen_titles:
                     continue
                 seen_titles.add(key)
-                pub = _parse_published_at(row.get("公告时间"))
                 url = str(row.get("公告链接") or f"https://www.cninfo.com.cn/new/disclosure/stock?stockCode={code}").strip()
                 short_name = str(row.get("简称") or symbol).strip()
                 body = f"# {title}\n\n标的：{short_name}（{symbol}），披露时间：{pub.date().isoformat()}。来源：巨潮资讯网法定信息披露。"
@@ -405,7 +398,6 @@ class AKShareAnnouncementSync:
                 if key in seen_titles:
                     continue
                 seen_titles.add(key)
-                pub = _parse_published_at(row.get("发布时间"))
                 src = str(row.get("文章来源") or "东方财富资讯").strip()
                 url = str(row.get("新闻链接") or f"https://so.eastmoney.com/news/s?keyword={code}").strip()
                 body = f"# {title}\n\n{content}" if content else f"# {title}\n\n发布时间：{pub.date().isoformat()}。"
@@ -432,12 +424,14 @@ class AKShareMarketNews:
             dedup_key = _normalize_title_key(title or body[:40])
             if dedup_key in seen:
                 continue
-            seen.add(dedup_key)
             if "发布日期" in row:
                 pub_str = f"{row.get('发布日期') or ''} {row.get('发布时间') or ''}".strip()
             else:
                 pub_str = str(row.get("发布时间") or "").strip()
             pub_dt = _parse_published_at(pub_str)
+            if pub_dt is None:
+                continue
+            seen.add(dedup_key)
             if source == "eastmoney_news_search":
                 src_name = str(row.get("文章来源") or "东方财富资讯").strip()
                 url = str(row.get("新闻链接") or f"https://so.eastmoney.com/news/s?keyword={cleaned_query or ''}").strip()

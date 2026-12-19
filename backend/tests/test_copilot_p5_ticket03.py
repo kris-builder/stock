@@ -3,6 +3,48 @@ import pytest
 from test_copilot_p4_wave1 import redis_urls, stack
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_forget_invalidates_prior_memory_search_pages(stack, tmp_path, monkeypatch, external):
+    from datetime import datetime, timedelta, timezone
+
+    from backend.copilot.artifacts import build_artifact_store
+    from test_copilot_p5_ticket01r import send
+    from test_copilot_p5_ticket02 import ScriptedModel, read_result
+
+    client, service, _, _ = stack
+    # Database and application clocks may differ. Visibility must depend on revocations.
+    monkeypatch.setattr(service.chat_store, "now_fn", lambda: datetime.now(timezone.utc) + timedelta(days=1))
+    monkeypatch.setenv("COPILOT_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+    service.artifact_store = build_artifact_store(service.chat_store)
+    monkeypatch.setenv("COPILOT_TOOL_OUTPUT_MAX_BYTES", "256" if external else "20480")
+    content = "表格" if not external else "prefer quarterly comparisons " * 80
+    root = "/api/copilot/memory"
+    memory = client.post(root, json={"kind": "core", "content": content}).json()
+    model = ScriptedModel({"finish_reason": "tool_calls", "tool_calls": [
+        {"id": "lookup", "type": "function", "function": {"name": "memory_search", "arguments": "{}"}},
+    ]})
+    service.agent.chat_llm = model
+    assert "done" in send(client, "preferences?", conversation_id="pages")
+    with service.database.connect() as conn:
+        row = conn.execute("SELECT id, payload_json FROM chat_entry WHERE entry_type='tool_result'").fetchone()
+    pointers = [{"entry_id": str(row["id"])}]
+    if external:
+        pointers.append({"artifact_id": row["payload_json"]["artifact_id"]})
+    for pointer in pointers:
+        assert content.strip() in str(read_result(service, "pages", **pointer))
+    client.post(f"{root}/{memory['id']}/forget", json={"expected_version": 1}).raise_for_status()
+    for pointer in pointers:
+        assert read_result(service, "pages", **pointer)["code"] == "ARTIFACT_EXPIRED"
+    after = service.chat_store.begin_turn("pages", "after", "continue", None, None)
+    assert content.strip() not in str(after.messages)
+    assert any(message["role"] == "tool" for message in after.messages)
+    service.chat_store.append("pages", "after", "tool_result", '{"items":[]}',
+                              payload={"tool_name": "memory_search", "tool_call_id": "fresh"})
+    with service.database.connect() as conn:
+        fresh = conn.execute("SELECT id FROM chat_entry WHERE turn_id='after' AND entry_type='tool_result'").fetchone()
+    assert read_result(service, "pages", entry_id=str(fresh["id"]))["content"] == '{"items":[]}'
+
+
 def test_memory_write_receipt_and_versions(stack):
     client, service, _, _ = stack
     url = "/api/copilot/memory"

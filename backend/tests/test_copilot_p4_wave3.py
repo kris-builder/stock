@@ -371,6 +371,71 @@ def test_sse_streams_tokens_directly_without_regex_buffering(tmp_path, database_
         service.close()
 
 
+def test_unknown_publication_time_is_not_assigned_fetch_time(monkeypatch):
+    from backend.copilot.market_intel import AKShareAnnouncementSync, AKShareMarketNews
+
+    def request(action, *args, **kwargs):
+        if action == "announcements":
+            return [{"kind": "cninfo_disclosure", "row": {"公告标题": "报告", "公告时间": "未知"}},
+                    {"kind": "cninfo_disclosure", "row": {"公告标题": "报告", "公告时间": "2026-04-16"}}]
+        return {"rows": [{"标题": "没有时间"}, {"标题": "有效时间", "发布时间": "2026-04-16T07:30:00Z"}]}
+
+    monkeypatch.setattr("backend.copilot.market_intel.akshare_request", request)
+    item, = AKShareAnnouncementSync().fetch("600519.SH", "stock", 5)
+    assert item.published_at.date() == date(2026, 4, 16)
+    news, = AKShareMarketNews().fetch(5)["items"]
+    assert news["title"] == "有效时间" and news["published_at"] == "2026-04-16T15:30:00+08:00"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_brief_only_uses_sources_known_before_close(stack, monkeypatch, fallback):
+    client, service = stack
+    for instant, title in [
+        ("2026-04-16T14:59:00+08:00", "盘中新闻"),
+        ("2026-04-16T15:00:00+08:00", "收盘披露"),
+        ("2026-04-16T16:30:00+08:00", "盘后披露"),
+        ("2026-04-17T08:00:00+08:00", "次日新闻"),
+        ("2026-04-16T00:00:00+08:00", "仅有日期"),
+    ]:
+        client.post(PREFIX + "/announcements/ingest", json={
+            "symbol": "300750.SZ", "title": title, "source_name": "媒体",
+            "source_url": "https://example.test/report", "published_at": instant,
+            "content_markdown": "宁德时代 订单 业绩",
+        }).raise_for_status()
+    if fallback:
+        monkeypatch.setattr(service.announcements, "search", lambda *a, **kw: {"items": []})
+    text, refs = service.brief._attribute_anomaly("300750.SZ", "宁德时代", date(2026, 4, 16))
+    assert [r["title"] for r in refs] == ["盘中新闻"]
+    assert "媒体" in text and "公告" not in text
+
+
+def test_undated_same_day_disclosures_do_not_crowd_out_prior_evidence(stack):
+    client, service = stack
+    for i in range(7):
+        client.post(PREFIX + "/announcements/ingest", json={
+            "symbol": "300750.SZ", "title": f"订单{i}", "source_name": "媒体",
+            "source_url": "https://example.test/report",
+            "published_at": "2026-04-16T00:00:00+08:00" if i else "2026-04-15T19:00:00+08:00",
+            "content_markdown": "宁德时代 订单 业绩",
+        }).raise_for_status()
+    _, refs = service.brief._attribute_anomaly("300750.SZ", "宁德时代", date(2026, 4, 16))
+    assert [r["title"] for r in refs] == ["订单0"]
+
+
+def test_financial_tool_carries_publication_date_and_link(stack):
+    _, service = stack
+    service.ready()
+    data = service.toolbox.get_financial_metrics("600519.SH")
+    facts, citations = [], []
+    service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
+    assert facts and citations == [{"title": "2026Q3", "source_name": "akshare_financial_abstract",
+                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25"}]
+    data.pop("citation")
+    facts, citations = [], []
+    service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
+    assert not facts and not citations
+
+
 def test_eod_brief_empty_anomaly_attribution_and_cache_invalidation(stack):
     client, service = stack
 
@@ -431,10 +496,10 @@ def test_eod_brief_empty_anomaly_attribution_and_cache_invalidation(stack):
     assert moutai["citations"] == []
 
     # Verify Redis cache populated & invalidated on watchlist mutation
-    assert service.cache_redis.get("brief:eod:2026-12-12") is not None
+    assert service.cache_redis.get("brief:eod:v2:2026-12-12") is not None
     del_resp = client.delete(PREFIX + "/watchlist/510300.SH")
     assert del_resp.status_code == 200
-    assert service.cache_redis.get("brief:eod:2026-12-12") is None
+    assert service.cache_redis.get("brief:eod:v2:2026-12-12") is None
 
 
 def test_e2e_sse_chat_stream_order_citations_and_no_evidence(stack):

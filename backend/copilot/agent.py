@@ -25,9 +25,10 @@ from .artifacts import preview_output
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
 from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
-from .guardrails import (MEMORY_WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget, parse_tool_arguments, recovery_error,
+from .guardrails import (HISTORY_TOOLS, MEMORY_TOOLS, MEMORY_WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget,
+                         parse_tool_arguments, recovery_error,
                          truncate_middle_utf8)
-from .mcp_server import HISTORY_TOOLS, MEMORY_TOOLS, CopilotToolbox, ToolExecutionContext
+from .mcp_server import CopilotToolbox, ToolExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -504,6 +505,9 @@ class CopilotAgent:
                 return
             metrics = data.get("metrics") or []
             if data.get("status") == "OK" and metrics:
+                if not data.get("citation"):
+                    return
+                citations.append(data["citation"])
                 m = metrics[0]
                 evidence.append(
                     f"{data['symbol']}（{data['name']}）{m['report_period']}（{m['report_type']}）"
@@ -529,7 +533,7 @@ class CopilotAgent:
             if data.get("status") == "OK" and items:
                 for item in items[:3]:
                     excerpt = " ".join((item.get("context_excerpt") or item.get("excerpt") or "").split())[:120]
-                    evidence.append(f"公告《{item['title']}》：{excerpt}")
+                    evidence.append(f"{item['source_name']}《{item['title']}》 {excerpt}".strip())
                     citation = {
                         "title": item["title"],
                         "published_at": _format_published_date(item["published_at"]),
