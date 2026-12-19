@@ -209,6 +209,10 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "read_cached_output",
         "search_chat_history",
         "read_chat_history",
+        "memory_search",
+        "memory_write",
+        "memory_update",
+        "memory_forget",
     }
 
     async def _call_all():
@@ -670,8 +674,8 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             events = _parse_sse(resp.text)
             tokens = "".join(data["delta"] for ev, data in events if ev == "token")
             assert len(step_llm.calls) == 3
-            assert step_llm.calls[0]["tools_len"] == 9
-            assert step_llm.calls[1]["tools_len"] == 9
+            assert step_llm.calls[0]["tools_len"] == 13
+            assert step_llm.calls[1]["tools_len"] == 13
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
             assert "优雅总结" in tokens

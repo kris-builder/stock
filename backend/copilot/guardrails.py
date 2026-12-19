@@ -14,7 +14,7 @@ from .catalog import canonical_symbol
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_TOOLS = frozenset({
+READ_ONLY_TOOLS = frozenset({
     "search_symbol",
     "get_market_snapshot",
     "get_financial_metrics",
@@ -24,7 +24,10 @@ ALLOWED_TOOLS = frozenset({
     "read_cached_output",
     "search_chat_history",
     "read_chat_history",
+    "memory_search",
 })
+MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_update", "memory_forget"})
+ALLOWED_TOOLS = READ_ONLY_TOOLS | MEMORY_WRITE_TOOLS
 
 
 def recovery_error(code: str, reason: str, call_id: str | None = None, *, status: str = "error") -> str:
@@ -254,7 +257,37 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             "limit": _validate_int_range(args.get("limit"), "limit", 20, 1, 50),
         }
 
-    raise ValueError(f"Tool '{tool_name}' is not in the read-only whitelist")
+    if tool_name == "memory_search":
+        kind = args.get("kind")
+        if kind not in (None, "daily", "core", "profile"):
+            raise ValueError("Invalid memory kind")
+        return {
+            "query": _validate_non_empty_str(args["query"], "query", 500) if args.get("query") else "",
+            "limit": _validate_int_range(args.get("limit"), "limit", 10, 1, 50),
+            "kind": kind,
+            "category": _validate_non_empty_str(args["category"], "category") if args.get("category") else None,
+        }
+    if tool_name == "memory_write":
+        kind = args.get("kind")
+        basis = args.get("basis", "inferred")
+        if kind not in ("daily", "core", "profile") or basis not in ("explicit_user_statement", "inferred"):
+            raise ValueError("Invalid memory kind or basis")
+        return {
+            "kind": kind, "basis": basis,
+            "content": _validate_non_empty_str(args.get("content"), "content", 12000),
+            "category": _validate_non_empty_str(args.get("category", "general"), "category"),
+        }
+    if tool_name in MEMORY_WRITE_TOOLS:
+        version = args.get("expected_version")
+        data = {
+            "memory_id": _validate_non_empty_str(args.get("memory_id"), "memory_id", 36),
+            "expected_version": version,
+        }
+        if tool_name == "memory_update":
+            data["content"] = _validate_non_empty_str(args.get("content"), "content", 12000)
+        return data
+
+    raise ValueError(f"Tool '{tool_name}' is not in the whitelist")
 
 
 class ToolCallGuardrail:

@@ -109,12 +109,14 @@ class ChatEntryStore:
         system_prompt: str,
         tool_schemas: Callable[[], list[dict]],
         *,
+        memory_store=None,
         now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ):
         self.database = database
         self.system_prompt = system_prompt
         self.tool_schemas = tool_schemas
         self.now_fn = now_fn
+        self.memory_store = memory_store
 
     @staticmethod
     def window_cost(projected_input_tokens: int) -> int:
@@ -336,6 +338,9 @@ class ChatEntryStore:
         symbol: str | None, request_id: str | None,
     ) -> ChatTurn:
         with self.database.connect() as conn:
+            memory = self.memory_store
+            if memory:
+                memory.lock(conn)
             self._lock(conn, conversation_id)
             if request_id is not None:
                 duplicate = conn.execute(
@@ -352,8 +357,17 @@ class ChatEntryStore:
             user_content = f"[{symbol}] {message}" if symbol else message
             timestamp = now.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M")
             model_content = f"[请求时间: {timestamp} Asia/Shanghai]\n{user_content}"
+            projected_rows, projected_handoff, snapshot = rows, handoff, None
+            if memory:
+                revoked_ids, sources, _, forgotten = memory.revoked(conn)
+                projected_rows = memory.filter_rows(rows, sources, forgotten, revoked_ids)
+                projected_handoff = memory.filter_handoff(conn, conversation_id, handoff, sources, forgotten)
+                snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten)
+                model_content += memory.delta(conn, conversation_id)
             user = {"role": "user", "content": model_content}
-            messages = self._project(handoff, rows, track_masks=True)
+            messages = self._project(projected_handoff, projected_rows, track_masks=True)
+            if snapshot:
+                messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
             previous = conn.execute(
                 """SELECT payload_json->'token_calibration' AS factor FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'assistant_final'
@@ -374,11 +388,26 @@ class ChatEntryStore:
                         and tokens >= env_int("COPILOT_EPOCH_IDLE_MIN_TOKENS", 20000))
                 )
             if rotated:
+                draft_summary = None
+                if memory:
+                    draft = memory._cursor(conn, conversation_id)["handoff_draft_json"]
+                    if (draft.get("epoch_seq") == epoch_seq
+                            and draft.get("source_seq_start") == epoch_seq + 1
+                            and epoch_seq < draft.get("source_seq_end", 0) <= latest_seq):
+                        tail = [row for row in projected_rows if row["seq"] > draft["source_seq_end"]]
+                        extra = _summarize_epoch(tail, env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 600)) if tail else ""
+                        draft_summary = memory.combine_summary(draft["summary"], extra)
                 epoch_seq = latest_seq + 1
-                payload = self._handoff(rows, latest_seq, now)
+                payload = self._handoff(projected_rows, latest_seq, now, draft_summary=draft_summary)
+                if memory:
+                    payload["source_seq_start"] = rows[0]["seq"]
                 self._insert(conn, conversation_id, turn_id, epoch_seq, ChatEntry("handoff", payload=payload), now)
                 latest_seq = epoch_seq
                 messages = self._project({"payload_json": payload}, [])
+                if memory:
+                    snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten)
+                    if snapshot:
+                        messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
 
             payload = {"model_content": model_content, "symbol": symbol}
             self._insert(conn, conversation_id, turn_id, latest_seq + 1,
@@ -466,12 +495,17 @@ class ChatEntryStore:
         except ValueError:
             return None
         with self.database.connect() as conn:
+            hidden_turns = []
+            if self.memory_store:
+                _, sources, _, _ = self.memory_store.revoked(conn)
+                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
             return conn.execute(
                 """SELECT content, payload_json FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'tool_result'
                      AND (id = %s OR payload_json->>'artifact_id' = %s)
+                     AND turn_id <> ALL(%s::text[])
                    ORDER BY seq DESC LIMIT 1""",
-                (conversation_id, row_id, artifact_id),
+                (conversation_id, row_id, artifact_id, hidden_turns),
             ).fetchone()
 
     def protected_artifact_ids(self) -> set[str]:
@@ -501,6 +535,10 @@ class ChatEntryStore:
         grams = [word[i:i + 2] for word in cjk_words for i in range(max(1, len(word) - 1))]
         snippet_limit = 300
         with self.database.connect() as conn:
+            hidden_turns, forgotten = [], set()
+            if self.memory_store:
+                _, sources, _, forgotten = self.memory_store.revoked(conn)
+                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
             rows = conn.execute(
                 """WITH args AS (
                        SELECT lower(%s::text) AS query, %s::date AS start_date, %s::date AS end_date,
@@ -511,6 +549,7 @@ class ChatEntryStore:
                               strpos(lower(m.content), a.query) AS match_pos
                        FROM chat_entry m CROSS JOIN args a
                        WHERE m.conversation_id = %s AND m.turn_id <> %s
+                         AND m.turn_id <> ALL(%s::text[])
                          AND m.entry_type IN ('user_message', 'assistant_final')
                          AND (a.start_date IS NULL OR (m.created_at AT TIME ZONE 'Asia/Shanghai')::date >= a.start_date)
                          AND (a.end_date IS NULL OR (m.created_at AT TIME ZONE 'Asia/Shanghai')::date <= a.end_date)
@@ -526,13 +565,22 @@ class ChatEntryStore:
                        ORDER BY m.turn_id, (strpos(lower(m.content), a.query) > 0) DESC, m.seq DESC
                    ), hits AS (SELECT * FROM matched ORDER BY seq DESC LIMIT %s)
                    SELECT h.turn_id, h.day_date::text AS day_date, h.role AS matched_role,
-                          substr(h.content, greatest(1, h.match_pos - 60), %s) AS matched_snippet,
-                          max(left(t.content, 1200)) FILTER (WHERE t.entry_type = 'user_message') AS user_utterance,
-                          max(left(t.content, 1200)) FILTER (WHERE t.entry_type = 'assistant_final') AS assistant_view
+                          h.content AS matched_snippet, h.match_pos,
+                          max(t.content) FILTER (WHERE t.entry_type = 'user_message') AS user_utterance,
+                          max(t.content) FILTER (WHERE t.entry_type = 'assistant_final') AS assistant_view
                    FROM hits h JOIN chat_entry t ON t.conversation_id = %s AND t.turn_id = h.turn_id
                    GROUP BY h.turn_id, h.seq, h.day_date, h.role, h.content, h.match_pos ORDER BY h.seq DESC""",
-                (query, start_date, end_date, grams, conversation_id, turn_id, limit, snippet_limit, conversation_id),
+                (query, start_date, end_date, grams, conversation_id, turn_id, hidden_turns, limit, conversation_id),
             ).fetchall()
+        for row in rows:
+            offset = max(0, (row.pop("match_pos") or 0) - 61)
+            for field in ("matched_snippet", "user_utterance", "assistant_view"):
+                if row[field] is not None and forgotten:
+                    row[field] = self.memory_store.redact(row[field], forgotten)
+            row["matched_snippet"] = row["matched_snippet"][offset:offset + snippet_limit]
+            for field in ("user_utterance", "assistant_view"):
+                if row[field] is not None:
+                    row[field] = row[field][:1200]
         return {"notice": HISTORY_NOTICE, "items": rows}
 
     def read_history(self, conversation_id: str, turn_id: str, epoch_seq: int, *,
@@ -541,16 +589,24 @@ class ChatEntryStore:
             before_seq = epoch_seq
         order = "ASC" if after_seq is not None else "DESC"
         with self.database.connect() as conn:
+            hidden_turns, forgotten = [], set()
+            if self.memory_store:
+                _, sources, _, forgotten = self.memory_store.revoked(conn)
+                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
             rows = conn.execute(
                 f"""SELECT seq, turn_id, role, (created_at AT TIME ZONE 'Asia/Shanghai')::date::text AS day_date,
-                            left(content, 1600) AS content
+                            content
                      FROM chat_entry WHERE conversation_id = %s AND turn_id <> %s
+                     AND turn_id <> ALL(%s::text[])
                      AND entry_type IN ('user_message', 'assistant_final')
                      AND (%s::bigint IS NULL OR seq < %s) AND (%s::bigint IS NULL OR seq > %s)
                      ORDER BY seq {order} LIMIT %s""",
-                (conversation_id, turn_id, before_seq, before_seq, after_seq, after_seq, limit + 1),
+                (conversation_id, turn_id, hidden_turns, before_seq, before_seq, after_seq, after_seq, limit + 1),
             ).fetchall()
         items = sorted(rows[:limit], key=lambda row: row["seq"])
+        for row in items:
+            content = self.memory_store.redact(row["content"], forgotten) if forgotten else row["content"]
+            row["content"] = content[:1600]
         return {"notice": HISTORY_NOTICE, "items": items, "has_more": len(rows) > limit}
 
     def list_messages(self, conversation_id: str, *, limit: int = 50, before_seq: int | None = None) -> dict:
