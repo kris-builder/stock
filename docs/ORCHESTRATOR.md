@@ -31,8 +31,8 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 | 角色 / 场景 | Provider | Model | 思考强度参数 | 省 Token / 升档规则 |
 | --- | --- | --- | --- | --- |
 | **主力开发 / 返修 / 集成验证** | `codex` | `gpt-6.2-sol` | `--option reasoningEffort=medium` | 需求单已锁死修改文件、接口 DTO、禁止改动清单与测试命令且无复杂并发时，主动降档 `reasoningEffort=low`（收敛更快、更少越界）。 |
-| **独立只读审查（异构）** | `antigravity` | `gemini-4-hydrogen` | `--option thought_level=medium` | 注意：`antigravity` 使用 `thought_level`，严禁传 `reasoningEffort`。 |
-| **L1 轻量任务**（提炼报错、简单文档整理） | `antigravity` | `gemini-4-hydrogen` | 默认强度 | 仅遇疑难多表死锁或重大架构重构时临时升档。 |
+| **独立只读审查（异构）** | `antigravity` | `gemini-helium` | `--option thought_level=medium` | 注意：`antigravity` 使用 `thought_level`，严禁传 `reasoningEffort`（`gemini-helium` 已全面替代 `gemini-4-hydrogen`）。 |
+| **L1 轻量任务**（提炼报错、简单文档整理） | `antigravity` | `gemini-helium` | 默认强度 | 仅遇疑难多表死锁或重大架构重构时临时升档。 |
 
 ## 开发、审查与返修协同流程
 
