@@ -6,8 +6,8 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L22
-- 核心表目录：L23–L38
-- Redis 缓存键与并发边界：L39–L45
+- 核心表目录：L23–L42
+- Redis 缓存键与并发边界：L43–L49
 
 ## 通用建表与精度约定
 
@@ -34,6 +34,10 @@
 | `debate_session` | 多空 2 轮交叉辩论记录、3 大反证假设、模型路由与耗时/Token 审计 | `INDEX(symbol, created_at)` | `copilot_agent` |
 | `eval_run` | `FinS-Pilot` 风格 50–100 题防幻觉评测执行记录与分项得分 | `INDEX(created_at)` | `copilot_agent` |
 | `chat_entry` | 个人投研单主窗 Append-Only 对话事件日志（消息、冻结模型文本、协议字段、卡片、用量与 `handoff`） | `UNIQUE(conversation_id, seq)`, `UNIQUE(conversation_id, request_id) WHERE request_id IS NOT NULL`, `GIN(fts_tsv)` | `copilot_agent` |
+| `memory_document` | 个人分层记忆（`User Profile` / `Core Memory` / `Daily Memory`，含 `confirmed`/`candidate`/`forgotten` 状态、内容指纹、乐观锁 `version` 与 `source_entry_id`） | `UUIDv7`, `UNIQUE(owner_id) WHERE kind='profile' AND status='confirmed'`, `GIN(fts_tsv)` | `rag_memory` |
+| `memory_revision` | 个人记忆纯追加演进审计日志（记录创建、编辑、确认、遗忘与来源） | `UUIDv7`, `UNIQUE(memory_id, version)` | `rag_memory` |
+| `memory_consolidation_cursor` | 后台异步 Dreaming 增量整理水位线、CAS 版本、累积 `handoff_draft_json` 与 HTTP 修订通知游标 | `UUIDv7`, `UNIQUE(conversation_id)` | `rag_memory` |
+| `epoch_memory_snapshot` | 按 `(conversation_id, epoch_seq)` 冻结的 Epoch 记忆前缀快照（保 Prefix Cache 并支持遗忘即时净化） | `UUIDv7`, `UNIQUE(conversation_id, epoch_seq)` | `copilot_agent` |
 | `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## Redis 缓存键与并发边界

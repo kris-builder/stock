@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/05-debate-and-memory/`
 - **关联 Spec**：`docs/specs/0006-agent-runtime-resilience.md`
-- **Status**：`in-progress`（五项选型 A + 外部交叉审查 P0 1–4 / P1 5–9 边界已锁定）
+- **Status**：`done`（五项选型 A + 外部交叉审查 P0 1–4 / P1 5–9 边界已实现并通过 `gemini-helium` 独立审查与全量回归）
 - **Blocked by**：`02-artifact-and-history-retrieval`（PR #24 已合入 `main`）
 
 ## 必读文档指针
@@ -83,8 +83,8 @@
 
 ## 验收与跨时间语义评测矩阵（含 P1-9）
 
-- [ ] **场景 1（低风险白名单、串行写安全、幂等与双版本确认）**：低风险偏好经 `memory_write` 自动 `confirmed`，含写批次按调用顺序串行且支持幂等；HTTP `PATCH`/`confirm`/`forget` 缺失或错 `expected_version` 返回 `409 VERSION_CONFLICT`；Profile 候选支持 `/merge-preview` 及双版本原子确认；`memory_revision` 完整留痕。
-- [ ] **场景 2（敏感与弱依据隔离 + 双层 Token 封顶）**：敏感类别/敏感词/无依据推断及 Dreaming 产出强制落 `candidate` 不进冻结快照；Profile 写入超预算拦截，Core 注入严格不超过 `COPILOT_MEMORY_CORE_MAX_TOKENS` 并输出 `omitted_core_count`。
-- [ ] **场景 3（Dreaming Redis 单飞 + PG CAS + 累积草稿 + 失败退避）**：模拟锁过期后旧任务晚返回被 PG CAS 回滚零覆盖；验证累积 `handoff_draft_json`（`epoch_seq`、`source_seq_start..end`、`version` 递增）不被单批增量覆盖；遇未闭合 Turn 水位线止步；失败不推水位线并触发指数退避冷却。
-- [ ] **场景 4（冻结前缀稳定 + HTTP 变更主动送达 + 遗忘优先于缓存）**：Epoch 0 空快照冻结；同 Epoch 内 HTTP 新增/普通修改记忆，历史前缀逐字节不变且下轮 `user_message.model_content` 主动送达实时变更通知；遗忘当前快照内记忆时立即从投影清除（优先于缓存命中）、失效 `handoff_draft_json` 并解除非遗忘外老 Artifact 保护；全局永远仅 1 条 `system`。
-- [ ] **场景 5（跨时间语义评测 P1-9）**：覆盖 6 类真实长时序语义用例——临时兴趣（仅进 Daily 不污染 Core）、长期研究（候选确认进 Core）、观点变化（版本演进 v1→v2）、猜想与明确决定区分、跨越 ≥3 个 Epoch 连续性、以及遗忘后经 Dreaming/Daily/Handoff Draft 全通道防复活。
+- [x] **场景 1（低风险白名单、串行写安全、幂等与双版本确认）**：低风险偏好经 `memory_write` 自动 `confirmed`，含写批次按调用顺序串行且支持幂等；HTTP `PATCH`/`confirm`/`forget` 缺失或错 `expected_version` 返回 `409 VERSION_CONFLICT`；Profile 候选支持 `/merge-preview` 及双版本原子确认；`memory_revision` 完整留痕。
+- [x] **场景 2（敏感与弱依据隔离 + 双层 Token 封顶）**：敏感类别/敏感词/无依据推断及 Dreaming 产出强制落 `candidate` 不进冻结快照；Profile 写入超预算拦截，Core 注入严格不超过 `COPILOT_MEMORY_CORE_MAX_TOKENS` 并输出 `omitted_core_count`。
+- [x] **场景 3（Dreaming Redis 单飞 + PG CAS + 累积草稿 + 失败退避）**：模拟锁过期后旧任务晚返回被 PG CAS 回滚零覆盖；验证累积 `handoff_draft_json`（`epoch_seq`、`source_seq_start..end`、`version` 递增）不被单批增量覆盖；遇未闭合 Turn 水位线止步；失败不推水位线并触发指数退避冷却。
+- [x] **场景 4（冻结前缀稳定 + HTTP 变更主动送达 + 遗忘优先于缓存）**：Epoch 0 空快照冻结；同 Epoch 内 HTTP 新增/普通修改记忆，历史前缀逐字节不变且下轮 `user_message.model_content` 主动送达实时变更通知；遗忘当前快照内记忆时立即从投影清除（优先于缓存命中）、失效 `handoff_draft_json` 并解除非遗忘外老 Artifact 保护；全局永远仅 1 条 `system`。
+- [x] **场景 5（跨时间语义评测 P1-9）**：覆盖 6 类真实长时序语义用例——临时兴趣（仅进 Daily 不污染 Core）、长期研究（候选确认进 Core）、观点变化（版本演进 v1→v2）、猜想与明确决定区分、跨越 ≥3 个 Epoch 连续性、以及遗忘后经 Dreaming/Daily/Handoff Draft 全通道防复活。
