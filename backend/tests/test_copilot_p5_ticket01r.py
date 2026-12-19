@@ -30,7 +30,7 @@ def test_multi_turn_protocol_idempotency_and_usage(stack):
         def chat(self, messages, tools):
             self.prompts.append(deepcopy(messages))
             if len(self.prompts) == 1:
-                return {"content": "", "reasoning_content": "first reasoning", "tool_calls": [{
+                return {"content": "", "reasoning_content": "first reasoning", "finish_reason": "tool_calls", "tool_calls": [{
                     "id": "call_0", "type": "function",
                     "function": {"name": "search_symbol", "arguments": '{"query":"159915"}'},
                 }]}
@@ -334,14 +334,14 @@ def test_handoff_v2_generic_schema_multi_turn_refs_and_no_prior_inheritance(stac
             self.prompts.append(deepcopy(messages))
             call_no = len(self.prompts)
             if call_no == 1:
-                return {"content": "", "tool_calls": [{
+                return {"content": "", "finish_reason": "tool_calls", "tool_calls": [{
                     "id": "call_1", "type": "function",
                     "function": {"name": "search_symbol", "arguments": '{"query":"159915"}'},
                 }]}
             if call_no == 2:
                 return {"content": "已查询 159915。投资假设：放量延续"}
             if call_no == 3:
-                return {"content": "", "tool_calls": [{
+                return {"content": "", "finish_reason": "tool_calls", "tool_calls": [{
                     "id": "call_2", "type": "function",
                     "function": {"name": "search_symbol", "arguments": '{"query":"159915"}'},
                 }]}

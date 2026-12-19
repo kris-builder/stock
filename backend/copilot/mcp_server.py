@@ -9,12 +9,24 @@ from typing import TYPE_CHECKING, Annotated, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
-from .guardrails import truncate_middle_utf8
+from .chat_store import env_int
+from .guardrails import _validate_tool_args, truncate_middle_utf8
 from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
     from .service import CopilotService
+
+
+@dataclass(frozen=True)
+class ToolExecutionContext:
+    conversation_id: str
+    turn_id: str
+    epoch_seq: int
+
+
+HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
 
 
 @dataclass(frozen=True)
@@ -23,10 +35,11 @@ class ToolExecutionResult:
     text: str
     source: str | None
     as_of: str | None
+    raw_text: str | None = None
 
 
 class CopilotToolbox:
-    """Read-only 6-tool facade shared by FastMCP server and LangGraph CopilotAgent."""
+    """Read-only tool facade shared by FastMCP server and LangGraph CopilotAgent."""
 
     def __init__(self, service: CopilotService, *, max_output_bytes: int = 20_480):
         self.service = service
@@ -126,7 +139,40 @@ class CopilotToolbox:
             return {"status": "NO_EVIDENCE", "source": "cailianpress_wire", "as_of": None, "items": []}
         return self.service.market_news.read(query=query, limit=limit)
 
-    def execute(self, tool_name: str, args: dict[str, Any]) -> ToolExecutionResult:
+    def read_cached_output(
+        self, context: ToolExecutionContext, *, artifact_id=None, entry_id=None,
+        offset_bytes=0, limit_bytes=8192, section=None,
+    ) -> dict:
+        expired = {"status": "error", "code": "ARTIFACT_EXPIRED", "reason": "Cached output is unavailable"}
+        if artifact_id is not None and not ARTIFACT_ID.fullmatch(artifact_id):
+            return expired
+        row = self.service.chat_store.cached_output(context.conversation_id, artifact_id=artifact_id, entry_id=entry_id)
+        if row is None:
+            return expired
+        payload = row["payload_json"]
+        artifact_id = payload.get("artifact_id")
+        if artifact_id:
+            try:
+                raw = self.service.artifact_store.read(artifact_id)
+            except (OSError, ValueError):
+                return expired
+        else:
+            raw = row["content"].encode("utf-8")
+        if section is not None:
+            previewer = PREVIEWERS.get(payload.get("preview_type"))
+            if previewer is None or previewer.version != payload.get("preview_version"):
+                return {"status": "error", "code": "PREVIEW_VERSION_MISMATCH",
+                        "reason": "Omit section and use offset_bytes/limit_bytes for the original output"}
+            selected = previewer.section(raw.decode("utf-8"), section)
+            if selected is None:
+                return {"status": "error", "code": "SECTION_NOT_FOUND", "reason": "Section is unavailable"}
+            raw = selected.encode("utf-8")
+        limit = min(limit_bytes, env_int("COPILOT_READ_ARTIFACT_MAX_BYTES", 20480))
+        return paginate_utf8(raw, offset_bytes, limit)
+
+    def execute(
+        self, tool_name: str, args: dict[str, Any], *, context: ToolExecutionContext | None = None,
+    ) -> ToolExecutionResult:
         if tool_name == "search_symbol":
             data = self.search_symbol(args["query"], args.get("limit", 10))
         elif tool_name == "get_market_snapshot":
@@ -145,6 +191,18 @@ class CopilotToolbox:
             data = self.get_watchlist_brief(args.get("trade_date"))
         elif tool_name == "get_market_news":
             data = self.get_market_news(args.get("query"), args.get("limit", 10))
+        elif tool_name in HISTORY_TOOLS:
+            if context is None:
+                raise ValueError("A server-bound conversation is required")
+            args = _validate_tool_args(tool_name, args)
+            if tool_name == "read_cached_output":
+                data = self.read_cached_output(context, **args)
+            elif tool_name == "search_chat_history":
+                data = self.service.chat_store.search_history(context.conversation_id, context.turn_id, **args)
+            else:
+                data = self.service.chat_store.read_history(
+                    context.conversation_id, context.turn_id, context.epoch_seq, **args,
+                )
         else:
             raise ValueError(f"Unknown tool: {tool_name}")
 
@@ -152,7 +210,7 @@ class CopilotToolbox:
         text = truncate_middle_utf8(serialized, max_bytes=self.max_output_bytes)
         source = data.get("source")
         as_of = data.get("as_of")
-        return ToolExecutionResult(data=data, text=text, source=source, as_of=as_of)
+        return ToolExecutionResult(data=data, text=text, source=source, as_of=as_of, raw_text=serialized)
 
 
 def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
@@ -170,8 +228,10 @@ def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
     return schemas
 
 
-def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480) -> FastMCP:
-    """Create the official FastMCP server exposing the 6 read-only investment copilot tools."""
+def create_mcp_server(
+    service: CopilotService, *, max_output_bytes: int = 20_480, context: ToolExecutionContext | None = None,
+) -> FastMCP:
+    """Register read-only tools with optional server-bound conversation access."""
     toolbox = CopilotToolbox(service, max_output_bytes=max_output_bytes)
     mcp = FastMCP("personal-investment-copilot")
 
@@ -234,5 +294,41 @@ def create_mcp_server(service: CopilotService, *, max_output_bytes: int = 20_480
     ) -> str:
         """Search recent Chinese financial news by keyword/entity (Eastmoney news search + Cailianpress wire, newest first), or fetch latest 7x24 broad market wire headlines when query is omitted."""
         return toolbox.execute("get_market_news", {"query": query, "limit": limit}).text
+
+    @mcp.tool()
+    def read_cached_output(
+        artifact_id: str | None = None, entry_id: str | None = None,
+        offset_bytes: Annotated[int, Field(ge=0)] = 0,
+        limit_bytes: Annotated[int, Field(ge=1)] = 8192, section: str | None = None,
+    ) -> str:
+        """Read a tool output by exactly one ID, using next_offset_bytes to continue."""
+        result = toolbox.execute("read_cached_output", {
+            "artifact_id": artifact_id, "entry_id": entry_id, "offset_bytes": offset_bytes,
+            "limit_bytes": limit_bytes, "section": section,
+        }, context=context)
+        return result.raw_text or result.text
+
+    @mcp.tool()
+    def search_chat_history(
+        query: str | None = None, limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        start_date: str | None = None, end_date: str | None = None,
+    ) -> str:
+        """Find closed conversation turns by keyword or inclusive Shanghai dates (YYYY-MM-DD)."""
+        result = toolbox.execute("search_chat_history", {
+            "query": query, "limit": limit, "start_date": start_date, "end_date": end_date,
+        }, context=context)
+        return result.raw_text or result.text
+
+    @mcp.tool()
+    def read_chat_history(
+        before_seq: Annotated[int | None, Field(ge=1)] = None,
+        after_seq: Annotated[int | None, Field(ge=0)] = None,
+        limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    ) -> str:
+        """Browse earlier messages by sequence. Without cursors, prefer the history before the active epoch."""
+        result = toolbox.execute("read_chat_history", {
+            "before_seq": before_seq, "after_seq": after_seq, "limit": limit,
+        }, context=context)
+        return result.raw_text or result.text
 
     return mcp

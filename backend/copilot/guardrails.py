@@ -7,6 +7,7 @@ import math
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable
+from threading import Lock
 
 from backend.market.models import MarketError
 from .catalog import canonical_symbol
@@ -20,7 +21,50 @@ ALLOWED_TOOLS = frozenset({
     "search_announcements",
     "get_watchlist_brief",
     "get_market_news",
+    "read_cached_output",
+    "search_chat_history",
+    "read_chat_history",
 })
+
+
+def recovery_error(code: str, reason: str, call_id: str | None = None, *, status: str = "error") -> str:
+    # Local import keeps configuration shared without a module-load cycle.
+    from .chat_store import env_int
+
+    payload = {"status": status, "code": code,
+               "reason": reason[:env_int("COPILOT_RECOVERY_ERROR_MAX_CHARS", 500)]}
+    if call_id is not None:
+        payload["tool_call_id"] = call_id
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def parse_tool_arguments(raw: Any) -> dict:
+    def reject_constant(value: str):
+        raise ValueError(f"Invalid JSON constant {value}")
+
+    if isinstance(raw, str):
+        raw = json.loads(raw, parse_constant=reject_constant) if raw.strip() else {}
+    if not isinstance(raw, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    # Reject unsupported JSON values even when an injected client handed us a dict.
+    json.dumps(raw, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return raw
+
+
+class TurnToolBudget:
+    def __init__(self, max_tokens: int):
+        self.remaining = max_tokens
+        self._lock = Lock()
+
+    def settle(self, content: str, *, pointer: dict) -> str:
+        tokens = (len(content.encode("utf-8")) + 3) // 4
+        with self._lock:
+            if tokens <= self.remaining:
+                self.remaining -= tokens
+                return content
+            # Control messages stay readable even after the data allowance is exhausted.
+            return json.dumps({"status": "error", "code": "TOOL_OUTPUT_BUDGET_EXCEEDED", **pointer},
+                              ensure_ascii=False)
 
 
 def _is_utf8_boundary(raw: bytes, index: int) -> bool:
@@ -178,6 +222,38 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             "limit": _validate_int_range(args.get("limit"), "limit", 10, 1, 25),
         }
 
+    if tool_name == "read_cached_output":
+        artifact_id, entry_id = args.get("artifact_id"), args.get("entry_id")
+        if (artifact_id is None) == (entry_id is None):
+            raise ValueError("Specify exactly one of artifact_id or entry_id")
+        return {
+            "artifact_id": _validate_non_empty_str(artifact_id, "artifact_id", 128) if artifact_id is not None else None,
+            "entry_id": _validate_non_empty_str(entry_id, "entry_id", 128) if entry_id is not None else None,
+            "section": _validate_non_empty_str(args["section"], "section", 500) if args.get("section") is not None else None,
+            "offset_bytes": _validate_int_range(args.get("offset_bytes"), "offset_bytes", 0, 0, 2**63 - 1),
+            "limit_bytes": _validate_int_range(args.get("limit_bytes"), "limit_bytes", 8192, 1, 2**63 - 1),
+        }
+    if tool_name == "search_chat_history":
+        start = _validate_optional_iso_date(args.get("start_date"), "start_date")
+        end = _validate_optional_iso_date(args.get("end_date"), "end_date")
+        query = args.get("query")
+        if isinstance(query, str) and not query.strip():
+            query = None
+        if query is not None:
+            query = _validate_non_empty_str(query, "query", 500)
+        if not (query or start or end):
+            raise ValueError("Provide a query or date range")
+        if start and end and start > end:
+            raise ValueError("start_date must be <= end_date")
+        return {"query": query, "limit": _validate_int_range(args.get("limit"), "limit", 10, 1, 50),
+                "start_date": start, "end_date": end}
+    if tool_name == "read_chat_history":
+        return {
+            "before_seq": _validate_optional_int_range(args.get("before_seq"), "before_seq", 1, 2**63 - 1),
+            "after_seq": _validate_optional_int_range(args.get("after_seq"), "after_seq", 0, 2**63 - 1),
+            "limit": _validate_int_range(args.get("limit"), "limit", 20, 1, 50),
+        }
+
     raise ValueError(f"Tool '{tool_name}' is not in the read-only whitelist")
 
 
@@ -230,13 +306,10 @@ class ToolCallGuardrail:
             "role": "tool",
             "tool_call_id": tool_call_id,
             "name": tool_name,
-            "content": json.dumps(
-                {"status": "blocked", "tool_call_id": tool_call_id, "reason": reason},
-                ensure_ascii=False,
-            ),
+            "content": recovery_error("TOOL_CALL_BLOCKED", reason, tool_call_id, status="blocked"),
         }
 
-    def check(self, tool_call_id: str, tool_name: str, args: dict[str, Any] | None) -> GuardrailDecision:
+    def check(self, tool_call_id: str, tool_name: str, args: Any, *, parse_error: str | None = None) -> GuardrailDecision:
         self._calls += 1
         if self._calls > self.max_calls_per_turn:
             reason = f"Exceeded max_calls_per_turn ({self.max_calls_per_turn})"
@@ -259,6 +332,8 @@ class ToolCallGuardrail:
             )
 
         try:
+            if parse_error is not None:
+                raise ValueError(parse_error)
             validated = _validate_tool_args(tool_name, args if args is not None else {})
         except ValueError as exc:
             reason = str(exc)

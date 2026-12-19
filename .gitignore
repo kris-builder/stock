@@ -21,3 +21,4 @@ __pycache__/
 .venv/
 .quant-agent-data/
 reference/repos/
+.data/

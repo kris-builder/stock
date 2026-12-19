@@ -8,6 +8,7 @@ from redis import Redis
 from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
 from .agent import SYSTEM_PROMPT, ChatLLMProtocol, CopilotAgent
+from .artifacts import build_artifact_store
 from .chat_store import ChatEntryStore
 from .announcements import Announcements
 from .breakdown import FinancialBreakdown
@@ -92,6 +93,7 @@ class CopilotService:
         )
         self.toolbox = CopilotToolbox(self)
         self.chat_store = ChatEntryStore(self.database, SYSTEM_PROMPT, self.toolbox.openai_tool_schemas)
+        self.artifact_store = build_artifact_store(self.chat_store)
         self.agent = CopilotAgent(
             self.toolbox, self.chat_store, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
         )
