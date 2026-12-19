@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：**产品定位与 Phase 5 路线已按 R2 定稿**——以 **Personal Agent 为主体**（参考 Meta Muse + Hermes + OpenClaw + Letta），专业投研能力作为可调用子任务，优先建完 6 票主干（`01R 上下文底座 → 02 Artifact/历史检索 → 03 Personal Memory MVP → 04 Goals/后台任务 → 05 投研 Sub-Agent → 06 主动服务/工作台 UI`）再做 Phase 5.5 自用加固。**Ticket 01R**（`feat/05-01r-chat-entry-runtime`）已完成 `chat_entry` 单表（`UUIDv7` + `seq` 锁 + `request_id` 幂等）、无状态 `LangGraph 1.3.x`、冻结前缀、DeepSeek 协议保真与通用 `Handoff v2` 瘦身，已提 PR 等待 CI 全绿合入 `main`。
+- **当前里程碑**：**产品定位与 Phase 5 路线已按 R2 定稿**——以 **Personal Agent 为主体**（参考 Meta Muse + Hermes + OpenClaw + Letta），专业投研能力作为可调用子任务，优先建完 6 票主干（`01R 上下文底座 → 02 Artifact/历史检索 → 03 Personal Memory MVP → 04 Goals/后台任务 → 05 投研 Sub-Agent → 06 主动服务/工作台 UI`）再做 Phase 5.5 自用加固。**Ticket 01R**（PR #23）已合入 `main`；**Ticket 02**（`feat/05-02-artifact-history-resilience`）已完成分级外置 `ArtifactStore`（轻量预览器+版本校验、统一工厂 fail-closed GC 与宽限竞态防线）、`read_cached_output` / `search_chat_history`（上海日期+区分用户原话与助手观点）/ `read_chat_history`、原文与预算投影分离、完整终态白名单/坏 JSON/孤儿双修、75% 紧急掩码与真实 `usage` Token 校准，已通过独立审查与全量回归，待合入 `main`。
 - **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；Phase 4（PR #18–#22）已合入 `main` 并归位为专业投研数据能力底座；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
 
 ## 已生效的长期决策与隐性约束
@@ -27,5 +27,5 @@
 ## 已知技术债与待决事项
 
 - **Phase 4 投研能力底座（已合入 `main`）**：`FastMCP` 6 只读工具（日线 BaoStock 优先/AKShare 回退、确定性 `Decimal` 财报、ETF 重仓/行业、财联社/东财快讯、父子块公告混合 RAG + `qwen3-rerank`）；`LangGraph 1.3.x` 真流式 SSE，已移除冗余流式正则护栏。
-- **Phase 5 主干（R2 6 票）**：① `01R` 单表 `chat_entry` 与通用 `Handoff v2` 上下文底座（已提 PR 待合入）→ ② `02` 分级 Artifact、历史检索与工具截断/坏 JSON/孤儿双修/紧急掩码 → ③ `03` Personal Memory MVP（Profile/Core/Daily/Dreaming）→ ④ `04` Goals、后台任务与主聊天停止取消/`409` 写锁 → ⑤ `05` 投研 Sub-Agent 与多空辩论 → ⑥ `06` 确定性触发主动服务与工作台 UI。
+- **Phase 5 主干（R2 6 票）**：① `01R` 单表 `chat_entry` 与通用 `Handoff v2` 上下文底座（已合入 `main`）→ ② `02` 分级 Artifact、历史检索与工具截断/坏 JSON/孤儿双修/紧急掩码（开发与独立审查通过，待提 PR 合入）→ ③ `03` Personal Memory MVP（Profile/Core/Daily/Dreaming）→ ④ `04` Goals、后台任务与主聊天停止取消/`409` 写锁 → ⑤ `05` 投研 Sub-Agent 与多空辩论 → ⑥ `06` 确定性触发主动服务与工作台 UI。
 - **Phase 5.5 延后自用加固池（与 Phase 5 零重叠）**：① 运行中交互双队列增强（Pi `steer` 插话纠偏 / `follow-up` 排队续问）；② ¥0 资讯供给与 RAG 纠偏（公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线 `raw+adjust_factor` / ETF 持仓 / EOD 快照落 PG）。

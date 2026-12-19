@@ -2,7 +2,7 @@
 
 - **所属阶段**：`.planning/phases/05-debate-and-memory/`
 - **关联 Spec**：`docs/specs/0006-agent-runtime-resilience.md`
-- **Status**：`in-progress`（R2 Personal Agent 定位 + 外部交叉审查 P0/P1 边界已锁定）
+- **Status**：`done`（R2 Personal Agent 定位 + 外部交叉审查 P0/P1 边界已实现并通过独立审查与全量回归）
 - **Blocked by**：`01-chat-entry-and-epoch-runtime`（`01R`，已合入 `main`）
 
 ## 必读文档指针
@@ -89,8 +89,8 @@
 
 ## 验收与故障回归矩阵
 
-- [ ] **场景 1（分级外置、轻量预览器版本、UTF-8 分页、GC 竞态与保护）**：`>20KB` 中文/Emoji 原子落盘并多页无乱码拼回；`1KB–20KB` 不写盘按 `entry_id` 回读；`financial_metrics` / `markdown_default` / `json_default` 预览与 `preview_version` 失配禁降级返回 `PREVIEW_VERSION_MISMATCH` 但原文分页正常；跨会话与缺失同构返回 `ARTIFACT_EXPIRED`；GC 缺必要 provider 或 provider 异常 fail-closed 零删除、宽限期内新写/刷新文件不被误删、孤立 `.tmp` 与过期无引用 `.blob` 被清理。
-- [ ] **场景 2（原文与投影分离 & 有序预算结算）**：同轮并行返回多条大工具输出触顶时，Phase 3 按 `tool_call_id` 有序结算；下一轮发新请求验证 `_project()` 回放的是持久化后的预算截断/拒绝投影，绝不恢复被预算拒绝的工具全文，同时 `read_cached_output(entry_id=...)` 仍可读出全文。
-- [ ] **场景 3（通用跨月历史检索与日期筛选）**：跨 Epoch 写入非金融自然对话与不同日期记录，验证 `search_chat_history` 支持关键词、仅按 `start_date/end_date` 检索、组合检索，返回 `day_date` 且明确区分 `user_utterance` 与 `assistant_view`；`read_chat_history` 区间翻阅不污染默认前缀、不串会话。
-- [ ] **场景 4（终态白名单、坏 JSON、孤儿双修与连续截断熔断）**：覆盖 `length`、`aborted`、`insufficient_system_resource`、缺失 `finish_reason`、SSE 无终态断流、缺失 `tool_call_id`、重复 `tool_call_id` 全部零执行并逐条回可恢复错误；连续 2 次截断触发 `force_wrap_up`；坏 JSON 对无必填参工具绝不降级 `{}`（错误 `<=500` 字）且投影回放安全消毒；注入悬空 `tool_calls`（含 `reasoning_content`）与孤儿 `tool` 后新请求视图严格闭合且库内原文零改动。
-- [ ] **场景 5（25 轮零改写、75% 紧急掩码与 `usage` 校准）**：常规 25 轮前缀 100% Append-Only 相等；低窗口触发 75% 紧急掩码并落盘 `mask_cursor`（AI/Tool 配对与 `reasoning_content` 完好）；模拟真实 `prompt_tokens` 高于静态 `bytes/4` 估算值，验证校准因子生效并按校准后 Token 触发预算/掩码保护。
+- [x] **场景 1（分级外置、轻量预览器版本、UTF-8 分页、GC 竞态与保护）**：`>20KB` 中文/Emoji 原子落盘并多页无乱码拼回；`1KB–20KB` 不写盘按 `entry_id` 回读；`financial_metrics` / `markdown_default` / `json_default` 预览与 `preview_version` 失配禁降级返回 `PREVIEW_VERSION_MISMATCH` 但原文分页正常；跨会话与缺失同构返回 `ARTIFACT_EXPIRED`；GC 缺必要 provider 或 provider 异常 fail-closed 零删除、宽限期内新写/刷新文件不被误删、孤立 `.tmp` 与过期无引用 `.blob` 被清理。
+- [x] **场景 2（原文与投影分离 & 有序预算结算）**：同轮并行返回多条大工具输出触顶时，Phase 3 按 `tool_call_id` 有序结算；下一轮发新请求验证 `_project()` 回放的是持久化后的预算截断/拒绝投影，绝不恢复被预算拒绝的工具全文，同时 `read_cached_output(entry_id=...)` 仍可读出全文。
+- [x] **场景 3（通用跨月历史检索与日期筛选）**：跨 Epoch 写入非金融自然对话与不同日期记录，验证 `search_chat_history` 支持关键词、仅按 `start_date/end_date` 检索、组合检索，返回 `day_date` 且明确区分 `user_utterance` 与 `assistant_view`；`read_chat_history` 区间翻阅不污染默认前缀、不串会话。
+- [x] **场景 4（终态白名单、坏 JSON、孤儿双修与连续截断熔断）**：覆盖 `length`、`aborted`、`insufficient_system_resource`、缺失 `finish_reason`、SSE 无终态断流、缺失 `tool_call_id`、重复 `tool_call_id` 全部零执行并逐条回可恢复错误；连续 2 次截断触发 `force_wrap_up`；坏 JSON 对无必填参工具绝不降级 `{}`（错误 `<=500` 字）且投影回放安全消毒；注入悬空 `tool_calls`（含 `reasoning_content`）与孤儿 `tool` 后新请求视图严格闭合且库内原文零改动。
+- [x] **场景 5（25 轮零改写、75% 紧急掩码与 `usage` 校准）**：常规 25 轮前缀 100% Append-Only 相等；低窗口触发 75% 紧急掩码并落盘 `mask_cursor`（AI/Tool 配对与 `reasoning_content` 完好）；模拟真实 `prompt_tokens` 高于静态 `bytes/4` 估算值，验证校准因子生效并按校准后 Token 触发预算/掩码保护。
