@@ -31,6 +31,10 @@ def _fingerprint(content):
     return _digest(" ".join(content.split()).casefold())
 
 
+def _redaction_phrases(contents):
+    return [value for value in contents if len(value.strip()) >= 4]
+
+
 def _text(content):
     if not isinstance(content, str) or not content.strip() or "\x00" in content or len(content) > 12000:
         raise MarketError(400, "INVALID_REQUEST", "Provide non-empty memory content up to 12000 characters")
@@ -87,7 +91,8 @@ class MemoryStore:
                        OR strpos(lower(title || ' ' || content), lower(%s)) > 0)
                 ORDER BY updated_at DESC, id DESC LIMIT %s
                 """, (owner, ["confirmed", "candidate"] if include_candidates else ["confirmed"],
-                      list(sources), list(hashes), list(contents), kind, kind, category, category, query, query, query, limit)).fetchall()
+                      list(sources), list(hashes), _redaction_phrases(contents), kind, kind, category, category,
+                      query, query, query, limit)).fetchall()
         return {"items": [_public(row) for row in rows]}
 
     @staticmethod
@@ -142,7 +147,7 @@ class MemoryStore:
 
     @staticmethod
     def redact(text, contents):
-        for value in sorted(contents, key=lambda value: (-len(value), value)):
+        for value in sorted(_redaction_phrases(contents), key=lambda value: (-len(value), value)):
             text = re.sub(re.escape(value), "[forgotten]", text, flags=re.I)
         return text
 
@@ -165,14 +170,17 @@ class MemoryStore:
             """, (owner, fingerprint, kind)).fetchone()
         if existing:
             return existing
-        explicit = (actor == "agent" and source and statement and
-                    data.get("basis") == "explicit_user_statement" and
-                    content.casefold() in statement.casefold())
-        safe = (explicit and kind == "daily" and category in LOW_RISK
-                and not SENSITIVE.search(" ".join((content, title, statement))))
-        status = "confirmed" if safe or (actor == "user" and kind != "profile") else "candidate"
-        if kind == "profile" and actor == "user":
-            self._check_profile_budget(content)
+        safe = (
+            actor == "agent" and source is not None and data.get("basis") == "explicit_user_statement"
+            and kind in {"core", "daily"} and category in LOW_RISK
+            and not SENSITIVE.search(" ".join((content, title, statement or "")))
+        )
+        status = "confirmed" if safe else "candidate"
+        if actor == "user":
+            if kind == "profile":
+                self._check_profile_budget(content)
+            if kind != "profile" or self._profile(conn, owner) is None:
+                status = "confirmed"
         day = datetime.now(SHANGHAI).date() if kind == "daily" else None
         row = conn.execute("""
             INSERT INTO memory_document

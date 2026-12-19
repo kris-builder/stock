@@ -101,24 +101,29 @@ def test_profile_merge_dual_version_and_budget(stack, monkeypatch):
     client, _, _, _ = stack
     root = "/api/copilot/memory"
 
-    def candidate(content):
-        return client.post(root, json={"kind": "profile", "content": content}).json()
+    def create_profile(content):
+        response = client.post(root, json={"kind": "profile", "content": content})
+        response.raise_for_status()
+        return response.json()
 
-    base, next_ = candidate("Use succinct summaries"), candidate("Show source dates")
-    url = f"{root}/{base['id']}/confirm"
-    assert client.post(url, json={"expected_version": 1, "expected_base_version": 0,
-                                 "final_content": base["content"]}).json()["status"] == "confirmed"
+    with monkeypatch.context() as patch:
+        patch.setenv("COPILOT_MEMORY_PROFILE_MAX_TOKENS", "1")
+        assert client.post(root, json={"kind": "profile", "content": "Over budget"}).status_code == 400
+    base = create_profile("Use succinct summaries")
+    assert (base["status"], base["version"]) == ("confirmed", 1)
+    next_ = create_profile("Show source dates")
+    assert (next_["status"], next_["version"]) == ("candidate", 1)
     url = f"{root}/{next_['id']}"
     preview = client.get(url + "/merge-preview").json()
-    assert preview["base_profile_id"] == base["id"] and preview["base_version"] == 2
+    assert preview["base_profile_id"] == base["id"] and preview["base_version"] == 1
     assert "Show source dates" in preview["content"]
-    good = {"expected_version": 1, "expected_base_version": 2, "final_content": preview["content"]}
-    assert client.post(url + "/confirm", json={**good, "expected_base_version": 1}).status_code == 409
+    good = {"expected_version": 1, "expected_base_version": 1, "final_content": preview["content"]}
+    assert client.post(url + "/confirm", json={**good, "expected_base_version": 0}).status_code == 409
     with monkeypatch.context() as patch:
         patch.setenv("COPILOT_MEMORY_PROFILE_MAX_TOKENS", "1")
         assert client.get(url + "/merge-preview").json()["over_budget"]
         assert client.post(url + "/confirm", json=good).status_code == 400
-    assert client.post(url + "/confirm", json=good).json()["version"] == 3
+    assert client.post(url + "/confirm", json=good).json()["version"] == 2
     assert sum(row["status"] == "confirmed" for row in client.get(root).json()["items"]) == 1
 
 
@@ -282,3 +287,42 @@ def test_snapshot_core_budget_and_same_epoch_http_edit(stack, monkeypatch):
     after = close_turn(service, "bounded", "next", "next")
     assert after.messages[:len(frozen.messages)] == frozen.messages
     assert "The revised confirmed preference" in after.messages[-1]["content"]
+
+
+def test_paraphrased_core_preference_auto_confirms_only_with_explicit_low_risk_basis(stack):
+    from backend.copilot.mcp_server import ToolExecutionContext
+
+    _, service, _, _ = stack
+    service.ready()
+    conversation = "core-preferences"
+    cases = [
+        ("t1", "我想先看你的结论，数据放后面。", "回复偏好：先给结论再列数据",
+         "explicit_user_statement", "core", "confirmed"),
+        ("t2", "我的收入只用表格列出来。", "回复偏好：用表格列收入",
+         "explicit_user_statement", "core", "candidate"),
+        ("t3", "可以先用列表试试看。", "回复偏好：总是使用列表",
+         "inferred", "core", "candidate"),
+        ("t4", "我喜欢简短回复。", "回复偏好：简短",
+         "explicit_user_statement", "profile", "candidate"),
+    ]
+    for turn_id, statement, content, basis, kind, expected in cases:
+        close_turn(service, conversation, turn_id, statement)
+        result = service.toolbox.execute("memory_write", {
+            "kind": kind, "category": "communication_style", "basis": basis, "content": content,
+        }, context=ToolExecutionContext(conversation, turn_id, 0, tool_call_id="write"))
+        assert result.data["status"] == expected
+
+
+def test_short_forgotten_memory_blocks_exact_recreation_but_not_longer_text(stack):
+    client, _, _, _ = stack
+    root = "/api/copilot/memory"
+    payload = {"kind": "core", "content": "表格"}
+    memory = client.post(root, json=payload).json()
+    client.post(f"{root}/{memory['id']}/forget", json={"expected_version": 1}).raise_for_status()
+    exact = client.post(root, json=payload)
+    assert exact.status_code == 409
+    assert exact.json()["error"]["code"] == "MEMORY_REVOKED"
+    longer = "每周复盘时用表格对比经营现金流"
+    created = client.post(root, json={**payload, "content": longer})
+    assert created.status_code == 201
+    assert [row["content"] for row in client.get(root).json()["items"]] == [longer]
