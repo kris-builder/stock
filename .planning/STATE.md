@@ -4,8 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：**产品定位与 Phase 5 路线已按 R2 定稿**——以 **Personal Agent 为主体**（参考 Meta Muse + Hermes + OpenClaw + Letta），专业投研能力作为可调用子任务，优先建完 6 票主干（`01R 上下文底座 → 02 Artifact/历史检索 → 03 Personal Memory MVP → 04 Goals/后台任务 → 05 投研 Sub-Agent → 06 主动服务/工作台 UI`）再做 Phase 5.5 自用加固。**Ticket 01R**（PR #23）与 **Ticket 02**（PR #24）已合入 `main`；**Ticket 03**（`feat/05-03-personal-memory-mvp`）已完成 `006_personal_memory.sql` 四张 `UUIDv7` 表、低风险白名单与敏感 `candidate` 隔离、Profile 合并预览与双版本确认、读写工具并行/串行分层、遗忘全通道防再污染与缓存优先净化、Epoch 冻结快照+HTTP 变更主动送达、以及 Redis 单飞 + PG CAS 无长事务 Dreaming，已通过 `gemini-helium` 独立审查与全量回归，待合入 `main`。
-- **历史基线与剥离状态**：V1（Phase 1–3）量化引擎已归档至 `.archive/` 并剥离至 `E:\stocknode\python-quant-lab\`；Phase 4（PR #18–#22）已合入 `main` 并归位为专业投研数据能力底座；CI 启用 `ci.yml`（真实 PG16 + 双 Redis 容器）与 `docs-check.yml`。
+- **当前里程碑**：01R、02、03 已完成。下一张为 04 目标与后台运行控制。05 拆为独立个股调研引擎、证据核验、独立页面、主 Agent 工具，06 在用户授权后持续跟踪。计划与依赖见 `.planning/ROADMAP.md`，接口见 Spec 0006。
+- **运行边界**：本地单人使用。Phase 4 提供投研工具，旧量化、模拟盘等路由仍随默认应用加载。共享部署前单独验收资源归属、授权和旧路由隔离。
 
 ## 已生效的长期决策与隐性约束
 
@@ -27,5 +27,6 @@
 ## 已知技术债与待决事项
 
 - **Phase 4 投研能力底座（已合入 `main`）**：`FastMCP` 6 只读工具（日线 BaoStock 优先/AKShare 回退、确定性 `Decimal` 财报、ETF 重仓/行业、财联社/东财快讯、父子块公告混合 RAG + `qwen3-rerank`）；`LangGraph 1.3.x` 真流式 SSE，已移除冗余流式正则护栏。
-- **Phase 5 主干（R2 6 票）**：① `01R` 单表 `chat_entry` 与通用 `Handoff v2` 上下文底座（已合入 `main`）→ ② `02` 分级 Artifact、历史检索与工具截断/坏 JSON/孤儿双修/紧急掩码（已合入 `main`）→ ③ `03` Personal Memory MVP（Profile/Core/Daily/Dreaming，已通过独立审查待合入）→ ④ `04` Goals、后台任务与主聊天停止取消/`409` 写锁 → ⑤ `05` 投研 Sub-Agent 与多空辩论 → ⑥ `06` 确定性触发主动服务与工作台 UI。
-- **Phase 5.5 延后自用加固池（与 Phase 5 零重叠）**：① 运行中交互双队列增强（Pi `steer` 插话纠偏 / `follow-up` 排队续问）；② ¥0 资讯供给与 RAG 纠偏（公告目录 SQL 与正文 RAG 解耦、东财短新闻剥离、L1→L3 渐进加载、SimHash 18h 去重、`T1–T4` 权威分级、IBM Docling 真长文解析、`halfvec(1024)`、K 线 `raw+adjust_factor` / ETF 持仓 / EOD 快照落 PG）。
+- **已落实的小修**：遗忘后，早于遗忘的记忆与历史工具快照在上下文和缓存回读时失效，保留原日志。简报仅采纳交易日上海时间 15:00 前资料，当日零点按时间不明排除，缓存键升级为 `brief:eod:v2:{trade_date}`。无法解析发布时间的自动同步项跳过。主聊股票财务事实仅在有完整最新报表出处时加入证据卡。
+- **待验收**：记忆修改提案应保留原确认版本，见阶段 HANDOFF。04 补崩溃恢复，05B 将金融事实校验移到首次展示前。现有直出仍不能保证模型未采信无证据数字。
+- **后续增强**：Phase 5.5 承接运行中交互双队列、复杂解析、去重分级和行情存储。行业研究与多空辩论不阻塞个股双入口。

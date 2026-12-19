@@ -38,6 +38,7 @@ WITH query AS (
     WHERE a.symbol = %(symbol)s
       AND (%(since)s::timestamptz IS NULL OR a.published_at >= %(since)s)
       AND (%(until)s::timestamptz IS NULL OR a.published_at < %(until)s)
+      AND a.published_at IS DISTINCT FROM %(exclude_instant)s::timestamptz
       AND (cardinality(%(titles)s::text[]) = 0 OR EXISTS (
           SELECT 1 FROM unnest(%(titles)s::text[]) AS term WHERE strpos(a.title, term) > 0
       ))
@@ -53,6 +54,7 @@ WITH query AS (
     WHERE a.symbol = %(symbol)s AND a.embedding IS NOT NULL AND %(vector)s::vector IS NOT NULL
       AND (%(since)s::timestamptz IS NULL OR a.published_at >= %(since)s)
       AND (%(until)s::timestamptz IS NULL OR a.published_at < %(until)s)
+      AND a.published_at IS DISTINCT FROM %(exclude_instant)s::timestamptz
       AND (cardinality(%(titles)s::text[]) = 0 OR EXISTS (
           SELECT 1 FROM unnest(%(titles)s::text[]) AS term WHERE strpos(a.title, term) > 0
       ))
@@ -322,6 +324,7 @@ class Announcements:
     def search(
         self, symbol: str, query: str, top_k: int, *, since: datetime | None = None,
         until: datetime | None = None, title_terms: tuple[str, ...] = (),
+        exclude_instant: datetime | None = None,
     ) -> dict:
         self._sync_if_stale(symbol, since=since, until=until)
         vector, = embed_literals(self.embeddings, [query])
@@ -332,7 +335,7 @@ class Announcements:
             rows = conn.execute(SEARCH, {
                 "symbol": symbol, "query": query, "cjk": CJK.findall(query), "vector": vector,
                 "pool": max(50, 4 * top_k), "limit": candidate_limit, "since": since, "until": until,
-                "titles": list(title_terms),
+                "titles": list(title_terms), "exclude_instant": exclude_instant,
             }).fetchall()
 
         reranked = False

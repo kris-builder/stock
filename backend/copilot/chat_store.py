@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from uuid import UUID
 
-from .guardrails import parse_tool_arguments, recovery_error
+from .guardrails import HISTORY_TOOLS, MEMORY_TOOLS, parse_tool_arguments, recovery_error
 
 from psycopg.types.json import Jsonb
 
@@ -333,6 +333,27 @@ class ChatEntryStore:
                         payload={"through_seq": through_seq, "epoch_seq": turn.epoch_seq})
         return clean, through_seq
 
+    @staticmethod
+    def _expired_personal_results(conn, rows, revoked_ids):
+        # Cached pages can copy earlier tool output and need not contain the memory ID.
+        # Tombstones are permanent. Compare the count frozen under the owner lock,
+        # so clock skew and a forget during a tool call cannot revive an old page.
+        if not revoked_ids:
+            return set()
+        candidates = [row["id"] for row in rows if row["entry_type"] == "tool_result"
+                      and row["payload_json"].get("tool_name") in MEMORY_TOOLS | HISTORY_TOOLS]
+        if not candidates:
+            return set()
+        return {row["id"] for row in conn.execute("""
+            SELECT result.id FROM chat_entry result
+            WHERE result.id = ANY(%s::uuid[]) AND NOT EXISTS (
+                SELECT FROM chat_entry e
+                WHERE e.conversation_id=result.conversation_id AND e.turn_id=result.turn_id
+                  AND e.entry_type='user_message'
+                  AND e.payload_json->>'memory_revocation_count'=%s
+            )
+            """, (candidates, str(len(revoked_ids))))}
+
     def begin_turn(
         self, conversation_id: str, turn_id: str, message: str,
         symbol: str | None, request_id: str | None,
@@ -361,6 +382,13 @@ class ChatEntryStore:
             if memory:
                 revoked_ids, sources, _, forgotten = memory.revoked(conn)
                 projected_rows = memory.filter_rows(rows, sources, forgotten, revoked_ids)
+                expired = self._expired_personal_results(conn, projected_rows, revoked_ids)
+                for row in projected_rows:
+                    if row["id"] in expired:
+                        payload = row["payload_json"]
+                        row["content"] = recovery_error("ARTIFACT_EXPIRED", "Repeat the original search")
+                        payload.pop("model_content", None)
+                        payload.pop("artifact_id", None)
                 projected_handoff = memory.filter_handoff(conn, conversation_id, handoff, sources, forgotten)
                 snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten)
                 model_content += memory.delta(conn, conversation_id)
@@ -410,6 +438,8 @@ class ChatEntryStore:
                         messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
 
             payload = {"model_content": model_content, "symbol": symbol}
+            if memory:
+                payload["memory_revocation_count"] = len(revoked_ids)
             self._insert(conn, conversation_id, turn_id, latest_seq + 1,
                          ChatEntry("user_message", message, payload), now, request_id)
         return ChatTurn(conversation_id, turn_id, epoch_seq, rotated, [*messages, user], calibration)
@@ -495,18 +525,21 @@ class ChatEntryStore:
         except ValueError:
             return None
         with self.database.connect() as conn:
-            hidden_turns = []
+            hidden_turns, revoked_ids = [], set()
             if self.memory_store:
-                _, sources, _, _ = self.memory_store.revoked(conn)
+                revoked_ids, sources, _, _ = self.memory_store.revoked(conn)
                 hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
-            return conn.execute(
-                """SELECT content, payload_json FROM chat_entry
+            row = conn.execute(
+                """SELECT id, entry_type, content, payload_json FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'tool_result'
                      AND (id = %s OR payload_json->>'artifact_id' = %s)
                      AND turn_id <> ALL(%s::text[])
                    ORDER BY seq DESC LIMIT 1""",
                 (conversation_id, row_id, artifact_id, hidden_turns),
             ).fetchone()
+            if row and self._expired_personal_results(conn, [row], revoked_ids):
+                return None
+            return row
 
     def protected_artifact_ids(self) -> set[str]:
         cutoff = self.now_fn() - timedelta(days=env_int("COPILOT_ARTIFACT_TTL_DAYS", 30))

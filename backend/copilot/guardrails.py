@@ -27,6 +27,8 @@ READ_ONLY_TOOLS = frozenset({
     "memory_search",
 })
 MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_update", "memory_forget"})
+MEMORY_TOOLS = MEMORY_WRITE_TOOLS | {"memory_search"}
+HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
 ALLOWED_TOOLS = READ_ONLY_TOOLS | MEMORY_WRITE_TOOLS
 
 
