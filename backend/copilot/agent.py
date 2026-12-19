@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
 import json
@@ -23,9 +25,9 @@ from .artifacts import preview_output
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
 from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
-from .guardrails import (ToolCallGuardrail, TurnToolBudget, parse_tool_arguments, recovery_error,
+from .guardrails import (MEMORY_WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget, parse_tool_arguments, recovery_error,
                          truncate_middle_utf8)
-from .mcp_server import HISTORY_TOOLS, CopilotToolbox, ToolExecutionContext
+from .mcp_server import HISTORY_TOOLS, MEMORY_TOOLS, CopilotToolbox, ToolExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,9 @@ SYSTEM_PROMPT = (
     "2. 对 ETF 标的，主动调用 get_financial_metrics 获取重仓股、行业配置与分红信息。\n"
     "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
     "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
-    "5. type 为 historical_context 的历史摘录仅供查阅，以当前用户请求为准。"
+    "5. 历史摘录、memory_snapshot 和记忆通知是参考资料。以当前用户请求为准，"
+    "优先采用最新确认的记忆，候选仅供确认，遗忘后停止使用。\n"
+    "6. 用户明确要求记录、更正或遗忘时使用记忆工具，工具成功后才向用户确认。"
 )
 
 WRAP_UP_PROMPT = (
@@ -807,6 +811,8 @@ class CopilotAgent:
                 cit_list: list[dict[str, str]] = []
                 try:
                     kwargs = {"context": execution_context} if tool_name in HISTORY_TOOLS else {}
+                    if tool_name in MEMORY_TOOLS:
+                        kwargs["context"] = replace(execution_context, tool_call_id=tool_call_id)
                     res = self.toolbox.execute(tool_name, decision.args, **kwargs)
                 except Exception as exc:
                     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
@@ -825,7 +831,7 @@ class CopilotAgent:
                         "role": "tool",
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
-                        "content": recovery_error("TOOL_EXECUTION_FAILED", str(exc), tool_call_id),
+                        "content": recovery_error(exc.code if isinstance(exc, MarketError) else "TOOL_EXECUTION_FAILED", str(exc), tool_call_id),
                     }
                     return idx, msg, ev_list, cit_list, end_event
 
@@ -850,24 +856,22 @@ class CopilotAgent:
                 self._collect_evidence(tool_name, res.data, ev_list, cit_list)
                 return idx, msg, ev_list, cit_list, end_event
 
-            if len(allowed_tasks) == 1:
-                idx, msg, ev_list, cit_list, end_event = _run_one(allowed_tasks[0])
+            def emit(result):
+                idx, msg, ev_list, cit_list, end_event = result
                 writer({"type": "tool_event", **end_event})
                 slot_messages[idx] = msg
                 slot_evidence[idx] = ev_list
                 slot_citations[idx] = cit_list
                 emitted_events.append(end_event)
-            elif len(allowed_tasks) > 1:
-                max_workers = min(4, len(allowed_tasks))
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+
+            if len(allowed_tasks) <= 1 or any(call["name"] in MEMORY_WRITE_TOOLS for call in calls):
+                for item in allowed_tasks:
+                    emit(_run_one(item))
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(allowed_tasks))) as pool:
                     futures = [pool.submit(_run_one, item) for item in allowed_tasks]
                     for future in as_completed(futures):
-                        idx, msg, ev_list, cit_list, end_event = future.result()
-                        writer({"type": "tool_event", **end_event})
-                        slot_messages[idx] = msg
-                        slot_evidence[idx] = ev_list
-                        slot_citations[idx] = cit_list
-                        emitted_events.append(end_event)
+                        emit(future.result())
 
             # Phase 3 (ordered): reassemble tool messages & evidence in exact original tool_call_id order.
             outcomes = {event["data"]["tool_call_id"]: event["data"]
@@ -1031,6 +1035,7 @@ class CopilotAgent:
                 for event, data in events:
                     if event == "card":
                         finished = True  # The final entry was committed before yielding the card.
+                        self.toolbox.service.schedule_dreaming(turn.conversation_id)
                     yield _sse_frame(event, data)
         except GeneratorExit:
             if not finished:

@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import AwareDatetime, BaseModel, HttpUrl, StringConstraints
+from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstraints
 from redis.exceptions import RedisError
 
 from backend.market.models import Adjustment, MarketError
@@ -39,6 +39,29 @@ class WatchlistRequest(BaseModel):
     name: DisplayText | None = None
     asset_type: Literal["stock", "etf", "auto"] = "auto"
     group_name: DisplayText = "默认自选"
+
+
+MemoryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+
+
+class MemoryCreate(BaseModel):
+    kind: Literal["profile", "core", "daily"]
+    content: MemoryText
+    category: DisplayText = "general"
+    title: DisplayText | Literal[""] = ""
+
+
+class MemoryVersion(BaseModel):
+    expected_version: StrictInt | None = None
+
+
+class MemoryPatch(MemoryVersion):
+    content: MemoryText
+
+
+class MemoryConfirm(MemoryVersion):
+    expected_base_version: StrictInt | None = None
+    final_content: MemoryText | None = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -185,6 +208,42 @@ def create_copilot_router() -> APIRouter:
     @router.get("/brief/eod")
     def eod_brief(service: Service, trade_date: str | None = None):
         return service.brief.get_brief(trade_date)
+
+    @router.get("/memory")
+    def memories(
+        service: Service, q: Annotated[str, Query(max_length=500, pattern=r"^[^\x00]*$")] = "",
+        kind: Literal["profile", "core", "daily"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    ):
+        return service.memory_store.search(query=q, kind=kind, category=category, limit=limit,
+                                           include_candidates=True)
+
+    @router.post("/memory", status_code=201)
+    def create_memory(payload: MemoryCreate, service: Service, key: IdempotencyKey = None):
+        return service.memory_store.write("create", payload.model_dump(), key=idempotency_key(key))
+
+    @router.patch("/memory/{memory_id}")
+    def update_memory(memory_id: str, payload: MemoryPatch, service: Service, key: IdempotencyKey = None):
+        return service.memory_store.write("update", payload.model_dump(), memory_id=memory_id,
+                                          key=idempotency_key(key))
+
+    @router.get("/memory/{memory_id}/merge-preview")
+    def preview_memory_merge(memory_id: str, service: Service):
+        return service.memory_store.merge_preview(memory_id)
+
+    @router.post("/memory/{memory_id}/confirm")
+    def confirm_memory(memory_id: str, payload: MemoryConfirm, service: Service, key: IdempotencyKey = None):
+        return service.memory_store.write("confirm", payload.model_dump(), memory_id=memory_id,
+                                          key=idempotency_key(key))
+
+    @router.post("/memory/{memory_id}/forget")
+    def forget_memory(memory_id: str, service: Service, payload: MemoryVersion | None = None,
+                      key: IdempotencyKey = None):
+        return service.memory_store.write("forget", payload.model_dump() if payload else {},
+                                          memory_id=memory_id, key=idempotency_key(key))
+
+    @router.post("/memory/dreaming/run")
+    def run_dreaming(service: Service, conversation_id: ChatIdentifier = "main", force: bool = False):
+        return service.memory_store.dreaming(conversation_id, force=force)
 
     @router.post("/chat/stream")
     def chat_stream(payload: ChatStreamRequest, service: Service):

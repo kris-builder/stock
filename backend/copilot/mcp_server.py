@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -12,7 +12,7 @@ from pydantic import Field
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
-from .guardrails import _validate_tool_args, truncate_middle_utf8
+from .guardrails import MEMORY_WRITE_TOOLS, _validate_tool_args, truncate_middle_utf8
 from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
@@ -24,8 +24,11 @@ class ToolExecutionContext:
     conversation_id: str
     turn_id: str
     epoch_seq: int
+    owner_id: str = "default"
+    tool_call_id: str | None = None
 
 
+MEMORY_TOOLS = MEMORY_WRITE_TOOLS | {"memory_search"}
 HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
 
 
@@ -39,7 +42,7 @@ class ToolExecutionResult:
 
 
 class CopilotToolbox:
-    """Read-only tool facade shared by FastMCP server and LangGraph CopilotAgent."""
+    """Tool facade shared by FastMCP server and LangGraph CopilotAgent."""
 
     def __init__(self, service: CopilotService, *, max_output_bytes: int = 20_480):
         self.service = service
@@ -191,6 +194,18 @@ class CopilotToolbox:
             data = self.get_watchlist_brief(args.get("trade_date"))
         elif tool_name == "get_market_news":
             data = self.get_market_news(args.get("query"), args.get("limit", 10))
+        elif tool_name in MEMORY_TOOLS:
+            if context is None:
+                raise ValueError("A server-bound conversation is required")
+            args = _validate_tool_args(tool_name, args)
+            if tool_name == "memory_search":
+                data = self.service.memory_store.search(context.owner_id, **args)
+            else:
+                action = {"memory_write": "create", "memory_update": "update", "memory_forget": "forget"}[tool_name]
+                memory_id = args.pop("memory_id", None)
+                data = self.service.memory_store.write(action, args, memory_id=memory_id, context=context)
+                if data["status"] == "forgotten":
+                    data = {key: data[key] for key in ("id", "version", "status")}
         elif tool_name in HISTORY_TOOLS:
             if context is None:
                 raise ValueError("A server-bound conversation is required")
@@ -231,7 +246,7 @@ def export_openai_tool_schemas(mcp: FastMCP) -> list[dict[str, Any]]:
 def create_mcp_server(
     service: CopilotService, *, max_output_bytes: int = 20_480, context: ToolExecutionContext | None = None,
 ) -> FastMCP:
-    """Register read-only tools with optional server-bound conversation access."""
+    """Register tools with optional server-bound conversation access."""
     toolbox = CopilotToolbox(service, max_output_bytes=max_output_bytes)
     mcp = FastMCP("personal-investment-copilot")
 
@@ -330,5 +345,39 @@ def create_mcp_server(
             "before_seq": before_seq, "after_seq": after_seq, "limit": limit,
         }, context=context)
         return result.raw_text or result.text
+
+    @mcp.tool()
+    def memory_search(
+        query: str = "", kind: Literal["daily", "core", "profile"] | None = None,
+        category: str | None = None, limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    ) -> str:
+        """Search active personal memories before writing or relying on an earlier preference."""
+        return toolbox.execute("memory_search", {
+            "query": query, "kind": kind, "category": category, "limit": limit,
+        }, context=context).text
+
+    @mcp.tool()
+    def memory_write(
+        kind: Literal["daily", "core", "profile"], content: str, category: str = "general",
+        basis: Literal["explicit_user_statement", "inferred"] = "inferred",
+    ) -> str:
+        """Record a durable user fact or daily experience. Quote explicit statements verbatim."""
+        return toolbox.execute("memory_write", {
+            "kind": kind, "content": content, "category": category, "basis": basis,
+        }, context=context).text
+
+    @mcp.tool()
+    def memory_update(memory_id: str, content: str, expected_version: int) -> str:
+        """Propose a correction using the current memory version."""
+        return toolbox.execute("memory_update", {
+            "memory_id": memory_id, "content": content, "expected_version": expected_version,
+        }, context=context).text
+
+    @mcp.tool()
+    def memory_forget(memory_id: str, expected_version: int) -> str:
+        """Stop using a memory when the user explicitly asks to forget it."""
+        return toolbox.execute("memory_forget", {
+            "memory_id": memory_id, "expected_version": expected_version,
+        }, context=context).text
 
     return mcp
