@@ -1,0 +1,171 @@
+"""Cumulative execution allowance. Manual descendants share the initial task account."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from decimal import Decimal
+from time import monotonic
+
+from backend.market.models import MarketError
+
+from .chat_store import env_int
+from .tasks import cfg, now
+
+PRICING = "research-v1-byte-bound"
+FIELDS = ("steps", "searches", "model_calls", "tokens", "cost_usd")
+
+
+class Exhausted(Exception):
+    pass
+
+
+class Lost(Exception):
+    pass
+
+
+class NotSent(Exception):
+    pass
+
+
+def limits(depth, changes, previous=None):
+    deep = depth in ("deep", "custom")
+    ceiling = previous or {
+        "max_steps": 8 if deep else 4,
+        "max_searches": 32 if deep else 16,
+        "max_model_calls": 16 if deep else 8,
+        "max_tokens": 100000,
+        "max_duration_seconds": min(420 if deep else 180, env_int("COPILOT_RESEARCH_TIMEOUT_SECONDS", 420)),
+        "max_cost_usd": 1,
+    }
+    if not isinstance(changes, dict) or changes.keys() - ceiling.keys():
+        raise MarketError(400, "INVALID_BUDGET", "Unknown limit")
+    result = ceiling.copy()
+    for k, v in changes.items():
+        if (
+            type(v) not in ((int, float) if k == "max_cost_usd" else (int,))
+            or not (0 <= v <= ceiling[k])
+            or (k in ("max_steps", "max_duration_seconds") and not v)
+        ):
+            raise MarketError(400, "INVALID_BUDGET", "Invalid or increased limit")
+        result[k] = v
+    return result
+
+
+def balance(c, r):
+    used = c.execute(
+        """select coalesce(sum(steps),0) steps,coalesce(sum(searches),0) searches,
+ coalesce(sum(model_calls),0) model_calls,coalesce(sum(tokens),0) tokens,coalesce(sum(cost_usd),0) cost_usd
+ from research_budget_ledger where scope_type='task' and scope_id=%s and status!='released'""",
+        (r["budget_id"],),
+    ).fetchone()
+    b = r["spec"]["budget"]
+    left = {k: Decimal(str(b["max_" + k])) - used[k] for k in FIELDS}
+    left["duration_seconds"] = (
+        max(0, (r["total_deadline_at"] - now(c)).total_seconds())
+        if r["total_deadline_at"]
+        else b["max_duration_seconds"]
+    )
+    return {"used": used, "remaining": left}
+
+
+class Budget:
+    def __init__(self, service):
+        self.db = service.database
+        self.tasks = service.tasks
+        self.pool = ThreadPoolExecutor(
+            min(cfg("MAX_WORKERS", 4), env_int("COPILOT_RESEARCH_PARALLEL_WORKERS", 4)),
+            thread_name_prefix="research-source",
+        )
+
+    def run(self, c, tid):
+        return c.execute(
+            """select r.*,v.spec,p.parent_report_id from research_run r join research_plan_version v
+  on v.plan_id=r.plan_id and v.version=r.plan_version join research_plan p on p.id=r.plan_id
+  where r.task_id=%s for update of r""",
+            (tid,),
+        ).fetchone()
+
+    def deadline(self, c, tid):
+        r = self.run(c, tid)
+        if not r:
+            return None
+        duration = timedelta(seconds=r["spec"]["budget"]["max_duration_seconds"])
+        total = r["total_deadline_at"] or now(c) + duration
+        c.execute("update research_run set total_deadline_at=%s where task_id=%s", (total, tid))
+        c.execute(
+            "update research_budget_ledger set status='unknown_held' where scope_type='task' and scope_id=%s and status='reserved'",
+            (r["budget_id"],),
+        )
+        return min(now(c) + timedelta(seconds=env_int("COPILOT_RESEARCH_ATTEMPT_SECONDS", 420)), total)
+
+    def check(self, c, t, r, token):
+        if (
+            not r
+            or t["status"] != "running"
+            or t["worker_id"] != self.tasks.worker
+            or t["lease_epoch"] != token["lease_epoch"]
+            or t["cancel_requested_at"]
+            or min(t["execution_deadline_at"], t["lease_expires_at"], r["total_deadline_at"]) <= now(c)
+        ):
+            raise Lost()
+
+    def lock_run(self, c, token):
+        t = c.execute("select * from background_task where id=%s for update", (token["id"],)).fetchone()
+        r = self.run(c, t["id"])
+        self.check(c, t, r, token)
+        return r
+
+    def reserve(self, t, **usage):
+        with self.db.connect() as c:
+            r = self.lock_run(c, t)
+            left = balance(c, r)["remaining"]
+            if left["duration_seconds"] <= 1 or any(Decimal(str(v)) > left[k] for k, v in usage.items()):
+                raise Exhausted()
+            return c.execute(
+                """insert into research_budget_ledger(owner_id,scope_type,scope_id,attempt_no,lease_epoch,pricing_version,usage_source,status,steps,searches,model_calls,tokens,cost_usd)
+   values(%s,'task',%s,%s,%s,%s,'estimated','reserved',%s,%s,%s,%s,%s) returning reservation_id""",
+                (
+                    r["owner_id"],
+                    r["budget_id"],
+                    t["retry_count"] + 1,
+                    t["lease_epoch"],
+                    PRICING,
+                    *(usage.get(k, 0) for k in FIELDS),
+                ),
+            ).fetchone()["reservation_id"]
+
+    def settle(self, rid, status, ms=0):
+        if status not in ("settled", "released", "unknown_held"):
+            raise ValueError(status)
+        with self.db.connect() as c:
+            return c.execute(
+                """update research_budget_ledger set status=%s,settled_at=clock_timestamp(),duration_ms=%s
+    where reservation_id=%s and status='reserved'""",
+                (status, ms, rid),
+            ).rowcount
+
+    def call(self, t, fn, **usage):
+        rid = self.reserve(t, **usage)
+        start = monotonic()
+
+        def invoke():
+            try:
+                with self.db.connect() as c:
+                    self.lock_run(c, t)
+            except Lost as e:
+                raise NotSent from e
+            return fn()
+
+        future = None
+        try:
+            future = self.pool.submit(invoke)
+            with self.db.connect() as c:
+                timeout = (t["execution_deadline_at"] - now(c)).total_seconds() - 1
+            result = future.result(timeout=max(0, timeout))
+        except NotSent:
+            self.settle(rid, "released")
+            raise Lost()
+        except Exception:
+            self.settle(rid, "released" if future is None or future.cancel() else "unknown_held")
+            raise
+        self.settle(rid, "settled", int((monotonic() - start) * 1000))
+        return result

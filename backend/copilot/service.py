@@ -114,6 +114,8 @@ class CopilotService:
         )
         self.goals = Goals(self)
         self.tasks = Tasks(self)
+        from .research import Research
+        self.research = Research(self)
         self.runs = RunRegistry(self)
         self.workers = []
         self.artifact_store = build_artifact_store(
@@ -200,6 +202,7 @@ class CopilotService:
         for worker in self.workers:
             worker.join(timeout=5)
         self._dreaming_worker.shutdown(wait=True)
+        self.research.pool.shutdown(wait=False,cancel_futures=True)
         self.database.close()
         self.cache_redis.close()
         self.lock_redis.close()

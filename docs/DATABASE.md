@@ -6,8 +6,8 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L24
-- 核心表目录：L25–L49
-- Redis 缓存键与并发边界：L50–L57
+- 核心表目录：L25–L53
+- Redis 缓存键与并发边界：L54–L61
 
 ## 通用建表与精度约定
 
@@ -45,6 +45,10 @@
 | `background_task` / `task_event` | 一次、定时、事件任务及进度。领取递增 lease_epoch，心跳不得延长硬截止，任务产物默认保护 30 天 | 非空 (owner_id, idempotency_key) 唯一 | `copilot_agent` |
 | `task_callback_outbox` / `task_callback_receipt` | 终态与投递记录同事务，消费回执和本地效果同事务 | 各自唯一 (task_id, consumer_name) | `copilot_agent` |
 | `chat_run_lease` | UUIDv7 run_id，取消标记与租约。开轮和终结分别同事务写入 chat_entry，迁移遇重复终态中止 | 每用户会话最多一条 running，chat_entry 每 (conversation_id, turn_id) 最多一个终态 | `copilot_agent` |
+| `research_plan` / `research_plan_version` / `research_receipt` | 008 个人草案、确认快照与请求回执，冻结与任务入队同事务 | 唯一 (plan_id,version) 和 (owner_id,key) | `copilot_agent` |
+| `research_run` / `research_run_step` | 首领总截止、补充和取证进度。先锁任务再锁运行，手动重试沿用预算账户 | 初次启动部分唯一 (plan_id,plan_version)，步骤唯一 (run_id,step_key) | `copilot_agent` |
+| `research_budget_ledger` | 规划和执行分别预扣，未决与未知费用均占额，按 reservation_id 条件结算 | 唯一 reservation_id，索引 (scope_type,scope_id) | `copilot_agent` |
+| `research_report` / `research_report_section` / `research_evidence_snapshot` | 永久只追加，指纹、分支与披露精度可追溯。报告、成功终态与回调同事务 | 唯一 task_id、branch_id 和 (report_id,section) | `copilot_agent` |
 | `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## Redis 缓存键与并发边界
