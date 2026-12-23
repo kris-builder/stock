@@ -111,7 +111,8 @@ class MemoryStore:
             candidate = self._get(conn, owner, memory_id)
             if candidate["kind"] != "profile" or candidate["status"] != "candidate":
                 raise MarketError(409, "INVALID_MEMORY_STATE", "Expected a profile candidate")
-            base = self._profile(conn, owner)
+            base = (self._base(conn, owner, candidate) if candidate["base_memory_id"]
+                    else self._profile(conn, owner))
             content = "\n\n".join([base["content"], candidate["content"]]) if base else candidate["content"]
             tokens = estimate_tokens(content)
             return {"content": content, "expected_version": candidate["version"],
@@ -151,7 +152,7 @@ class MemoryStore:
             text = re.sub(re.escape(value), "[forgotten]", text, flags=re.I)
         return text
 
-    def _create(self, conn, owner, actor, data, conversation=None, source=None, statement=None):
+    def _create(self, conn, owner, actor, data, conversation=None, source=None, statement=None, *, base=None):
         kind, content = data.get("kind"), _text(data.get("content"))
         category, title = data.get("category", "general"), data.get("title", "")
         if kind not in KINDS or any(not isinstance(x, str) or len(x) > 120 or "\x00" in x
@@ -165,13 +166,15 @@ class MemoryStore:
             raise MarketError(409, "MEMORY_REVOKED", "Memory source or content was forgotten")
         existing = conn.execute("""
             SELECT * FROM memory_document WHERE owner_id=%s AND content_hash=%s
-              AND kind=%s AND status <> 'forgotten'
+              AND kind=%s AND status IN ('confirmed','candidate')
             ORDER BY (status='confirmed') DESC, created_at LIMIT 1
             """, (owner, fingerprint, kind)).fetchone()
         if existing:
+            if base:
+                raise MarketError(409, "MEMORY_DUPLICATE", "Matching memory already exists")
             return existing
         safe = (
-            actor == "agent" and source is not None and data.get("basis") == "explicit_user_statement"
+            not base and actor == "agent" and source is not None and data.get("basis") == "explicit_user_statement"
             and kind in {"core", "daily"} and category in LOW_RISK
             and not SENSITIVE.search(" ".join((content, title, statement or "")))
         )
@@ -182,13 +185,15 @@ class MemoryStore:
             if kind != "profile" or self._profile(conn, owner) is None:
                 status = "confirmed"
         day = datetime.now(SHANGHAI).date() if kind == "daily" else None
+        if base:
+            day = base["day_date"]
         row = conn.execute("""
             INSERT INTO memory_document
                 (owner_id, kind, status, category, title, content, content_hash, day_date,
-                 source_conversation_id, source_entry_id, source_channel)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *
+                 source_conversation_id, source_entry_id, source_channel, base_memory_id, base_version)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *
             """, (owner, kind, status, category, title, content, fingerprint, day, conversation, source,
-                  actor)).fetchone()
+                  actor, base and base["id"], base and base["version"])).fetchone()
         self._revision(conn, row, None, "create", actor)
         return row
 
@@ -196,44 +201,71 @@ class MemoryStore:
         if estimate_tokens(content) > self._profile_limit():
             raise MarketError(400, "MEMORY_PROFILE_BUDGET_EXCEEDED", "Profile exceeds its token budget")
 
+    def _retire(self, conn, previous, action, actor, reason=""):
+        status = {"apply": "applied", "reject": "rejected"}[action]
+        row = conn.execute("""
+            UPDATE memory_document SET status=%s, version=version+1, updated_at=clock_timestamp()
+            WHERE id=%s RETURNING *
+            """, (status, previous["id"])).fetchone()
+        self._revision(conn, row, previous, action, actor, reason)
+        return row
+
+    def _base(self, conn, owner, candidate):
+        base = self._get(conn, owner, candidate["base_memory_id"])
+        if base["status"] == "forgotten":
+            raise MarketError(409, "MEMORY_REVOKED", "Memory was forgotten")
+        _check_version(base["version"], candidate["base_version"])
+        if base["status"] != "confirmed" or base["kind"] != candidate["kind"]:
+            raise MarketError(409, "INVALID_MEMORY_STATE", "Expected confirmed base")
+        return base
+
     def _update(self, conn, owner, actor, action, memory_id, data, *, source=None, conversation=None):
         previous = self._get(conn, owner, memory_id)
-        _check_version(previous["version"], data.get("expected_version"))
         status, content = previous["status"], previous["content"]
-        version = previous["version"] + 1
-        if status == "forgotten":
+        if status == "forgotten" and action != "reject":
             raise MarketError(409, "MEMORY_REVOKED", "Memory was forgotten")
+        if (status not in {"candidate", "confirmed"}
+                or (action in {"confirm", "reject"} and status != "candidate")
+                or (actor == "agent" and action == "update" and status != "confirmed")):
+            raise MarketError(409, "INVALID_MEMORY_STATE", "Invalid memory state")
+        _check_version(previous["version"], data.get("expected_version"))
+        version = previous["version"] + 1
+        amendment = None
+        if action == "reject":
+            return self._retire(conn, previous, action, actor)
         if action == "forget":
             status = "forgotten"
         elif action == "update":
             content = _text(data.get("content"))
             if actor == "agent":
-                if conn.execute("""
-                    SELECT 1 FROM memory_document WHERE owner_id=%s AND kind=%s AND content_hash=%s
-                       AND status <> 'forgotten' AND id <> %s LIMIT 1
-                    """, (owner, previous["kind"], _fingerprint(content), previous["id"])).fetchone():
-                    raise MarketError(409, "MEMORY_DUPLICATE", "Matching memory already exists")
-                status = "candidate"
-        else:
-            if status != "candidate":
-                raise MarketError(409, "INVALID_MEMORY_STATE", "Expected a memory candidate")
+                return self._create(conn, owner, actor, {**previous, "content": content},
+                                    conversation, source, base=previous)
+        elif action == "confirm":
             status = "confirmed"
-            if previous["kind"] == "profile":
+            if previous["base_memory_id"]:
+                amendment = previous
+                previous = self._base(conn, owner, amendment)
+                if data.get("expected_base_version") is not None:
+                    _check_version(previous["version"], data["expected_base_version"])
+                version = previous["version"] + 1
+                content = _text(data.get("final_content") or amendment["content"])
+                source = amendment["source_entry_id"]
+                conversation = amendment["source_conversation_id"]
+            elif previous["kind"] == "profile":
                 base = self._profile(conn, owner)
                 _check_version(base["version"] if base else 0, data.get("expected_base_version"))
                 content = _text(data.get("final_content"))
                 if base:
                     version = max(version, base["version"] + 1)
-                    replaced = conn.execute("""
-                        UPDATE memory_document SET status='candidate', version=version+1,
-                            updated_at=clock_timestamp() WHERE id=%s RETURNING *
-                        """, (base["id"],)).fetchone()
-                    self._revision(conn, replaced, base, "update", actor, "Replaced by confirmed profile")
+                    self._retire(conn, base, "apply", actor, "Replaced by confirmed profile")
+        else:
+            raise MarketError(400, "INVALID_REQUEST", "Unknown memory action")
         if action != "forget":
             if previous["kind"] == "profile":
                 self._check_profile_budget(content)
             _, sources, hashes, revoked_texts = self.revoked(conn, owner)
-            if (str(previous["source_entry_id"]) in sources or _fingerprint(content) in hashes
+            if (str(previous["source_entry_id"]) in sources or str(source) in sources
+                    or _fingerprint(content) in hashes
                     or self.redact(content, revoked_texts) != content):
                 raise MarketError(409, "MEMORY_REVOKED", "Memory content was forgotten")
         row = conn.execute("""
@@ -245,7 +277,13 @@ class MemoryStore:
             """, (status, content, _fingerprint(content), version, source, conversation, status,
                   previous["id"])).fetchone()
         self._revision(conn, row, previous, action, actor)
+        if amendment:
+            self._retire(conn, amendment, "apply", actor)
         if action == "forget":
+            for pending in conn.execute("""
+                SELECT * FROM memory_document WHERE owner_id=%s AND base_memory_id=%s AND status='candidate'
+                """, (owner, row["id"])).fetchall():
+                self._retire(conn, pending, "reject", actor, "Base memory forgotten")
             # Owner-scoped writes and Dreaming CAS share the advisory lock.
             conn.execute("""
                 UPDATE memory_consolidation_cursor SET handoff_draft_json='{}',
@@ -256,9 +294,9 @@ class MemoryStore:
                 """, (previous["source_conversation_id"], owner))
         return row
 
-    def write(self, action, data, *, memory_id=None, key=None, context=None):
+    def write(self, action, data, *, memory_id=None, key=None, context=None, owner=OWNER):
         actor = "agent" if context else "user"
-        owner = context.owner_id if context else OWNER
+        owner = context.owner_id if context else owner
         scope = f"copilot:memory:{owner}:{actor}"
         if context:
             if not context.tool_call_id:
@@ -317,7 +355,7 @@ class MemoryStore:
         rows = conn.execute("""
             SELECT r.id, r.action, d.id AS memory_id, d.kind, d.status, d.content
             FROM memory_revision r JOIN memory_document d ON d.id=r.memory_id
-            WHERE d.owner_id=%s AND r.actor='user' AND
+            WHERE d.owner_id=%s AND r.actor='user' AND d.status IN ('confirmed','forgotten') AND
                 (%s::uuid IS NULL OR (r.created_at, r.id) > (
                     SELECT created_at, id FROM memory_revision WHERE id=%s
                 ))
@@ -366,21 +404,11 @@ class MemoryStore:
                 VALUES (%s,%s,%s,%s)
                 """, (conversation, epoch_seq, owner_id, Jsonb(snapshot)))
         profile = snapshot["profile"]
-        items = [item for item in [profile, *snapshot["core_items"]] if item]
-        corrected = {}
-        if items:
-            corrected = {str(row["memory_id"]): row["version"] for row in conn.execute("""
-                SELECT memory_id, max(version) AS version FROM memory_revision
-                WHERE action='update' AND actor='agent' AND memory_id=ANY(%s::uuid[])
-                GROUP BY memory_id
-                """, ([item["memory_id"] for item in items],))}
-        if profile and (profile["memory_id"] in revoked_ids
-                        or corrected.get(profile["memory_id"], 0) > profile["version"]):
+        if profile and profile["memory_id"] in revoked_ids:
             profile = None
         if profile and self.redact(profile["content"], contents) != profile["content"]:
             profile = None
         core = [item for item in snapshot["core_items"] if item["memory_id"] not in revoked_ids
-                and corrected.get(item["memory_id"], 0) <= item["version"]
                 and self.redact(item["content"], contents) == item["content"]]
         if not (profile or core or snapshot["omitted_core_count"] or snapshot.get("active_goals") or snapshot.get("omitted_goal_count")):
             return None
@@ -389,7 +417,7 @@ class MemoryStore:
     def protected_artifact_ids(self):
         with self.database.connect() as conn:
             rows = conn.execute("SELECT owner_id, source_entry_id, content, title FROM memory_document "
-                                "WHERE status <> 'forgotten'").fetchall()
+                                "WHERE status IN ('confirmed','candidate')").fetchall()
             revoked = {owner: self.revoked(conn, owner) for owner in {row["owner_id"] for row in rows}}
             return {match for row in rows for field in ("content", "title")
                     if str(row["source_entry_id"]) not in revoked[row["owner_id"]][1]
