@@ -314,7 +314,7 @@ class Tasks:
                 if candidate["goal_id"]:
                     g = c.execute(
                         """SELECT * FROM copilot_goal WHERE id=%s AND owner_id=%s
-                        FOR UPDATE SKIP LOCKED""",
+                        FOR SHARE SKIP LOCKED""",
                         (candidate["goal_id"], candidate["owner_id"]),
                     ).fetchone()
                     if not g or not authorized(g) or g["task_type"] != candidate["task_type"]:
