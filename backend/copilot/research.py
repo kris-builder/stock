@@ -65,11 +65,10 @@ def specification(data, old=None):
     }
 
 
-def owned(c, table, owner, id):
+def owned(c, table, owner, id, *, for_update: bool = False):
+    lock = " FOR UPDATE" if for_update else ""
     return (
-        c.execute(
-            f"select * from {table} where owner_id=%s and id=%s for update", (owner, uid(id))
-        ).fetchone()
+        c.execute(f"select * from {table} where owner_id=%s and id=%s{lock}", (owner, uid(id))).fetchone()
         or missing()
     )
 
@@ -93,7 +92,7 @@ class Research(Budget):
         try:
             payload = validate(t["payload_json"])
             with self.db.connect() as c:
-                r = self.run(c, t["id"])
+                r = self.run(c, t["id"], for_update=True)
                 if not r or payload != {
                     "plan_id": str(r["plan_id"]),
                     "plan_version": r["plan_version"],
@@ -125,7 +124,7 @@ class Research(Budget):
             parent = id if action == "continue" else data.get("parent_report_id")
             if parent is not None:
                 with self.db.connect() as c:
-                    base = owned(c, "research_report", owner, parent)
+                    base = owned(c, "research_report", owner, parent, for_update=True)
                 if data.get("symbol", base["symbol"]) != base["symbol"]:
                     invalid()
                 data = {**data, "symbol": base["symbol"], "parent_report_id": parent}
@@ -176,7 +175,7 @@ class Research(Budget):
             )
             return view(p)
         if action in ("edit", "start"):
-            p = owned(c, "research_plan", owner, id)
+            p = owned(c, "research_plan", owner, id, for_update=True)
             v = p["version"]
             if type(data.get("expected_version")) != int or data["expected_version"] != v:
                 invalid("VERSION_CONFLICT", 409)
@@ -204,8 +203,8 @@ class Research(Budget):
                 (p["id"], v, Jsonb(p["spec"])),
             )
             return self.enqueue(c, p, v)
-        t = owned(c, "background_task", owner, id)
-        r = self.run(c, t["id"]) or missing()
+        t = owned(c, "background_task", owner, id, for_update=True)
+        r = self.run(c, t["id"], for_update=True) or missing()
         if r["owner_id"] != owner:
             missing()
         if action == "cancel":
@@ -224,7 +223,9 @@ class Research(Budget):
             left = balance(c, r)["remaining"]
             if min(left[k] for k in ("steps", "searches", "duration_seconds")) <= 0:
                 invalid("BUDGET_EXHAUSTED", 409)
-            return self.enqueue(c, owned(c, "research_plan", owner, r["plan_id"]), r["plan_version"], r)
+            return self.enqueue(
+                c, owned(c, "research_plan", owner, r["plan_id"], for_update=True), r["plan_version"], r
+            )
         if t["status"] not in ("pending", "running") or t["cancel_requested_at"]:
             raise MarketError(409, "TASK_ALREADY_FINISHED", "Use /reports/{id}/continue")
         if set(data) != {"question"}:
@@ -271,11 +272,15 @@ class Research(Budget):
         table = {
             "plans": "research_plan",
             "reports": "research_report",
-            "tasks": "research_run join background_task t on t.id=research_run.task_id",
+            "tasks": "research_run r join background_task t on t.id=r.task_id and t.owner_id=r.owner_id",
         }[kind]
-        alias = table.split()[0]
+        alias = "r" if kind == "tasks" else table
         fields = {
-            "tasks": "research_run.*,t.status,t.stage,t.progress,t.created_at,research_run.published_report_id as report_id",
+            "tasks": """t.id as id, r.id as run_id, r.task_id, r.owner_id, r.symbol, r.as_of,
+                r.plan_id, r.plan_version, r.is_initial_start, r.retry_of_task_id, r.budget_id,
+                r.total_deadline_at, r.supplement_version, r.supplements, r.stop_reason,
+                r.published_report_id, r.published_report_id as report_id, t.status, t.stage,
+                t.progress, t.created_at""",
             "plans": "*",
             "reports": "id,task_id,symbol,as_of,parent_report_id,branch_id,delivery_status,created_at,content->>'summary' as summary",
         }[kind]
@@ -300,10 +305,10 @@ class Research(Budget):
     def read(self, owner, kind, id, section=None, page=1, page_size=20):
         with self.db.connect() as c:
             if kind == "plans":
-                return view(owned(c, "research_plan", owner, id))
+                return view(owned(c, "research_plan", owner, id, for_update=False))
             if kind == "tasks":
-                t = owned(c, "background_task", owner, id)
-                r = self.run(c, t["id"]) or missing()
+                t = owned(c, "background_task", owner, id, for_update=False)
+                r = self.run(c, t["id"], for_update=False) or missing()
                 if r["owner_id"] != owner:
                     missing()
                 steps = c.execute(
@@ -326,6 +331,12 @@ class Research(Budget):
                     ).fetchone()["questions"]
                 return {
                     **t,
+                    "task_id": r["task_id"],
+                    "run_id": r["id"],
+                    "symbol": r["symbol"],
+                    "as_of": r["as_of"],
+                    "plan_id": r["plan_id"],
+                    "plan_version": r["plan_version"],
                     **balance(c, r),
                     "report_id": r["published_report_id"],
                     "stop_reason": r["stop_reason"],
@@ -336,7 +347,7 @@ class Research(Budget):
                     "effective_budget": r["spec"]["budget"],
                     "total_deadline_at": r["total_deadline_at"],
                 }
-            report = owned(c, "research_report", owner, id)
+            report = owned(c, "research_report", owner, id, for_update=False)
             sections = c.execute(
                 """select * from research_report_section where report_id=%s and (%s::text is null or section=%s)
     order by id limit %s offset %s""",

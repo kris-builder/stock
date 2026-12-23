@@ -57,6 +57,16 @@ def test_plan(stack):
     with ThreadPoolExecutor(2) as pool:
         a, b = pool.map(lambda k: start(c, url, k, 2), ["one", "two"])
     assert a == b
+    (item,) = c.get(P + "/tasks").json()["items"]
+    response = c.get(P + "/tasks/" + item["id"])
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["id"] == item["id"] == detail["task_id"] == item["task_id"] == a
+    assert detail["run_id"] == item["run_id"] != a
+    assert detail["symbol"] == item["symbol"] == "300750.SZ"
+    assert detail["as_of"] == item["as_of"] == c.get(url).json()["as_of"]
+    assert detail["plan_id"] == item["plan_id"] == url.split("/")[-1]
+    assert detail["plan_version"] == item["plan_version"] == 2
     path = P + "/tasks/" + a
     c.app.dependency_overrides[get_owner_id] = lambda: "other"
     for u in (url, path):
@@ -328,6 +338,12 @@ def test_deny_and_cutoff(stack):
     assert financial(rows, end, True)[0]["metric"]["net_profit_yoy_pct"] is None
     assert financial(rows, end, False)[0]["metric"]["divergent"]
 
+    odd = {**rows[0], "report_period": date(2025, 3, 30)}
+    metrics = financial([odd, *rows], end, False)
+    assert len(metrics) == 2
+    assert metrics[0]["metric"]["operating_cashflow_yoy_pct"] == "-0.10"
+    assert metrics[1]["metric"]["operating_cashflow_yoy_pct"] is None
+
     class News:
         def fetch(self, limit, query):
             return {
@@ -354,7 +370,7 @@ def test_derived(stack, monkeypatch):
 
     raw = graph.collect
 
-    def retrieve(e, t, r, tool, q, phase):
+    def retrieve(e, t, r, tool, q, phase, *, steps):
         if tool == FINANCE:
             return [
                 {
@@ -369,7 +385,7 @@ def test_derived(stack, monkeypatch):
                     },
                 }
             ]
-        return raw(e, t, r, tool, q, phase)
+        return raw(e, t, r, tool, q, phase, steps=steps)
 
     monkeypatch.setattr(graph, "collect", retrieve)
     path = P + "/tasks/" + start(c, plan(c, questions=["财务"], scope=[FINANCE, ANN]))
@@ -467,3 +483,45 @@ def test_market_time_window(stack, monkeypatch):
     with s.database.connect() as db:
         snapshot = db.execute("select content from research_evidence_snapshot").fetchone()["content"]
         assert snapshot["high"] == snapshot["low"] == snapshot["mean_volume"] == "1"
+
+
+def test_poll_read_only(stack, monkeypatch):
+    from contextlib import contextmanager
+
+    c, s, *_ = stack
+    url = plan(c)
+    task = P + "/tasks/" + start(c, url)
+    s.research.execute(s.tasks.claim())
+    report = P + "/reports/" + c.get(task).json()["report_id"]
+    connect = s.database.connect
+
+    @contextmanager
+    def read_only():
+        with connect() as db:
+            db.execute("SET TRANSACTION READ ONLY")
+            yield db
+
+    monkeypatch.setattr(s.database, "connect", read_only)
+    for path in (url, task, report):
+        assert c.get(path).status_code == 200
+
+
+def test_no_search_no_step(stack):
+    c, s, bars, _ = stack
+    tid = start(c, plan(c, budget={"max_searches": 0}))
+    s.research.execute(s.tasks.claim())
+    task = c.get(P + "/tasks/" + tid).json()
+    assert not bars.calls and task["stop_reason"] == "budget_exhausted"
+    assert task["used"]["steps"] == task["used"]["searches"] == 0
+
+
+def test_no_empty_task_reservation(stack):
+    c, s, *_ = stack
+    tid = start(c, plan(c, questions=["海外"], scope=[ANN, NEWS]))
+    s.research.execute(s.tasks.claim())
+    with s.database.connect() as db:
+        rows = db.execute(
+            "select * from research_budget_ledger where scope_type='task' and scope_id=%s", (tid,)
+        ).fetchall()
+    assert sum(r["steps"] for r in rows) == 2
+    assert all(any(r[k] for k in ("steps", "searches", "model_calls", "tokens", "cost_usd")) for r in rows)

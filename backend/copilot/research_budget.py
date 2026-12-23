@@ -76,16 +76,17 @@ class Budget:
             thread_name_prefix="research-source",
         )
 
-    def run(self, c, tid):
+    def run(self, c, tid, *, for_update: bool = False):
         return c.execute(
             """select r.*,v.spec,p.parent_report_id from research_run r join research_plan_version v
   on v.plan_id=r.plan_id and v.version=r.plan_version join research_plan p on p.id=r.plan_id
-  where r.task_id=%s for update of r""",
+  where r.task_id=%s"""
+            + (" FOR UPDATE OF r" if for_update else ""),
             (tid,),
         ).fetchone()
 
     def deadline(self, c, tid):
-        r = self.run(c, tid)
+        r = self.run(c, tid, for_update=True)
         if not r:
             return None
         duration = timedelta(seconds=r["spec"]["budget"]["max_duration_seconds"])
@@ -110,7 +111,7 @@ class Budget:
 
     def lock_run(self, c, token):
         t = c.execute("select * from background_task where id=%s for update", (token["id"],)).fetchone()
-        r = self.run(c, t["id"])
+        r = self.run(c, t["id"], for_update=True)
         self.check(c, t, r, token)
         return r
 

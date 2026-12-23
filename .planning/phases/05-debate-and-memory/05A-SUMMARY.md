@@ -2,7 +2,7 @@
 
 ## 交付边界
 
-单只 A 股可在无会话、无目标时建立和编辑计划。确认后复用 04 任务池。冻结快照、初次入队、运行和事件一起提交。手动重试创建子任务，继承原预算账户和总截止。报告、章节、成功终态和回调共享事务。报告以父引用和分支 ID 续研。独立异构复核待协调者安排。
+单只 A 股可在无会话、无目标时建立和编辑计划。确认后复用 04 任务池。冻结快照、初次入队、运行和事件一起提交。手动重试创建子任务，继承原预算账户和总截止。报告、章节、成功终态和回调共享事务。报告以父引用和分支 ID 续研。独立异构复核返回 PASS WITH MERGE CHECKLIST。四项返修及验证见下文。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -48,3 +48,12 @@
 ## 剩余边界
 
 规划、相关性、冲突筛选、核验和组装使用确定性规则，复杂语义仍需人工核对。核验和组装不调用模型，扩展前保留一秒时间。向量和重排按版本化输入字节估价，不代表供应商实际账单。截止后停止等待来源，已发出的同步请求可能继续到适配器自身超时，未知费用保留占额。深度 420 秒通过截止时间与模拟重领验证，未实际等待 420 秒。未做独立审查、远程 CI、前端与主 Agent 接入。
+
+## 2026-12-23 独立审查后返修
+
+- 列表与详情的 `id`、`task_id` 均指向后台任务，`run_id` 单列。验证从列表直达详情，并核对标的、时点和冻结版本。计划、任务和报告 GET 通过 PostgreSQL 只读事务验证，写入仍显式锁行。
+- 跳过空预扣，外部取证首轮与搜索一起预扣，搜索不足不消耗轮次。财务计算剔除非季末行并复用 quote 格式化经营现金流同比。第 5 项适配器工作留给 05B。
+- 沿用上述环境，`$env:COPILOT_TEST_REDIS_DB='12'`。修复前 `python -m pytest -q backend/tests/test_copilot_p5_ticket05a.py -k "test_plan or deny_and_cutoff or poll_read_only or no_search or no_empty" > logs/05a-review-red.log 2>&1` 退出 1，5 项预期失败，22 项未选中。
+- 修复后 `python -m pytest -q backend/tests/test_copilot_p5_ticket05a.py backend/tests/test_copilot_p5_ticket04.py > logs/05a-review-tests.log 2>&1` 退出 0，45 项通过，零跳过，95.42 秒。此次未重跑后端全量。
+- `ruff check backend/copilot/research*.py backend/tests/test_copilot_p5_ticket05a.py > logs/05a-review-lint.log 2>&1` 退出 0。
+- `$env:COPILOT_SMOKE_REDIS_DB='13'` 后执行 `python -m scripts.smoke_p5_05a > logs/05a-review-smoke.log 2>&1` 退出 0。300750.SZ 海外竞争力与在途产能风险补充耗时 38.34 秒，8 轮、20 次搜索、10 条引用，行情截至 2026-12-23 上海时间 15:00。报告 `01a2a30e-4056-76d7-8e85-0a5570971d4f` 为 partial，缺口同上。未调用收费模型，账本 0 USD。查库确认 20 条任务账目中全零记录为 0，最近四期经营现金流同比依次为 -23.60%、2.61%、2.47%、37.35%。

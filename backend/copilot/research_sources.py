@@ -7,8 +7,10 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from .announcements import Announcements
+from .financial_source import REPORT_TYPES
 from .financials import compute_metric, growth_pct
 from .market import SHANGHAI as SH
+from .market import quote
 
 MARKET, FINANCE, ANN, NEWS = TOOLS = (
     "get_market_snapshot",
@@ -98,7 +100,8 @@ def financial(rows, end, historical):
     history = {
         x["report_period"]: x
         for x in rows
-        if any(x[k] is not None for k in ("net_profit", "revenue", "operating_cash_flow"))
+        if (x["report_period"].month, x["report_period"].day) in REPORT_TYPES
+        and any(x[k] is not None for k in ("net_profit", "revenue", "operating_cash_flow"))
         and visible(x["published_at"], end, x.get("published_precision"))
         and x["source_url"]
         and x["source_title"]
@@ -110,7 +113,7 @@ def financial(rows, end, historical):
         metric = compute_metric(x, history)
         metric["divergent"] = divergent(x, prior)
         growth = growth_pct(x["operating_cash_flow"], prior["operating_cash_flow"]) if prior else None
-        metric["operating_cashflow_yoy_pct"] = str(growth) if growth is not None else None
+        metric["operating_cashflow_yoy_pct"] = quote(growth)
         metric["inputs"] = [
             {
                 "period": str(d),
@@ -133,7 +136,7 @@ def financial(rows, end, historical):
     return items[:4]
 
 
-def collect(engine, t, r, tool, q, phase):
+def collect(engine, t, r, tool, q, phase, *, steps=0):
     if tool not in TOOLS or tool not in r["spec"]["scope"]:
         raise PermissionError(tool)
     s = engine.service
@@ -142,7 +145,7 @@ def collect(engine, t, r, tool, q, phase):
     listing = s.catalog.get(sym)
 
     def fetch(fn):
-        return engine.call(t, fn, searches=1)
+        return engine.call(t, fn, steps=steps, searches=1)
 
     if tool == MARKET:
         data = fetch(lambda: s.market.bars(listing, 120, "raw"))

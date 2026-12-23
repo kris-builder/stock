@@ -112,11 +112,18 @@ def expand(engine, t, state, phase):
                     (r["id"], key),
                 )
             try:
-                # One round per question and phase. Searches and model calls are billed separately.
-                rid = engine.reserve(t, steps=int(not charged), searches=int(source == ANN))
+                # External fetches reserve their round and search together. Local reads
+                # charge here because they need no provider call to get started.
+                steps = int(not charged)
+                local = source == ANN or (source == FINANCE and r["spec"]["historical"])
+                if local:
+                    searches = int(source == ANN)
+                    if steps or searches:
+                        rid = engine.reserve(t, steps=steps, searches=searches)
+                        engine.settle(rid, "settled")
+                    steps = 0
                 charged = True
-                engine.settle(rid, "settled")
-                items = collect(engine, t, r, source, q, phase)
+                items = collect(engine, t, r, source, q, phase, steps=steps)
                 detail = {"count": len(items)}
             except Exhausted:
                 return {"exhausted": True}
