@@ -80,7 +80,7 @@ def test_upgrade_and_conflict(stack):
             db.execute("""INSERT INTO chat_entry(conversation_id,turn_id,seq,entry_type,role)
                 VALUES('shared','dup',1,'assistant_final','assistant'),('shared','dup',2,'turn_failed','system_event')""")
             db.execute(Path("backend/copilot/migrations/007_goals_and_tasks.sql").read_text())
-    assert s.database.migrate() == ["007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql"]
+    assert s.database.migrate() == ["007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql"]
     with s.database.connect() as db:
         db.execute(
             "INSERT INTO epoch_memory_snapshot(conversation_id,epoch_seq,owner_id,snapshot_json) VALUES('shared',0,'b','{}')"

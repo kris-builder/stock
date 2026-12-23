@@ -48,6 +48,16 @@ def event(c, t, kind):
 
 
 def terminal(c, t, status, error=None, ref=None, summary=None):
+    if t["task_type"] == "stock_research":
+        c.execute(
+            "update research_run set stop_reason=coalesce(stop_reason,%s) where task_id=%s",
+            (error or status, t["id"]),
+        )
+        c.execute(
+            """update research_budget_ledger set status='unknown_held' where scope_type='task' and status='reserved'
+        and scope_id=(select budget_id from research_run where task_id=%s)""",
+            (t["id"],),
+        )
     row = c.execute(
         """UPDATE background_task SET status=%s,stage=%s,finished_at=clock_timestamp(),updated_at=clock_timestamp(),
      progress=CASE WHEN %s='succeeded' THEN 100 ELSE progress END,error_code=%s,error_message=%s,
@@ -102,6 +112,7 @@ class Tasks:
         self.worker = str(uuid4())
         self.slots = threading.BoundedSemaphore(cfg("MAX_WORKERS", 4))
         self.stop = threading.Event()
+        self.validators = {"eod_brief": payload}
         self.handlers = {"eod_brief": self.brief}
 
     def dispatch_event_task(self, owner_id, goal_id, event_id, task_type, payload):
@@ -137,7 +148,10 @@ class Tasks:
     def _enqueue(self, c, owner, kind, data, g, key, channel, context=None):
         if kind != "eod_brief":
             raise MarketError(400, "INVALID_REQUEST", "Unsupported task")
-        p = payload(data)
+        return self.enqueue(c, owner, kind, data, g, key, channel, context)
+
+    def enqueue(self, c, owner, kind, data, g, key, channel, context=None):
+        p = self.validators[kind](data)
         gid = g and g["id"]
         fingerprint = digest([gid, kind, p, channel])
         if key:
@@ -160,7 +174,7 @@ class Tasks:
             ):
                 raise MarketError(409, "RATE_LIMIT", "Goal interval")
             c.execute("UPDATE copilot_goal SET last_dispatched_at=clock_timestamp() WHERE id=%s", (gid,))
-        if p["trade_date"] is None:
+        if kind == "eod_brief" and p["trade_date"] is None:
             latest = c.execute(
                 """SELECT max(trade_date) AS d FROM market_bar_cache JOIN watchlist_item USING(symbol)"""
             ).fetchone()["d"]
@@ -250,9 +264,9 @@ class Tasks:
                 }
             if action != "artifact":
                 return t
-            if not t["result_ref_json"] or t["finished_at"] + timedelta(
-                days=cfg("RESULT_TTL_DAYS", 30)
-            ) <= now(c):
+            if not (t["result_ref_json"] or {}).get("artifact_id"):
+                raise MarketError(404, "ARTIFACT_NOT_AVAILABLE", "Artifact not available")
+            if t["finished_at"] + timedelta(days=cfg("RESULT_TTL_DAYS", 30)) <= now(c):
                 missing()
         try:
             return json.loads(self.service.artifact_store.read(t["result_ref_json"]["artifact_id"]))
@@ -265,7 +279,7 @@ class Tasks:
                 r["artifact"]
                 for r in c.execute(
                     """SELECT result_ref_json->>'artifact_id' AS artifact FROM background_task
-             WHERE status='succeeded' AND finished_at>now()-%s""",
+             WHERE status='succeeded' AND result_ref_json ? 'artifact_id' AND finished_at>now()-%s""",
                     (timedelta(days=cfg("RESULT_TTL_DAYS", 30)),),
                 )
             }
@@ -300,15 +314,14 @@ class Tasks:
                 if candidate["goal_id"]:
                     g = c.execute(
                         """SELECT * FROM copilot_goal WHERE id=%s AND owner_id=%s
-                        FOR UPDATE SKIP LOCKED""",
+                        FOR SHARE SKIP LOCKED""",
                         (candidate["goal_id"], candidate["owner_id"]),
                     ).fetchone()
                     if not g or not authorized(g) or g["task_type"] != candidate["task_type"]:
                         continue
                     if (
-                        g["task_payload_json"]["trade_date"]
-                        and g["task_payload_json"] != candidate["payload_json"]
-                    ):
+                        candidate["task_type"] != "eod_brief" or g["task_payload_json"].get("trade_date")
+                    ) and g["task_payload_json"] != candidate["payload_json"]:
                         continue
                 t = c.execute(
                     """SELECT id FROM background_task WHERE id=%s AND status='pending'
@@ -319,21 +332,37 @@ class Tasks:
                     break
             else:
                 return None
+            deadline = now(c) + timedelta(seconds=cfg("EXECUTION_TIMEOUT_SECONDS", 300))
+            if candidate["task_type"] == "stock_research":
+                deadline = self.service.research.deadline(c, t["id"])
+                if deadline is None or deadline <= now(c):
+                    terminal(
+                        c,
+                        c.execute("select * from background_task where id=%s", (t["id"],)).fetchone(),
+                        "failed",
+                        "budget_exhausted" if deadline else "invalid_plan",
+                    )
+                    return None
             t = c.execute(
                 """UPDATE background_task SET status='running',stage='started',progress=0,started_at=clock_timestamp(),
              worker_id=%s,lease_epoch=lease_epoch+1,heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+%s,
-             execution_deadline_at=clock_timestamp()+%s,updated_at=now() WHERE id=%s RETURNING *""",
+             execution_deadline_at=%s,updated_at=now() WHERE id=%s RETURNING *""",
                 (
                     self.worker,
                     timedelta(seconds=cfg("LEASE_SECONDS", 60)),
-                    timedelta(seconds=cfg("EXECUTION_TIMEOUT_SECONDS", 300)),
+                    deadline,
                     t["id"],
                 ),
             ).fetchone()
             event(c, t, "running")
             return t
 
-    def advance(self, token, stage=None, progress=0, *, result=None, error=None):
+    def advance_with_publish(self, token, publish_fn):
+        return self.advance(token, publish_fn=publish_fn)
+
+    def advance(
+        self, token, stage=None, progress=0, *, result=None, error=None, retryable=True, publish_fn=None
+    ):
         with self.db.connect() as c:
             t = c.execute("SELECT * FROM background_task WHERE id=%s FOR UPDATE", (token["id"],)).fetchone()
             if (
@@ -346,8 +375,20 @@ class Tasks:
             if t["cancel_requested_at"]:
                 terminal(c, t, "cancelled")
                 return False
+            if result and t["task_type"] == "stock_research":
+                raise ValueError("Research requires atomic publication")
+            if publish_fn:
+                run = self.service.research.lock_run(c, t)
+                if token["handled_supplement_version"] != run["supplement_version"]:
+                    return "supplement"
+                if error is None:
+                    result = publish_fn(c, run)
+                    self.service.research.check(c, t, run, token)
             if error:
-                retry(c, t, error)
+                if retryable:
+                    retry(c, t, error)
+                else:
+                    terminal(c, t, "failed", error)
             elif result:
                 terminal(c, t, "succeeded", None, *result)
             elif stage:

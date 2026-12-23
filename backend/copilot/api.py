@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 import anyio
 import psycopg
+from datetime import date
 from fastapi import Response
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -155,6 +156,68 @@ def idempotency_key(value: str | None) -> str | None:
 
 def create_copilot_router() -> APIRouter:
     router = APIRouter(prefix="/api/copilot", route_class=CopilotRoute)
+
+    @router.get("/research/plans")
+    def research_plans(service: Service, owner: Owner, symbol: str | None = None,
+            limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1)):
+        return service.research.list(owner, "plans", limit, page, symbol)
+
+    @router.get("/research/plans/{id}")
+    def research_plans_detail(id: str, service: Service, owner: Owner):
+        return service.research.read(owner, "plans", id)
+
+    @router.get("/research/tasks")
+    def research_tasks(service: Service, owner: Owner, symbol: str | None = None,
+            limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1), status: str | None = None):
+        return service.research.list(owner, "tasks", limit, page, symbol, status=status)
+
+    @router.get("/research/tasks/{id}")
+    def research_tasks_detail(id: str, service: Service, owner: Owner):
+        return service.research.read(owner, "tasks", id)
+
+    @router.get("/research/reports")
+    def research_reports(service: Service, owner: Owner, symbol: str | None = None,
+            limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1), from_date: date | None = None, to_date: date | None = None):
+        return service.research.list(owner, "reports", limit, page, symbol, from_date=from_date, to_date=to_date)
+
+    @router.get("/research/reports/{id}")
+    def research_reports_detail(id: str, service: Service, owner: Owner, section: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+        return service.research.read(owner, "reports", id, section, page, page_size)
+
+    @router.post("/research/plans", status_code=201)
+    def research_create(service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "create", None, payload or {}, idempotency_key(key))
+
+    @router.patch("/research/plans/{id}", status_code=200)
+    def research_edit(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "edit", id, payload or {}, idempotency_key(key))
+
+    @router.post("/research/plans/{id}/start", status_code=202)
+    def research_start(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "start", id, payload or {}, idempotency_key(key))
+
+    @router.post("/research/tasks/{id}/cancel", status_code=200)
+    def research_cancel(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "cancel", id, payload or {}, idempotency_key(key))
+
+    @router.post("/research/tasks/{id}/retry", status_code=202)
+    def research_retry(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "retry", id, payload or {}, idempotency_key(key))
+
+    @router.post("/research/tasks/{id}/supplements", status_code=200)
+    def research_supplement(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "supplement", id, payload or {}, idempotency_key(key))
+
+    @router.post("/research/reports/{id}/continue", status_code=201)
+    def research_continue(id: str, service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.write(owner, "continue", id, payload or {}, idempotency_key(key))
 
     @router.get("/symbols/search")
     def search(
