@@ -5,9 +5,9 @@
 ## 快速定位目录
 
 - 通用建表与精度约定：L12–L17
-- 迁移文件与版本控制：L18–L22
-- 核心表目录：L23–L47
-- Redis 缓存键与并发边界：L48–L55
+- 迁移文件与版本控制：L18–L24
+- 核心表目录：L25–L49
+- Redis 缓存键与并发边界：L50–L57
 
 ## 通用建表与精度约定
 
@@ -19,6 +19,8 @@
 
 - **增量只增不改**：V2 PostgreSQL 迁移脚本集中于版本化迁移目录（按 `001_...sql` 递增），已合入主干的迁移禁止修改或重排。
 - **双模式验证**：任何结构变更必须同时在真实 `PostgreSQL + pgvector` 容器上验证空库初始化与增量升级。
+
+- **007b 记忆升级**：在 007 后追加，迁移仅用 NOTICE 报告历史原地降级数量。运维在受控终端运行 `python -m backend.copilot.memory_recovery --dry-run` 核对原文与提案，输出含个人数据。显式改用 `--apply` 后按 owner 加事务锁复查，原行追加确认版本并拆出候选，重复执行跳过已恢复行。遇遗忘、重复提案或现存确认画像等冲突整批回滚。
 
 ## 核心表目录
 
@@ -34,8 +36,8 @@
 | `debate_session` | 多空 2 轮交叉辩论记录、3 大反证假设、模型路由与耗时/Token 审计 | `INDEX(symbol, created_at)` | `copilot_agent` |
 | `eval_run` | `FinS-Pilot` 风格 50–100 题防幻觉评测执行记录与分项得分 | `INDEX(created_at)` | `copilot_agent` |
 | `chat_entry` | 个人投研单主窗 Append-Only 对话事件日志（消息、冻结模型文本、协议字段、卡片、用量与 `handoff`） | `UNIQUE(conversation_id, seq)`, `UNIQUE(conversation_id, request_id) WHERE request_id IS NOT NULL`, `GIN(fts_tsv)` | `copilot_agent` |
-| `memory_document` | 个人分层记忆（`User Profile` / `Core Memory` / `Daily Memory`，含 `confirmed`/`candidate`/`forgotten` 状态、内容指纹、乐观锁 `version` 与 `source_entry_id`） | `UUIDv7`, `UNIQUE(owner_id) WHERE kind='profile' AND status='confirmed'`, `GIN(fts_tsv)` | `rag_memory` |
-| `memory_revision` | 个人记忆纯追加演进审计日志（记录创建、编辑、确认、遗忘与来源） | `UUIDv7`, `UNIQUE(memory_id, version)` | `rag_memory` |
+| `memory_document` | 个人分层记忆（`User Profile` / `Core Memory` / `Daily Memory`，仅 `confirmed` 生效，`candidate` 修改提案成对绑定 `base_memory_id` 与 `base_version`。双版本确认后提案为 `applied`，拒绝为 `rejected`，原行 `forgotten` 时联动拒绝待审提案） | `UUIDv7`, `UNIQUE(owner_id) WHERE kind='profile' AND status='confirmed'`, `memory_base_candidate_idx(owner_id, base_memory_id)`, `GIN(fts_tsv)` | `rag_memory` |
+| `memory_revision` | 个人记忆纯追加演进审计日志（记录创建、编辑、确认、应用、拒绝、遗忘与来源） | `UUIDv7`, `UNIQUE(memory_id, version)` | `rag_memory` |
 | `memory_consolidation_cursor` | 后台异步 Dreaming 增量整理水位线、CAS 版本、累积 `handoff_draft_json` 与 HTTP 修订通知游标 | `UUIDv7`, `UNIQUE(conversation_id)` | `rag_memory` |
 | `epoch_memory_snapshot` | 按 `(owner_id, conversation_id, epoch_seq)` 冻结的记忆与活跃目标快照（保 Prefix Cache 并支持遗忘即时净化） | `UUIDv7`, `UNIQUE(owner_id, conversation_id, epoch_seq)` | `copilot_agent` |
 | `copilot_goal` / `owner_goal_seq` / `goal_revision` | 目标、用户授权与语义修订。用户锁内按提交顺序分配序号，仅推进调度时间不产生修订 | UUIDv7 主键，序列表唯一 owner_id，修订唯一 (owner_id, revision_seq) 和 (goal_id, version) | `rag_memory` |
