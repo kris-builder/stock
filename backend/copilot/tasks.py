@@ -1,0 +1,487 @@
+import json
+import logging
+import threading
+from datetime import UTC, timedelta
+from typing import Protocol
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+from backend.market.models import MarketError
+
+from .chat_store import env_int
+from .goals import digest, get_goal, lock, missing, next_time, payload, uid
+
+log = logging.getLogger(__name__)
+
+
+class ApprovalWorkflowSeam(Protocol):
+    def resume(self, owner_id: str, task_id: str, decision: dict) -> dict: ...
+
+
+def cfg(name, default):
+    return env_int(
+        "COPILOT_TASK_" + name,
+        default,
+        minimum=0 if name in ("DEFAULT_MAX_RETRIES", "LEASE_GRACE_SECONDS") else 1,
+    )
+
+
+def now(c):
+    return c.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+
+
+def event(c, t, kind):
+    c.execute(
+        """INSERT INTO task_event(task_id,owner_id,lease_epoch,event_type,stage,progress,detail_json)
+     VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+        (
+            t["id"],
+            t["owner_id"],
+            t["lease_epoch"],
+            kind,
+            t["stage"],
+            t["progress"],
+            Jsonb({"error": t["error_code"]}),
+        ),
+    )
+
+
+def terminal(c, t, status, error=None, ref=None, summary=None):
+    row = c.execute(
+        """UPDATE background_task SET status=%s,stage=%s,finished_at=clock_timestamp(),updated_at=clock_timestamp(),
+     progress=CASE WHEN %s='succeeded' THEN 100 ELSE progress END,error_code=%s,error_message=%s,
+     result_ref_json=%s,result_summary_json=%s WHERE id=%s RETURNING *""",
+        (status, status, status, error, error, Jsonb(ref), Jsonb(summary), t["id"]),
+    ).fetchone()
+    event(c, row, status)
+    c.execute(
+        """INSERT INTO task_callback_outbox(task_id,owner_id,consumer_name,terminal_status,payload_json,max_attempts)
+     VALUES(%s,%s,'local_history',%s,%s,%s)""",
+        (
+            t["id"],
+            t["owner_id"],
+            status,
+            Jsonb({"status": status, "result": summary}),
+            cfg("CALLBACK_MAX_ATTEMPTS", 5),
+        ),
+    )
+    return row
+
+
+def retry(c, t, error):
+    if t["cancel_requested_at"]:
+        return terminal(c, t, "cancelled")
+    if t["retry_count"] >= t["max_retries"]:
+        return terminal(c, t, "failed", error)
+    delay = min(cfg("RETRY_MAX_SECONDS", 300), cfg("RETRY_BASE_SECONDS", 5) * 2 ** t["retry_count"])
+    row = c.execute(
+        """UPDATE background_task SET status='pending',stage='retry',retry_count=retry_count+1,
+     next_retry_at=clock_timestamp()+%s,worker_id=NULL,error_code=%s,error_message=%s,updated_at=now()
+     WHERE id=%s RETURNING *""",
+        (timedelta(seconds=delay), error, error, t["id"]),
+    ).fetchone()
+    event(c, row, "retry")
+    return row
+
+
+def authorized(g):
+    a = g["auth_scope_json"]
+    return (
+        g["status"] == "active"
+        and a.get("authorized") is True
+        and a["level"] == 4
+        and g["task_type"] in a["allowed_task_types"]
+    )
+
+
+class Tasks:
+    def __init__(self, service):
+        self.service = service
+        self.db = service.database
+        self.worker = str(uuid4())
+        self.slots = threading.BoundedSemaphore(cfg("MAX_WORKERS", 4))
+        self.stop = threading.Event()
+        self.handlers = {"eod_brief": self.brief}
+
+    def dispatch_event_task(self, owner_id, goal_id, event_id, task_type, payload):
+        if not event_id or not goal_id:
+            missing()
+        return self.dispatch(
+            owner_id, task_type, payload, goal_id, f"goal:{uid(goal_id)}:event:{event_id}", "event"
+        )
+
+    def dispatch(self, owner, task_type, payload, goal_id=None, key=None, channel="http", context=None):
+        if (
+            channel == "http"
+            and not context
+            and (not isinstance(payload, dict) or set(payload) != {"trade_date"})
+        ):
+            raise MarketError(400, "INVALID_REQUEST", "Expected trade_date or null")
+        if channel == "http" and key:
+            key = "manual:" + key
+        if context:
+            channel = "agent"
+            owner = context.owner_id
+            key = "agent:" + digest([context.conversation_id, context.turn_id, context.tool_call_id])
+        with self.db.connect() as c:
+            lock(c, owner)
+            goal = get_goal(c, owner, goal_id, True) if goal_id is not None else None
+            result = self._enqueue(c, owner, task_type, payload, goal, key, channel, context)
+            if context:
+                from .runs import check_context
+
+                check_context(c, context)
+            return result
+
+    def _enqueue(self, c, owner, kind, data, g, key, channel, context=None):
+        if kind != "eod_brief":
+            raise MarketError(400, "INVALID_REQUEST", "Unsupported task")
+        p = payload(data)
+        gid = g and g["id"]
+        fingerprint = digest([gid, kind, p, channel])
+        if key:
+            prior = c.execute(
+                "SELECT * FROM background_task WHERE owner_id=%s AND idempotency_key=%s", (owner, key)
+            ).fetchone()
+            if prior:
+                if prior["request_hash"] != fingerprint:
+                    raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Request changed")
+                return prior
+        if not g and channel != "http":
+            raise MarketError(403, "UNAUTHORIZED", "Goal required")
+        if g:
+            if not authorized(g) or g["task_type"] != kind or p != g["task_payload_json"]:
+                raise MarketError(403, "UNAUTHORIZED", "Goal approval required")
+            if (
+                g["last_dispatched_at"]
+                and (now(c) - g["last_dispatched_at"]).total_seconds()
+                < g["auth_scope_json"]["min_interval_seconds"]
+            ):
+                raise MarketError(409, "RATE_LIMIT", "Goal interval")
+            c.execute("UPDATE copilot_goal SET last_dispatched_at=clock_timestamp() WHERE id=%s", (gid,))
+        if p["trade_date"] is None:
+            latest = c.execute(
+                """SELECT max(trade_date) AS d FROM market_bar_cache JOIN watchlist_item USING(symbol)"""
+            ).fetchone()["d"]
+            if latest:
+                p["trade_date"] = latest.isoformat()
+        trigger = {"scheduler": "scheduled", "event": "event"}.get(channel, "once")
+        t = c.execute(
+            """INSERT INTO background_task(owner_id,source_channel,trigger_type,goal_id,conversation_id,turn_id,
+         task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries)
+         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (
+                owner,
+                channel,
+                trigger,
+                gid,
+                context and context.conversation_id,
+                context and context.turn_id,
+                kind,
+                key,
+                fingerprint,
+                Jsonb(p),
+                json.dumps(p),
+                cfg("DEFAULT_MAX_RETRIES", 3),
+            ),
+        ).fetchone()
+        event(c, t, "pending")
+        return t
+
+    def schedule(self):
+        with self.db.connect() as c:
+            due = c.execute(
+                "SELECT owner_id,id FROM copilot_goal WHERE status='active' AND next_run_at<=now()"
+            ).fetchall()
+        for row in due:
+            try:
+                with self.db.connect() as c:
+                    owner = row["owner_id"]
+                    lock(c, owner)
+                    g = get_goal(c, owner, row["id"], True)
+                    ts = now(c)
+                    when = g["next_run_at"]
+                    if not authorized(g) or not when or when > ts:
+                        continue
+                    kind, spec, tz = g["schedule_type"], g["schedule_spec_json"], g["timezone"]
+                    future = None
+                    if kind == "interval":
+                        step = timedelta(seconds=spec["interval_seconds"])
+                        when += ((ts - when) // step) * step
+                        future = when + step
+                    elif kind == "cron":
+                        when = next_time(kind, spec, tz, ts + timedelta(microseconds=1), previous=True)
+                        future = next_time(kind, spec, tz, ts)
+                    key = f"goal:{g['id']}:sched:{when.astimezone(UTC).isoformat()}"
+                    self._enqueue(c, owner, g["task_type"], g["task_payload_json"], g, key, "scheduler")
+                    c.execute("UPDATE copilot_goal SET next_run_at=%s WHERE id=%s", (future, g["id"]))
+            except MarketError as exc:
+                if exc.code != "RATE_LIMIT":
+                    log.exception("Schedule rejected")
+
+    def read(self, owner, tid=None, action=None):
+        with self.db.connect() as c:
+            if tid is None:
+                return {
+                    "items": c.execute(
+                        "SELECT * FROM background_task WHERE owner_id=%s ORDER BY created_at DESC", (owner,)
+                    ).fetchall()
+                }
+            t = (
+                c.execute(
+                    "SELECT * FROM background_task WHERE owner_id=%s AND id=%s FOR UPDATE", (owner, uid(tid))
+                ).fetchone()
+                or missing()
+            )
+            if action == "cancel":
+                return self._cancel(c, t)
+            if action == "redrive":
+                c.execute(
+                    """UPDATE task_callback_outbox SET attempts=0,next_attempt_at=now(),delivery_status='pending'
+                 WHERE task_id=%s AND delivery_status='dead'""",
+                    (t["id"],),
+                )
+            if action in ("callbacks", "redrive"):
+                return {
+                    "items": c.execute(
+                        "SELECT * FROM task_callback_outbox WHERE task_id=%s", (t["id"],)
+                    ).fetchall()
+                }
+            if action != "artifact":
+                return t
+            if not t["result_ref_json"] or t["finished_at"] + timedelta(
+                days=cfg("RESULT_TTL_DAYS", 30)
+            ) <= now(c):
+                missing()
+        try:
+            return json.loads(self.service.artifact_store.read(t["result_ref_json"]["artifact_id"]))
+        except FileNotFoundError:
+            missing()
+
+    def protected_artifact_ids(self):
+        with self.db.connect() as c:
+            return {
+                r["artifact"]
+                for r in c.execute(
+                    """SELECT result_ref_json->>'artifact_id' AS artifact FROM background_task
+             WHERE status='succeeded' AND finished_at>now()-%s""",
+                    (timedelta(days=cfg("RESULT_TTL_DAYS", 30)),),
+                )
+            }
+
+    def cancel_goal(self, c, gid):
+        for t in c.execute(
+            "SELECT * FROM background_task WHERE goal_id=%s AND status IN ('pending','running') ORDER BY id FOR UPDATE",
+            (gid,),
+        ).fetchall():
+            self._cancel(c, t)
+
+    def _cancel(self, c, t):
+        if t["status"] == "pending":
+            return terminal(c, t, "cancelled")
+        if t["status"] == "running" and not t["cancel_requested_at"]:
+            t = c.execute(
+                "UPDATE background_task SET cancel_requested_at=clock_timestamp(),updated_at=now() WHERE id=%s RETURNING *",
+                (t["id"],),
+            ).fetchone()
+            event(c, t, "cancel_requested")
+        return t
+
+    def claim(self):
+        with self.db.connect() as c:
+            # Acquire the goal before its task. Skip a goal being edited and recheck
+            # the current row after locking, even if our candidate query saw older data.
+            candidates = c.execute("""SELECT t.id,t.goal_id,t.owner_id,t.task_type,t.payload_json
+             FROM background_task t LEFT JOIN copilot_goal g ON g.id=t.goal_id
+             WHERE t.status='pending' AND (t.next_retry_at IS NULL OR t.next_retry_at<=now())
+             AND (t.goal_id IS NULL OR g.status='active') ORDER BY t.created_at""")
+            for candidate in candidates:
+                if candidate["goal_id"]:
+                    g = c.execute(
+                        """SELECT * FROM copilot_goal WHERE id=%s AND owner_id=%s
+                        FOR UPDATE SKIP LOCKED""",
+                        (candidate["goal_id"], candidate["owner_id"]),
+                    ).fetchone()
+                    if not g or not authorized(g) or g["task_type"] != candidate["task_type"]:
+                        continue
+                    if (
+                        g["task_payload_json"]["trade_date"]
+                        and g["task_payload_json"] != candidate["payload_json"]
+                    ):
+                        continue
+                t = c.execute(
+                    """SELECT id FROM background_task WHERE id=%s AND status='pending'
+                    AND (next_retry_at IS NULL OR next_retry_at<=now()) FOR UPDATE SKIP LOCKED""",
+                    (candidate["id"],),
+                ).fetchone()
+                if t:
+                    break
+            else:
+                return None
+            t = c.execute(
+                """UPDATE background_task SET status='running',stage='started',progress=0,started_at=clock_timestamp(),
+             worker_id=%s,lease_epoch=lease_epoch+1,heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+%s,
+             execution_deadline_at=clock_timestamp()+%s,updated_at=now() WHERE id=%s RETURNING *""",
+                (
+                    self.worker,
+                    timedelta(seconds=cfg("LEASE_SECONDS", 60)),
+                    timedelta(seconds=cfg("EXECUTION_TIMEOUT_SECONDS", 300)),
+                    t["id"],
+                ),
+            ).fetchone()
+            event(c, t, "running")
+            return t
+
+    def advance(self, token, stage=None, progress=0, *, result=None, error=None):
+        with self.db.connect() as c:
+            t = c.execute("SELECT * FROM background_task WHERE id=%s FOR UPDATE", (token["id"],)).fetchone()
+            if (
+                t["status"] != "running"
+                or t["worker_id"] != self.worker
+                or t["lease_epoch"] != token["lease_epoch"]
+                or min(t["lease_expires_at"], t["execution_deadline_at"]) <= now(c)
+            ):
+                return False
+            if t["cancel_requested_at"]:
+                terminal(c, t, "cancelled")
+                return False
+            if error:
+                retry(c, t, error)
+            elif result:
+                terminal(c, t, "succeeded", None, *result)
+            elif stage:
+                row = c.execute(
+                    "UPDATE background_task SET stage=%s,progress=%s,updated_at=now() WHERE id=%s RETURNING *",
+                    (stage, progress, t["id"]),
+                ).fetchone()
+                event(c, row, "progress")
+            else:
+                c.execute(
+                    "UPDATE background_task SET heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+%s WHERE id=%s",
+                    (timedelta(seconds=cfg("LEASE_SECONDS", 60)), t["id"]),
+                )
+            return True
+
+    def recover(self):
+        with self.db.connect() as c:
+            for t in c.execute(
+                """SELECT * FROM background_task WHERE status='running' AND
+             least(lease_expires_at,execution_deadline_at)+%s<=now() FOR UPDATE SKIP LOCKED""",
+                (timedelta(seconds=cfg("LEASE_GRACE_SECONDS", 10)),),
+            ).fetchall():
+                retry(c, t, "TIMEOUT")
+
+    def brief(self, t):
+        if not self.advance(t, "collect", 10):
+            return
+        data = self.service.brief.get_brief(t["payload_json"]["trade_date"])
+        if not self.advance(t, "publish", 85):
+            return
+        artifact = self.service.artifact_store.put(json.dumps(data, ensure_ascii=False, default=str))
+        self.advance(
+            t, result=({"artifact_id": artifact}, {k: data[k] for k in ("trade_date", "watchlist_count")})
+        )
+
+    def execute(self, t):
+        done = threading.Event()
+
+        def heartbeat():
+            while not done.wait(cfg("LEASE_SECONDS", 60) / 3):
+                if not self.advance(t):
+                    return
+
+        threading.Thread(target=heartbeat, daemon=True).start()
+        try:
+            self.handlers[t["task_type"]](t)
+        except Exception as exc:
+            log.exception("Task failed")
+            self.advance(t, error=type(exc).__name__)
+        finally:
+            done.set()
+
+    def launch(self):
+        if not self.slots.acquire(False):
+            return False
+
+        def work():
+            try:
+                self.execute(t)
+            finally:
+                self.slots.release()
+
+        try:
+            t = self.claim()
+            if t:
+                threading.Thread(target=work, daemon=True).start()
+                return True
+        except BaseException:
+            self.slots.release()
+            raise
+        self.slots.release()
+        return False
+
+    def consume(self, c, row):
+        if c.execute(
+            """INSERT INTO task_callback_receipt(consumer_name,task_id) VALUES(%s,%s)
+         ON CONFLICT DO NOTHING RETURNING id""",
+            (row["consumer_name"], row["task_id"]),
+        ).fetchone():
+            t = c.execute("SELECT * FROM background_task WHERE id=%s", (row["task_id"],)).fetchone()
+            event(c, t, "callback_processed")
+
+    def deliver(self):
+        with self.db.connect() as c:
+            row = c.execute("""SELECT * FROM task_callback_outbox WHERE
+             (delivery_status='pending' AND next_attempt_at<=now()) OR (delivery_status='delivering' AND lease_expires_at<=now())
+             ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            if not row:
+                return False
+            if row["attempts"] >= row["max_attempts"]:
+                c.execute(
+                    "UPDATE task_callback_outbox SET delivery_status='dead',last_error='expired' WHERE id=%s",
+                    (row["id"],),
+                )
+                return True
+            row = c.execute(
+                """UPDATE task_callback_outbox SET worker_id=%s,lease_epoch=lease_epoch+1,attempts=attempts+1,
+             delivery_status='delivering',lease_expires_at=clock_timestamp()+%s WHERE id=%s RETURNING *""",
+                (self.worker, timedelta(seconds=cfg("CALLBACK_LEASE_SECONDS", 30)), row["id"]),
+            ).fetchone()
+        error = None
+        try:
+            with self.db.connect() as c:
+                self.consume(c, row)
+        except Exception as exc:
+            log.exception("Callback delivery failed")
+            error = type(exc).__name__
+        status = ("dead" if row["attempts"] >= row["max_attempts"] else "pending") if error else "delivered"
+        with self.db.connect() as c:
+            c.execute(
+                """UPDATE task_callback_outbox SET delivery_status=%s,last_error=%s,next_attempt_at=now()+%s,
+             delivered_at=CASE WHEN %s='delivered' THEN now() END WHERE id=%s AND worker_id=%s AND lease_epoch=%s
+             AND delivery_status='delivering' AND lease_expires_at>clock_timestamp()""",
+                (
+                    status,
+                    error,
+                    timedelta(seconds=cfg("CALLBACK_RETRY_BASE_SECONDS", 5) * 2 ** (row["attempts"] - 1)),
+                    status,
+                    row["id"],
+                    self.worker,
+                    row["lease_epoch"],
+                ),
+            )
+        return True
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                self.recover()
+                self.schedule()
+                while not self.stop.is_set() and self.launch():
+                    pass
+                while not self.stop.is_set() and self.deliver():
+                    pass
+            except Exception:
+                log.exception("Background poll failed")
+            self.stop.wait(cfg("POLL_INTERVAL_SECONDS", 2))

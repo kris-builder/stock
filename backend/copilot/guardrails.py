@@ -25,11 +25,14 @@ READ_ONLY_TOOLS = frozenset({
     "search_chat_history",
     "read_chat_history",
     "memory_search",
+    "goal_list",
 })
 MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_update", "memory_forget"})
 MEMORY_TOOLS = MEMORY_WRITE_TOOLS | {"memory_search"}
+WRITE_TOOLS = MEMORY_WRITE_TOOLS | {"goal_create", "goal_update", "task_dispatch"}
+PERSONAL_TOOLS = WRITE_TOOLS | {"memory_search", "goal_list"}
 HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
-ALLOWED_TOOLS = READ_ONLY_TOOLS | MEMORY_WRITE_TOOLS
+ALLOWED_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 
 
 def recovery_error(code: str, reason: str, call_id: str | None = None, *, status: str = "error") -> str:
@@ -259,6 +262,19 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             "limit": _validate_int_range(args.get("limit"), "limit", 20, 1, 50),
         }
 
+    if tool_name in {"goal_create", "goal_update", "goal_list", "task_dispatch"}:
+        allowed = {"title","objective","task_type","task_payload","schedule_type","schedule_spec","timezone"}
+        if tool_name == "goal_update":
+            allowed |= {"goal_id","expected_version","status"}
+            if not args.get("goal_id") or type(args.get("expected_version")) is not int:
+                raise ValueError("Goal and version required")
+        elif tool_name == "goal_list":
+            allowed = set()
+        elif tool_name == "task_dispatch":
+            allowed = {"goal_id","task_type","payload"}
+        if set(args) - allowed:
+            raise ValueError("Invalid goal fields")
+        return {k:v for k,v in args.items() if v is not None}
     if tool_name == "memory_search":
         kind = args.get("kind")
         if kind not in (None, "daily", "core", "profile"):

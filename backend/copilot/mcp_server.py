@@ -12,7 +12,7 @@ from pydantic import Field
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
-from .guardrails import HISTORY_TOOLS, MEMORY_TOOLS, _validate_tool_args, truncate_middle_utf8
+from .guardrails import HISTORY_TOOLS, PERSONAL_TOOLS, _validate_tool_args, truncate_middle_utf8
 from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
@@ -196,11 +196,19 @@ class CopilotToolbox:
             data = self.get_watchlist_brief(args.get("trade_date"))
         elif tool_name == "get_market_news":
             data = self.get_market_news(args.get("query"), args.get("limit", 10))
-        elif tool_name in MEMORY_TOOLS:
+        elif tool_name in PERSONAL_TOOLS:
             if context is None:
                 raise ValueError("A server-bound conversation is required")
             args = _validate_tool_args(tool_name, args)
-            if tool_name == "memory_search":
+            if tool_name == "goal_list":
+                data = self.service.goals.read(context.owner_id)
+            elif tool_name in {"goal_create", "goal_update"}:
+                goal_id = args.pop("goal_id", None)
+                data = self.service.goals.write(context.owner_id, args, goal_id, context=context)
+            elif tool_name == "task_dispatch":
+                row = self.service.tasks.dispatch(context.owner_id, context=context, **args)
+                data = {"task_id": str(row["id"]), "status": row["status"]}
+            elif tool_name == "memory_search":
                 data = self.service.memory_store.search(context.owner_id, **args)
             else:
                 action = {"memory_write": "create", "memory_update": "update", "memory_forget": "forget"}[tool_name]
@@ -381,5 +389,36 @@ def create_mcp_server(
         return toolbox.execute("memory_forget", {
             "memory_id": memory_id, "expected_version": expected_version,
         }, context=context).text
+
+    @mcp.tool()
+    def goal_list() -> str:
+        """List current goals and approval state."""
+        return toolbox.execute("goal_list", {}, context=context).text
+
+    @mcp.tool()
+    def goal_create(title: str, objective: str, task_type: str | None = None,
+                    task_payload: dict | None = None, schedule_type: str = "none",
+                    schedule_spec: dict | None = None, timezone: str = "Asia/Shanghai") -> str:
+        """Save a plan requiring explicit user approval."""
+        return toolbox.execute("goal_create", {
+            "title": title, "objective": objective, "task_type": task_type, "task_payload": task_payload,
+            "schedule_type": schedule_type, "schedule_spec": schedule_spec, "timezone": timezone,
+        }, context=context).text
+
+    @mcp.tool()
+    def goal_update(goal_id: str, expected_version: int, title: str | None = None, objective: str | None = None,
+                    status: str | None = None, task_type: str | None = None, task_payload: dict | None = None,
+                    schedule_type: str | None = None, schedule_spec: dict | None = None, timezone: str | None = None) -> str:
+        """Edit a plan, requiring renewed user approval."""
+        return toolbox.execute("goal_update", {
+            "goal_id": goal_id, "expected_version": expected_version, "status": status,
+            "title": title, "objective": objective, "task_type": task_type, "task_payload": task_payload,
+            "schedule_type": schedule_type, "schedule_spec": schedule_spec, "timezone": timezone,
+        }, context=context).text
+
+    @mcp.tool()
+    def task_dispatch(goal_id: str, task_type: Literal["eod_brief"], payload: dict) -> str:
+        """Dispatch an approved end-of-day brief."""
+        return toolbox.execute("task_dispatch", {"goal_id":goal_id,"task_type":task_type,"payload":payload}, context=context).text
 
     return mcp

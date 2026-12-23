@@ -213,6 +213,10 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "memory_write",
         "memory_update",
         "memory_forget",
+        "goal_create",
+        "goal_update",
+        "goal_list",
+        "task_dispatch",
     }
 
     async def _call_all():

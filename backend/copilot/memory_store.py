@@ -267,6 +267,9 @@ class MemoryStore:
         request_hash = _digest(_json([action, memory_id, data]))
         with self.database.connect() as conn:
             self.lock(conn, owner)
+            if context:
+                from .runs import check_context
+                check_context(conn, context)
             if key:
                 receipt = conn.execute("""
                     SELECT request_hash, response_body FROM operation_receipt
@@ -309,7 +312,7 @@ class MemoryStore:
         return conn.execute("SELECT * FROM memory_consolidation_cursor WHERE conversation_id=%s",
                             (conversation,)).fetchone()
 
-    def delta(self, conn, conversation):
+    def delta(self, conn, conversation, owner=OWNER):
         cursor = self._cursor(conn, conversation)
         rows = conn.execute("""
             SELECT r.id, r.action, d.id AS memory_id, d.kind, d.status, d.content
@@ -319,7 +322,7 @@ class MemoryStore:
                     SELECT created_at, id FROM memory_revision WHERE id=%s
                 ))
             ORDER BY r.created_at, r.id
-            """, (OWNER, cursor["last_notified_revision_id"], cursor["last_notified_revision_id"])).fetchall()
+            """, (owner, cursor["last_notified_revision_id"], cursor["last_notified_revision_id"])).fetchall()
         if not rows:
             return ""
         latest = {row["memory_id"]: row for row in rows}
@@ -330,10 +333,12 @@ class MemoryStore:
                      (rows[-1]["id"], conversation))
         return "\n[记忆实时变更通知] " + _json(changes)
 
-    def snapshot(self, conn, conversation, epoch_seq, revoked_ids, contents):
+    def snapshot(self, conn, conversation, epoch_seq, revoked_ids, contents, owner_id=OWNER):
+        from .goals import freeze, lock
+        lock(conn, owner_id)
         guard = conn.execute("""
-            SELECT snapshot_json FROM epoch_memory_snapshot WHERE conversation_id=%s AND epoch_seq=%s
-            """, (conversation, epoch_seq)).fetchone()
+            SELECT snapshot_json FROM epoch_memory_snapshot WHERE conversation_id=%s AND epoch_seq=%s AND owner_id=%s
+            """, (conversation, epoch_seq, owner_id)).fetchone()
         if guard:
             snapshot = guard["snapshot_json"]
         else:
@@ -341,7 +346,7 @@ class MemoryStore:
                 SELECT id, kind, content, version FROM memory_document
                 WHERE owner_id=%s AND status='confirmed' AND kind IN ('profile','core')
                 ORDER BY updated_at DESC, id DESC
-                """, (OWNER,)).fetchall() if epoch_seq else []
+                """, (owner_id,)).fetchall() if epoch_seq else []
             profile, core, omitted = None, [], 0
             for row in rows:
                 item = {"memory_id": str(row["id"]), "version": row["version"], "content": row["content"]}
@@ -354,12 +359,12 @@ class MemoryStore:
                 else:
                     omitted += 1
             snapshot = {"profile": profile, "core_items": core, "omitted_core_count": omitted,
-                        "active_goals": [], "token_count": estimate_tokens([profile, core]),
+                        **freeze(conn, owner_id, conversation), "token_count": estimate_tokens([profile, core]),
                         "frozen_at": datetime.now(timezone.utc).isoformat()}
             conn.execute("""
                 INSERT INTO epoch_memory_snapshot (conversation_id, epoch_seq, owner_id, snapshot_json)
                 VALUES (%s,%s,%s,%s)
-                """, (conversation, epoch_seq, OWNER, Jsonb(snapshot)))
+                """, (conversation, epoch_seq, owner_id, Jsonb(snapshot)))
         profile = snapshot["profile"]
         items = [item for item in [profile, *snapshot["core_items"]] if item]
         corrected = {}
@@ -377,7 +382,7 @@ class MemoryStore:
         core = [item for item in snapshot["core_items"] if item["memory_id"] not in revoked_ids
                 and corrected.get(item["memory_id"], 0) <= item["version"]
                 and self.redact(item["content"], contents) == item["content"]]
-        if not (profile or core or snapshot["omitted_core_count"]):
+        if not (profile or core or snapshot["omitted_core_count"] or snapshot.get("active_goals") or snapshot.get("omitted_goal_count")):
             return None
         return {**snapshot, "profile": profile, "core_items": core, "token_count": estimate_tokens([profile, core])}
 

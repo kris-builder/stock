@@ -6,8 +6,8 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L22
-- 核心表目录：L23–L42
-- Redis 缓存键与并发边界：L43–L49
+- 核心表目录：L23–L47
+- Redis 缓存键与并发边界：L48–L55
 
 ## 通用建表与精度约定
 
@@ -37,12 +37,18 @@
 | `memory_document` | 个人分层记忆（`User Profile` / `Core Memory` / `Daily Memory`，含 `confirmed`/`candidate`/`forgotten` 状态、内容指纹、乐观锁 `version` 与 `source_entry_id`） | `UUIDv7`, `UNIQUE(owner_id) WHERE kind='profile' AND status='confirmed'`, `GIN(fts_tsv)` | `rag_memory` |
 | `memory_revision` | 个人记忆纯追加演进审计日志（记录创建、编辑、确认、遗忘与来源） | `UUIDv7`, `UNIQUE(memory_id, version)` | `rag_memory` |
 | `memory_consolidation_cursor` | 后台异步 Dreaming 增量整理水位线、CAS 版本、累积 `handoff_draft_json` 与 HTTP 修订通知游标 | `UUIDv7`, `UNIQUE(conversation_id)` | `rag_memory` |
-| `epoch_memory_snapshot` | 按 `(conversation_id, epoch_seq)` 冻结的 Epoch 记忆前缀快照（保 Prefix Cache 并支持遗忘即时净化） | `UUIDv7`, `UNIQUE(conversation_id, epoch_seq)` | `copilot_agent` |
+| `epoch_memory_snapshot` | 按 `(owner_id, conversation_id, epoch_seq)` 冻结的记忆与活跃目标快照（保 Prefix Cache 并支持遗忘即时净化） | `UUIDv7`, `UNIQUE(owner_id, conversation_id, epoch_seq)` | `copilot_agent` |
+| `copilot_goal` / `owner_goal_seq` / `goal_revision` | 目标、用户授权与语义修订。用户锁内按提交顺序分配序号，仅推进调度时间不产生修订 | UUIDv7 主键，序列表唯一 owner_id，修订唯一 (owner_id, revision_seq) 和 (goal_id, version) | `rag_memory` |
+| `conversation_goal_cursor` | 冻结目标和通知增量共用同一事务基线 | 唯一 (owner_id, conversation_id) | `rag_memory` |
+| `background_task` / `task_event` | 一次、定时、事件任务及进度。领取递增 lease_epoch，心跳不得延长硬截止，任务产物默认保护 30 天 | 非空 (owner_id, idempotency_key) 唯一 | `copilot_agent` |
+| `task_callback_outbox` / `task_callback_receipt` | 终态与投递记录同事务，消费回执和本地效果同事务 | 各自唯一 (task_id, consumer_name) | `copilot_agent` |
+| `chat_run_lease` | UUIDv7 run_id，取消标记与租约。开轮和终结分别同事务写入 chat_entry，迁移遇重复终态中止 | 每用户会话最多一条 running，chat_entry 每 (conversation_id, turn_id) 最多一个终态 | `copilot_agent` |
 | `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## Redis 缓存键与并发边界
 
 - **缓存实例** `redis-cache`（`allkeys-lru`）存放行情 `quote:snap:{symbol}`、证券目录刷新标记及报告缓存。日线缺失或过期时默认先用 BaoStock 获取，失败回退 AKShare。
 - **锁实例** `redis-lock`（`noeviction`）存放 `lock:sync:{symbol}` 等短 TTL 单飞锁。行情同步额外持有 PostgreSQL 会话级 `pg_advisory_lock`，覆盖锁过期或 Redis 重启时的并发窗口。
+- **运行互斥** 使用 `lock:chat:{conversation_id}` 和 worker_id、run_id 组合令牌，按令牌续期和释放。PG 加锁依次为用户记忆、目标、会话、目标行、任务行、聊天租约行。租约与硬截止取先到者，宽限期只推迟回收。外部调用在事务外执行。
 - **每日简报缓存**使用 `brief:eod:v2:{trade_date}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
 - **部署档**以本地生产级 Compose 为主，2C2G 为 Phase 6 可选轻量档。

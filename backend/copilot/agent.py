@@ -11,6 +11,7 @@ import operator
 import os
 import re
 import time
+import socket
 from typing import Annotated, Any, Callable, Generator, Iterator, Protocol, TypedDict
 from uuid import uuid4
 
@@ -21,11 +22,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from backend.market.models import MarketError
+from .runs import conversation_for
 from .artifacts import preview_output
 from .brief import DISCLAIMER, _format_published_date
 from .catalog import canonical_symbol
 from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
-from .guardrails import (HISTORY_TOOLS, MEMORY_TOOLS, MEMORY_WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget,
+from .guardrails import (HISTORY_TOOLS, PERSONAL_TOOLS, WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget,
                          parse_tool_arguments, recovery_error,
                          truncate_middle_utf8)
 from .mcp_server import CopilotToolbox, ToolExecutionContext
@@ -141,16 +143,18 @@ class _DeepSeekChatClient:
     def is_configured(self) -> bool:
         return bool(self.api_key.strip())
 
-    def _make_client(self) -> openai.OpenAI:
+    def _make_client(self, request_hook=None) -> openai.OpenAI:
         kwargs: dict[str, Any] = {
             "api_key": self.api_key,
             "base_url": self.base_url,
-            "timeout": 45.0,
+            "timeout": httpx.Timeout(45.0, connect=10.0, pool=10.0),
             # Disable SDK internal retries so LangGraph RetryPolicy owns backoff/jitter deterministically.
             "max_retries": 0,
         }
         if self._http_client is not None:
             kwargs["http_client"] = self._http_client
+        elif request_hook:
+            kwargs["http_client"] = httpx.Client(event_hooks={"request": [request_hook]})
         return openai.OpenAI(**kwargs)
 
     def _create_kwargs(
@@ -201,9 +205,29 @@ class _DeepSeekChatClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        *, control=None,
     ) -> Iterator[dict[str, Any]]:
         """True SSE streaming via official openai.OpenAI SDK."""
-        client = self._make_client()
+        attach = None
+        if control and self._http_client is None:
+            # This SDK instance owns a private HTTP/1.1 connection for this call.
+            # Unblock recv even when the server has not sent response headers.
+            def trace(name, info):
+                if name in ("connection.connect_tcp.complete", "connection.start_tls.complete"):
+                    sock = info["return_value"].get_extra_info("socket")
+                    if sock is not None:
+                        def interrupt():
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        control.bind(interrupt)
+
+            def attach(request):
+                control.check()
+                request.extensions["trace"] = trace
+
+        client = self._make_client(attach)
         content_parts: list[str] = []
         tool_calls_by_index: dict[int, dict[str, Any]] = {}
 
@@ -217,6 +241,8 @@ class _DeepSeekChatClient:
             with (client if self._http_client is None else nullcontext(client)), client.chat.completions.create(
                 **self._create_kwargs(messages, tools, stream=True),
             ) as stream:
+                if control and self._http_client is not None:
+                    control.bind(stream.close)
                 for chunk in stream:
                     model = chunk.model or model
                     if chunk.usage is not None:
@@ -571,7 +597,8 @@ class CopilotAgent:
         consecutive_bad_batches = 0
         max_bad_batches = _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
         budget = TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000))
-        execution_context = ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq)
+        execution_context = ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, turn.owner_id)
+        control = self.toolbox.service.runs.local[turn.turn_id]
         calibration = turn.token_calibration
         applied_mask_seq = 0
         max_transient_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
@@ -626,7 +653,14 @@ class CopilotAgent:
                 try:
                     if callable(getattr(llm, "chat_stream", None)):
                         resp: dict[str, Any] | None = None
-                        for item in llm.chat_stream(call_messages, active_tools):
+                        control.check()
+                        if isinstance(llm, _DeepSeekChatClient):
+                            upstream = llm.chat_stream(call_messages, active_tools, control=control)
+                        else:
+                            upstream = llm.chat_stream(call_messages, active_tools)
+                            control.bind(getattr(upstream, "close", None))
+                        for item in upstream:
+                            control.check()
                             kind = item.get("type")
                             if kind == "delta":
                                 text_delta = item.get("delta") or ""
@@ -646,6 +680,7 @@ class CopilotAgent:
                         resp = llm.chat(call_messages, active_tools)
                         ttft_ms = int((time.perf_counter() - started) * 1000)
                 except Exception as exc:
+                    control.check()
                     if partial_usage is not None:
                         record_usage(partial_usage)
                         raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
@@ -815,7 +850,7 @@ class CopilotAgent:
                 cit_list: list[dict[str, str]] = []
                 try:
                     kwargs = {"context": execution_context} if tool_name in HISTORY_TOOLS else {}
-                    if tool_name in MEMORY_TOOLS:
+                    if tool_name in PERSONAL_TOOLS:
                         kwargs["context"] = replace(execution_context, tool_call_id=tool_call_id)
                     res = self.toolbox.execute(tool_name, decision.args, **kwargs)
                 except Exception as exc:
@@ -868,7 +903,7 @@ class CopilotAgent:
                 slot_citations[idx] = cit_list
                 emitted_events.append(end_event)
 
-            if len(allowed_tasks) <= 1 or any(call["name"] in MEMORY_WRITE_TOOLS for call in calls):
+            if len(allowed_tasks) <= 1 or any(call["name"] in WRITE_TOOLS for call in calls):
                 for item in allowed_tasks:
                     emit(_run_one(item))
             else:
@@ -1015,49 +1050,60 @@ class CopilotAgent:
         *,
         conversation_id: str | None = None,
         request_id: str | None = None,
+        owner_id: str = "default",
     ) -> _ChatStream:
         started = time.perf_counter()
         active_conversation = conversation_id or session_id or "main"
         active_session = session_id or active_conversation
         canon_symbol = canonical_symbol(symbol) if symbol else None
         self.toolbox.service.ready()
-        turn = self.chat_store.begin_turn(active_conversation, uuid4().hex, message, canon_symbol, request_id)
+        turn = self.toolbox.service.runs.begin_turn_with_lease(
+            owner_id, conversation_for(owner_id, active_conversation), message, canon_symbol, request_id)
         return _ChatStream(
             self._stream_turn(message, canon_symbol, active_session, turn, started),
             lambda: self._record_closed_stream(turn, {}),
         )
 
     def _record_closed_stream(self, turn: ChatTurn, usage: dict) -> None:
-        self.chat_store.append(turn.conversation_id, turn.turn_id, "turn_failed",
-                               payload={"error": "stream_closed"}, usage=usage)
+        self.toolbox.service.runs.finalize_chat_run(
+            turn, ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage))
 
     def _stream_turn(self, message, symbol, session_id, turn: ChatTurn, started) -> Generator[str, None, None]:
         usage: dict[str, Any] = {}
         finished = False
         try:
+            control = self.toolbox.service.runs.local.get(turn.turn_id)
+            if control is None:
+                raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
             with closing(self._turn_events(message, symbol, session_id, turn, started, usage)) as events:
                 for event, data in events:
+                    control.check()
+                    if event == "token":
+                        control.fragments.append(data["delta"])
                     if event == "card":
                         finished = True  # The final entry was committed before yielding the card.
-                        self.toolbox.service.schedule_dreaming(turn.conversation_id)
+                        if turn.owner_id == "default":
+                            self.toolbox.service.schedule_dreaming(turn.conversation_id)
                     yield _sse_frame(event, data)
         except GeneratorExit:
             if not finished:
                 self._record_closed_stream(turn, usage)
             raise
         except Exception as exc:
-            logger.exception("Copilot turn failed (%s)", turn.turn_id)
             code = exc.code if isinstance(exc, MarketError) else "TURN_FAILED"
+            if code != "RUN_CANCELLED":
+                logger.exception("Copilot turn failed (%s)", turn.turn_id)
             if not finished:
-                self.chat_store.append(turn.conversation_id, turn.turn_id, "turn_failed",
-                                       payload={"error": code, "reason": type(exc).__name__}, usage=usage)
+                self.toolbox.service.runs.finalize_chat_run(
+                    turn, ChatEntry("turn_failed", payload={"error": code, "reason": type(exc).__name__}, usage=usage))
             yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
 
     def _turn_events(self, message, symbol, session_id, turn: ChatTurn, started, usage):
-        run_id = uuid4().hex
+        run_id = turn.turn_id
         yield "agent_start", {
             "run_id": run_id, "session_id": session_id,
-            "conversation_id": turn.conversation_id, "turn_id": turn.turn_id,
+            "conversation_id": (turn.conversation_id if turn.owner_id == "default" else turn.conversation_id.split(":", 1)[1]),
+            "turn_id": turn.turn_id,
             "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
         }
 
@@ -1158,10 +1204,10 @@ class CopilotAgent:
             payload["token_calibration"] = final_state["token_calibration"]
         if final_state.get("final_reasoning") is not None:
             payload["reasoning_content"] = final_state["final_reasoning"]
-        self.chat_store.append(
-            turn.conversation_id, turn.turn_id, "assistant_final", final_state["draft_text"],
-            payload=payload, usage=usage,
-        )
+        if not self.toolbox.service.runs.finalize_chat_run(
+            turn, ChatEntry("assistant_final", final_state["draft_text"], payload, usage),
+        ):
+            raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
         yield "card", sanitized_card
         yield "done", {
             "run_id": run_id,
