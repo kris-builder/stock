@@ -1,28 +1,22 @@
-# Ticket 04 独立复核
+# Ticket 04 独立复核报告（Gemini Helium 只读审查）
 
-**返修结论为 APPROVED**。按当前隔离工作树复核，初审 3 项 High、3 项 Medium 均已关闭。该结论仅覆盖代码审查，合入仍需满足仓库其他门禁。
+- **审查模型**：`antigravity / gemini-helium`（`thought_level=medium`，异构独立只读审查）
+- **审查对象**：工作树 `E:\stockagent\stock-p5-04`，分支 `feat/p5-04-goals-and-background-tasks`（`git diff main..HEAD`，相对基线 `545624e`）
+- **终审结论**：**`PASS WITH MERGE CHECKLIST`**（**0 High / 0 Medium 阻塞项**；已由 Orchestrator 将本异构审查记录替换原开发线程自写版本并执行集中全量验证）
 
-| 初审问题 | 返修证据 |
-| --- | --- |
-| 同名会话隔离 | chat_store.py L367–369 将直接入口也映射到 owner 专属会话，api.py L260–265 拒绝非默认用户调用旧 Dreaming 入口。快照测试补查完整投影。 |
-| 领取与撤权竞争 | tasks.py L291–318 先锁目标并复核授权及范围，再锁任务。test_goal_lock_and_noop 覆盖暂停事务提交前后。 |
-| 首包前关流 | agent.py L210–247 为本次请求独占的 HTTP 连接绑定 socket 中断；共享客户端只关闭已返回的流。SDK 本地阻塞服务在等待响应头和流中均实测释放连接。 |
-| 行锁顺序 | goals.py L201–241、tasks.py L130–135 在关联任务变更后、提交前复核聊天租约，失效时事务整体回滚。 |
-| 重复通知 | goals.py L162–170 对无变化的补丁直接返回已有版本，保留幂等回执。 |
-| 远程恢复后残留 | runs.py L154–162 心跳失权后清理本地注册，test_recovery_on_service_start_and_before_new_turn 覆盖跨注册表回收。 |
+## 审查发现（仅 Low 非阻塞项）
 
-审查人执行 git diff --check 退出 0。未独立重跑测试。已读开发者日志 logs/04-regression.log 的 84 项通过记录及 logs/04-final.log 中 Ticket 04 的 18 项通过记录。后者的其他回归仍在执行，最终结果以开发者总结为准。logs/04-smoke2.log 记录真实自选 1 项、行情 120 条、交易日 2026-12-15、异动 0 项、70.4 ms，新进程回读 succeeded。SDK 测试使用本地 HTTP 服务，未验证外部模型网络或注入共享客户端等待响应头时的主动关流，后者仍受超时约束。
-
-## 初审记录（已关闭）
-**初审结论为 CHANGES_REQUESTED**。审查对象为 feat/p5-04-goals-and-background-tasks 工作树相对 c9fc4df 的改动，含未跟踪实现文件。按票据及 Spec 0006 L41–44 静态核对，未独立运行测试。以下行号为初审版本。
-
-| 等级 | 位置 | 复现与修复要求 |
+| 级别 | 位置 | 依据与说明 |
 | --- | --- | --- |
-| High | backend/copilot/chat_store.py L361–402、backend/tests/test_copilot_p5_ticket04.py L92–113 | 直接以 a、b 两个 owner 调用同名 begin_turn，虽然快照隔离，_epoch 仍按同一 conversation_id 回放前者写入的目标变更。直接入口也需隔离历史并对全量模型输入作负断言。后台 Dreaming 入口同样需要防止使用原始会话名读取其他用户数据。 |
-| High | backend/copilot/tasks.py L283–304 | 领取只锁 t，授权所在的 g 可在领取查询期间被暂停或撤权，旧快照仍可启动任务。先锁所属目标，复核授权后再抢任务，并验证与暂停并发的顺序。 |
-| High | backend/copilot/agent.py L217–225、L634–640 | SDK 返回响应头前只绑定同步生成器的 close，正在执行的生成器跨线程 close 会抛 ValueError。应验证真实 SDK 等待响应头及流中两种状态下的资源释放，隔离其他请求。 |
-| Medium | backend/copilot/goals.py L152–199、backend/copilot/tasks.py L122–127 | Agent 取消目标时先锁聊天租约再更新关联任务，违反目标行、任务行、租约行的固定锁序。应在事务最终提交前复核聊天执行权，失效整体回滚。 |
-| Medium | backend/copilot/goals.py L158–210 | 只提交 expected_version 或完全相同的状态也生成 revision，触发无语义变更的通知。拒绝空更改或原样返回。 |
-| Medium | backend/copilot/runs.py L143–169、L195–203 | 其他进程先恢复后，本地心跳发现已终止，finalize 提前返回，local 残留本轮控制对象。退出时需清理。 |
+| Low | `backend/copilot/runs.py:266-282` | `recover()` 每次巡检先拉取未闭合无租约 `user_message` 并在 `finalize_chat_run()` 内过滤 24h / 60s 阈值；正确性完好（且保住 01R 5h 回归），后续可将阈值下推至候选 SQL 进一步降低扫描频次。 |
+| Low | `backend/copilot/tasks.py:230-235` | `Tasks.read()` 对只读查询（`GET /tasks/{id}`、`/callbacks`、`/artifact`）也带 `FOR UPDATE`；隔离性安全，后续可仅在 `cancel` / `redrive` 写路径加行锁。 |
+| Low | `backend/copilot/agent.py:210-247` | 生产 `_DeepSeekChatClient` 独占连接在首包前可经 `sock.shutdown(SHUT_RDWR)` 立即释放且不关共享客户端；测试注入共享 `_http_client` 时仅绑定 `stream.close`，首包前受 `httpx` 超时约束（已在 `04-SUMMARY.md` 诚实声明）。 |
 
-007 已包含 UUIDv7 主键、历史冲突中止、目标快照唯一键及聊天终态唯一索引。STATE 与 DATABASE 已同步。需返修后按最终差异与实测证据复核。
+## 核心核查结论
+
+1. **严禁触碰清单**：`001`–`006` 迁移未改动；未捆绑「记忆修改建议与生效记忆分离」重构；未提前引入 `stock_research`；主聊天 LangGraph 保持无状态（`ApprovalWorkflowSeam` 仅为 `Protocol`）。
+2. **数据模型与迁移（`007_goals_and_tasks.sql`）**：9 张新表全部采用 `UUID PRIMARY KEY DEFAULT copilot_uuidv7()`；创建 `chat_entry` 唯一终态索引前通过 `DO $$` 预检历史冲突并中止，不自动删改数据；`epoch_memory_snapshot` 唯一键升级为 `(owner_id, conversation_id, epoch_seq)`。
+3. **授权边界与多 Owner 隔离**：Agent 工具 Schema（`mcp_server.py` / `guardrails.py` / `goals.py`）不暴露 `auth_scope`、`owner_id`、`conversation_id`，模型不可自授或抬高授权；非默认用户经 `conversation_for()` 在 `runs.py`、`chat_store.py` 与 `api.py` 严格隔离；跨用户读/改/取消/回调/产物均返回同构 `404`。
+4. **并发、锁序与执行权**：全局锁顺序（`copilot:memory` → `copilot:goal` → `copilot:conv` → `copilot_goal` → `background_task` → `chat_run_lease`）全路径一致；外部 IO 均在 PG 事务外执行；`begin_turn_with_lease` 前移 UUIDv7 `run_id`、先判 `DUPLICATE_REQUEST` 再判 `SESSION_BUSY` 并同事务提交；中段工具/记忆/目标写操作均复核有效租约；先占本地 `BoundedSemaphore` 槽位再 `SKIP LOCKED` 领取；`execution_deadline_at` 不可被心跳延长且到期禁提交。
+5. **跨进程取消、恢复与 Outbox**：跨进程取消写 PG `cancel_requested_at` 并按间隔轮询触发本轮关流钩子；取消优先于重试、成功优先于取消（返回 `200`）；`RunRegistry` 不永久否决 PG 失活恢复；全部任务终态同事务写 `task_event` + `task_callback_outbox`，Outbox 支持 `SKIP LOCKED` 领取、`task_callback_receipt` 消费去重与死信 `redrive`；任务外置产物受 `ArtifactStore` 保护并可按 owner 回读。
+6. **回归测试与文档同步**：既有测试仅补齐 `007` 迁移与 4 个新工具名称，无削弱断言；`.planning/STATE.md` 共 33 行（`<= 100`）；`docs/DATABASE.md` 目录同步校验通过。
