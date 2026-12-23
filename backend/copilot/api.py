@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 import anyio
 import psycopg
+from fastapi import Response
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
@@ -120,6 +121,20 @@ def get_service(request: Request) -> CopilotService:
     if service is None:
         raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Configure DATABASE_URL for Copilot")
     return service.ready()
+
+
+def get_owner_id(request: Request) -> str:
+    return getattr(request.state, "owner_id", "default")
+
+
+Owner = Annotated[str, Depends(get_owner_id)]
+
+
+class TaskRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    task_type: Literal["eod_brief"]
+    payload: dict
+    goal_id: str | None = None
 
 
 Service = Annotated[CopilotService, Depends(get_service)]
@@ -242,25 +257,84 @@ def create_copilot_router() -> APIRouter:
                                           memory_id=memory_id, key=idempotency_key(key))
 
     @router.post("/memory/dreaming/run")
-    def run_dreaming(service: Service, conversation_id: ChatIdentifier = "main", force: bool = False):
+    def run_dreaming(service: Service, owner: Owner, conversation_id: ChatIdentifier = "main", force: bool = False):
+        from .runs import conversation_for, missing
+        if owner != "default":
+            missing()
+        conversation_id = conversation_for(owner, conversation_id)
         return service.memory_store.dreaming(conversation_id, force=force)
 
+    @router.post("/goals", status_code=201)
+    def create_goal(payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.goals.write(owner, payload, key=idempotency_key(key))
+
+    @router.get("/goals")
+    def goals(service: Service, owner: Owner):
+        return service.goals.read(owner)
+
+    @router.get("/goals/{gid}")
+    def goal(gid: str, service: Service, owner: Owner):
+        return service.goals.read(owner, gid)
+
+    @router.patch("/goals/{gid}")
+    def edit_goal(gid: str, payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.goals.write(owner, payload, gid, idempotency_key(key))
+
+    @router.post("/tasks", status_code=202)
+    def dispatch(payload: TaskRequest, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.tasks.dispatch(owner, **payload.model_dump(), key=idempotency_key(key))
+
+    @router.get("/tasks")
+    def tasks(service: Service, owner: Owner):
+        return service.tasks.read(owner)
+
+    @router.get("/tasks/{tid}")
+    def task(tid: str, service: Service, owner: Owner):
+        return service.tasks.read(owner, tid)
+
+    @router.post("/tasks/{tid}/cancel")
+    def cancel_task(tid: str, service: Service, owner: Owner, response: Response):
+        task = service.tasks.read(owner, tid, "cancel")
+        response.status_code = 202 if task["status"] == "running" else 200
+        return task
+
+    @router.get("/tasks/{tid}/callbacks")
+    def callbacks(tid: str, service: Service, owner: Owner):
+        return service.tasks.read(owner, tid, "callbacks")
+
+    @router.post("/tasks/{tid}/callbacks/redrive", status_code=202)
+    def redrive(tid: str, service: Service, owner: Owner):
+        return service.tasks.read(owner, tid, "redrive")
+
+    @router.get("/tasks/{tid}/artifact")
+    def artifact(tid: str, service: Service, owner: Owner):
+        return service.tasks.read(owner, tid, "artifact")
+
+    @router.post("/chat/cancel/{run_id}")
+    def cancel_chat(run_id: str, service: Service, owner: Owner, response: Response):
+        run = service.runs.cancel(owner, run_id)
+        response.status_code = 202 if run["status"] == "running" else 200
+        return run
+
     @router.post("/chat/stream")
-    def chat_stream(payload: ChatStreamRequest, service: Service):
+    def chat_stream(payload: ChatStreamRequest, service: Service, owner: Owner):
         symbol = canonical_symbol(payload.symbol) if payload.symbol is not None else None
         return ChatStreamingResponse(
             service.agent.stream_chat(
                 payload.message, symbol, payload.session_id,
-                conversation_id=payload.conversation_id, request_id=payload.request_id,
+                conversation_id=payload.conversation_id, request_id=payload.request_id, owner_id=owner,
             ),
         )
 
     @router.get("/conversations/{conversation_id:path}/messages")
     def conversation_messages(
-        conversation_id: ChatIdentifier, service: Service,
+        conversation_id: ChatIdentifier, service: Service, owner: Owner,
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
         before_seq: Annotated[int | None, Query(ge=1)] = None,
     ):
-        return service.chat_store.list_messages(conversation_id, limit=limit, before_seq=before_seq)
+        from .runs import conversation_for
+        result = service.chat_store.list_messages(
+            conversation_for(owner, conversation_id), limit=limit, before_seq=before_seq)
+        return {**result, "conversation_id": conversation_id}
 
     return router

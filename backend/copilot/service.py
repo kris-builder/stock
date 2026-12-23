@@ -3,7 +3,10 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, Thread
+from .goals import Goals
+from .tasks import Tasks
+from .runs import RunRegistry
 from typing import Any, Callable
 
 from redis import Redis
@@ -109,9 +112,14 @@ class CopilotService:
         self.chat_store = ChatEntryStore(
             self.database, SYSTEM_PROMPT, self.toolbox.openai_tool_schemas, memory_store=self.memory_store,
         )
+        self.goals = Goals(self)
+        self.tasks = Tasks(self)
+        self.runs = RunRegistry(self)
+        self.workers = []
         self.artifact_store = build_artifact_store(
-            self.chat_store, providers={"memory": self.memory_store.protected_artifact_ids},
-            required_providers=("chat_entry", "memory"),
+            self.chat_store, providers={"memory": self.memory_store.protected_artifact_ids,
+                                       "background_task": self.tasks.protected_artifact_ids},
+            required_providers=("chat_entry", "memory", "background_task"),
         )
         self.agent = CopilotAgent(
             self.toolbox, self.chat_store, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
@@ -178,7 +186,19 @@ class CopilotService:
         finally:
             self._dreaming_busy.release()
 
+    def start_workers(self):
+        self.ready()
+        self.runs.recover()
+        for component in (self.tasks, self.runs):
+            worker = Thread(target=component.loop, daemon=True)
+            self.workers.append(worker)
+            worker.start()
+
     def close(self):
+        self.tasks.stop.set()
+        self.runs.stop.set()
+        for worker in self.workers:
+            worker.join(timeout=5)
         self._dreaming_worker.shutdown(wait=True)
         self.database.close()
         self.cache_redis.close()

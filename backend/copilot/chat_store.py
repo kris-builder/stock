@@ -100,6 +100,7 @@ class ChatTurn:
     epoch_rotated: bool
     messages: list[dict]
     token_calibration: float = 1.0
+    owner_id: str = "default"
 
 
 class ChatEntryStore:
@@ -172,6 +173,8 @@ class ChatEntryStore:
             return 0
         with self.database.connect() as conn:
             self._lock(conn, conversation_id)
+            from .runs import check_turn
+            check_turn(conn, conversation_id, turn_id)
             first_seq = self._latest_seq(conn, conversation_id) + 1
             now = self.now_fn()
             for seq, entry in enumerate(entries, first_seq):
@@ -357,11 +360,18 @@ class ChatEntryStore:
     def begin_turn(
         self, conversation_id: str, turn_id: str, message: str,
         symbol: str | None, request_id: str | None,
+        *, owner_id="default", connection=None,
     ) -> ChatTurn:
-        with self.database.connect() as conn:
+        from contextlib import nullcontext
+        from .goals import lock, cursor
+        if connection is None:
+            from .runs import conversation_for
+            conversation_id = conversation_for(owner_id, conversation_id)
+        with (nullcontext(connection) if connection is not None else self.database.connect()) as conn:
             memory = self.memory_store
             if memory:
-                memory.lock(conn)
+                memory.lock(conn, owner_id)
+                lock(conn, owner_id)
             self._lock(conn, conversation_id)
             if request_id is not None:
                 duplicate = conn.execute(
@@ -380,7 +390,7 @@ class ChatEntryStore:
             model_content = f"[请求时间: {timestamp} Asia/Shanghai]\n{user_content}"
             projected_rows, projected_handoff, snapshot = rows, handoff, None
             if memory:
-                revoked_ids, sources, _, forgotten = memory.revoked(conn)
+                revoked_ids, sources, _, forgotten = memory.revoked(conn, owner_id)
                 projected_rows = memory.filter_rows(rows, sources, forgotten, revoked_ids)
                 expired = self._expired_personal_results(conn, projected_rows, revoked_ids)
                 for row in projected_rows:
@@ -390,8 +400,10 @@ class ChatEntryStore:
                         payload.pop("model_content", None)
                         payload.pop("artifact_id", None)
                 projected_handoff = memory.filter_handoff(conn, conversation_id, handoff, sources, forgotten)
-                snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten)
-                model_content += memory.delta(conn, conversation_id)
+                snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten, owner_id)
+                model_content += memory.delta(conn, conversation_id, owner_id)
+                before_goals = model_content
+                model_content += cursor(conn, owner_id, conversation_id)
             user = {"role": "user", "content": model_content}
             messages = self._project(projected_handoff, projected_rows, track_masks=True)
             if snapshot:
@@ -416,6 +428,8 @@ class ChatEntryStore:
                         and tokens >= env_int("COPILOT_EPOCH_IDLE_MIN_TOKENS", 20000))
                 )
             if rotated:
+                if memory:
+                    model_content = user["content"] = before_goals
                 draft_summary = None
                 if memory:
                     draft = memory._cursor(conn, conversation_id)["handoff_draft_json"]
@@ -433,7 +447,7 @@ class ChatEntryStore:
                 latest_seq = epoch_seq
                 messages = self._project({"payload_json": payload}, [])
                 if memory:
-                    snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten)
+                    snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten, owner_id)
                     if snapshot:
                         messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
 
@@ -442,7 +456,7 @@ class ChatEntryStore:
                 payload["memory_revocation_count"] = len(revoked_ids)
             self._insert(conn, conversation_id, turn_id, latest_seq + 1,
                          ChatEntry("user_message", message, payload), now, request_id)
-        return ChatTurn(conversation_id, turn_id, epoch_seq, rotated, [*messages, user], calibration)
+        return ChatTurn(conversation_id, turn_id, epoch_seq, rotated, [*messages, user], calibration, owner_id)
 
     @staticmethod
     def _handoff(
