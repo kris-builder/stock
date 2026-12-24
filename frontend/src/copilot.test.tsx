@@ -100,13 +100,13 @@ async function type(selector: string, value: string) {
 }
 
 describe('投研搭子工作台', () => {
-  it('defaults to research and shows only two navigation entries with an empty-watchlist link', async () => {
+  it('defaults to research and shows three navigation entries with an empty-watchlist link', async () => {
     const transport = vi.fn(async (path: string) => path === '/api/copilot/brief/eod'
       ? json({ ...brief, watchlist_count: 0, anomaly_count: 0, items: [], prompt_chips: [] })
       : json({ items: [], as_of: brief.generated_at }));
     await mount(transport);
     const nav = host.querySelector('nav')!;
-    expect([...nav.querySelectorAll('button')].map((node) => node.textContent)).toEqual(['投研搭子', '我的自选与持仓']);
+    expect([...nav.querySelectorAll('button')].map((node) => node.textContent)).toEqual(['投研搭子', '个股深度研究', '我的自选与持仓']);
     expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('投研搭子');
     expect(host.querySelector('main h1')?.textContent).toBe('投研搭子');
     expect(host.textContent).toContain('加入关注的 A 股或 ETF');
@@ -324,6 +324,9 @@ describe('投研搭子工作台', () => {
     expect(new Headers(request[1]?.headers).get('Accept')).toBe('text/event-stream');
     expect(JSON.parse(request[1]?.body as string)).toEqual({ message: brief.prompt_chips[0], symbol: null });
     await emit('agent_start', { run_id: 'one', session_id: 'session-1' });
+    await click('个股深度研究');
+    expect(request[1]?.signal?.aborted).toBe(false);
+    await click('投研搭子');
     await emit('tool_start', { tool_call_id: '21', tool_name: 'get_financial_metrics', label: '正在查询财报…', args: { symbol: stock.symbol } });
     expect(host.querySelector('.cp-progress')?.textContent).toBe('正在查询财报…');
     expect(host.textContent).not.toContain('get_financial_metrics');
@@ -364,7 +367,7 @@ describe('投研搭子工作台', () => {
     expect(answer.querySelector('.cp-progress')).toBeNull();
     expect(button('查一下现金流').disabled).toBe(false);
     await click('查一下现金流');
-    expect(JSON.parse(transport.mock.calls[2][1]?.body as string)).toEqual({
+    expect(JSON.parse(transport.mock.calls.filter(([path]) => path.endsWith('/chat/stream'))[1][1]?.body as string)).toEqual({
       message: '查一下现金流', symbol: null, session_id: 'session-1',
     });
     await act(async () => producer.close());

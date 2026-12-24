@@ -1,4 +1,4 @@
-import { ApiError, readEvents } from './api';
+import { ApiError, createIdempotencyKeys, readEvents } from './api';
 import type { Transport } from './api';
 import { parseChatEvent } from './copilot-contract';
 import type {
@@ -11,12 +11,12 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
     const response = await transport('/api/copilot' + path, init);
     if (response.ok) return response;
     const body = await response.json().catch(() => null);
-    const error = body?.error;
+    const error = body?.error ?? body;
     throw new ApiError(response.status, response.headers.get('X-Request-Id'), {
       code: typeof error?.code === 'string' ? error.code : 'HTTP_ERROR',
       message: typeof error?.message === 'string' ? error.message : '暂时无法连接服务，请稍后重试。',
       details: Array.isArray(error?.details) ? error.details : [],
-    });
+    }, error?.details && typeof error.details === 'object' && !Array.isArray(error.details) ? error.details : {});
   }
 
   async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -24,7 +24,20 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
     return response.json();
   }
 
+  const keys = createIdempotencyKeys();
   return {
+    research: <T>(path: string, signal?: AbortSignal) => json<T>('/research/' + path, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) }),
+    async writeResearch<T>(path: string, body: object, method = 'POST') {
+      const scope = method + ' ' + path;
+      const data = await json<T>('/research/' + path, {
+        method, signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json', 'Idempotency-Key': keys.for(scope, body) },
+        body: JSON.stringify(body),
+      });
+      keys.complete(scope, body);
+      return data;
+    },
+    archive: (id: string, document: string) =>
+      request('/research/reports/' + encodeURIComponent(id) + '/documents/' + encodeURIComponent(document)).then(r => r.blob()),
     brief: (signal?: AbortSignal, tradeDate?: string) =>
       json<EodBrief>('/brief/eod' + (tradeDate ? '?' + new URLSearchParams({ trade_date: tradeDate }) : ''), { signal }),
     search: (query: string, signal?: AbortSignal) =>

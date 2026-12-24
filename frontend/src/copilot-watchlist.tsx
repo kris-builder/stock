@@ -45,7 +45,15 @@ export function FinancialBreakdown({ data }: { data: Breakdown }) {
   </div>;
 }
 
-function SymbolDetail({ api, symbol, name }: { api: CopilotApi; symbol: string; name: string }) {
+type Shortcut = Pick<SymbolListing, 'symbol' | 'name' | 'asset_type'>;
+type OpenStock = (item: Shortcut) => void;
+function ResearchButton({ item, open }: { item: Shortcut; open: OpenStock }) {
+  return item.asset_type === 'stock'
+    ? <button className="cp-button" onClick={() => open(item)}>深度研究</button>
+    : <button className="cp-button" disabled>首版仅支持 A 股个股研究</button>;
+}
+
+function SymbolDetail({ api, symbol, name, shortcut }: { api: CopilotApi; shortcut: React.ReactNode; symbol: string; name: string }) {
   const [showReport, setShowReport] = useState(false);
   const [barRetry, setBarRetry] = useState(0);
   const [reportRetry, setReportRetry] = useState(0);
@@ -56,6 +64,7 @@ function SymbolDetail({ api, symbol, name }: { api: CopilotApi; symbol: string; 
   return <section className="cp-paper cp-detail" aria-label={name + '详情'}>
     <header className="cp-section-head">
       <div><h2>{name} <span className="cp-meta">{symbol}</span></h2><p className="cp-meta">前复权日 K · 近 120 日</p></div>
+      {shortcut}
       <button className="cp-button" aria-expanded={showReport} aria-controls="financial-breakdown"
         onClick={() => setShowReport((visible) => !visible)}>{showReport ? '收起财报拆解' : '财报白话拆解'}</button>
     </header>
@@ -82,7 +91,7 @@ function SymbolDetail({ api, symbol, name }: { api: CopilotApi; symbol: string; 
   </section>;
 }
 
-export function WatchlistPage({ api, onChanged }: { api: CopilotApi; onChanged: () => void }) {
+export function WatchlistPage({ api, onChanged, openStock }: { openStock: OpenStock; api: CopilotApi; onChanged: () => void }) {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
   const [list, setList] = useState<WatchlistResponse>();
@@ -207,11 +216,12 @@ export function WatchlistPage({ api, onChanged }: { api: CopilotApi; onChanged: 
             item.is_anomaly ? <span className="cp-badge cp-anomaly">盘后异动</span> : '—',
             <div><span className="cp-badge" data-cache={item.cache_status}>{cacheLabels[item.cache_status]}</span>
               {item.trade_date && <p className="cp-meta"><MarketTime value={item.trade_date} /></p>}</div>,
+            <div className="cp-actions"><ResearchButton item={item} open={openStock} />
             <button className="cp-button" aria-label={'移除' + item.name} disabled={changing || loadingList}
-              onClick={() => remove(item.symbol)}>移除</button>,
+              onClick={() => remove(item.symbol)}>移除</button></div>,
           ],
         }))} />}
     </section>
-    {current && <SymbolDetail key={current.symbol} api={api} symbol={current.symbol} name={current.name} />}
+    {current && <SymbolDetail key={current.symbol} api={api} symbol={current.symbol} name={current.name} shortcut={<ResearchButton item={current} open={openStock} />} />}
   </div>;
 }
