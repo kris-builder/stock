@@ -75,3 +75,4 @@
 | `python -m backend.copilot.research_eval --dataset backend/copilot/evals/golden_05b.json` | 0，40/40（依据率 11/11、引用可定位 11/11、召回 11/11、误拒 0/11、failures=0） | `logs/05b-fix-eval.log` |
 | `ruff check backend/copilot backend/tests/test_copilot_p5_ticket05b.py scripts/smoke_p5_05b.py` | 0，All checks passed | `logs/05b-fix-lint.log` |
 | `node scripts/sync-doc-toc.mjs` | 0，`docs/ORCHESTRATOR.md` 保持未修改 | `logs/05b-fix-docs.log` |
+| `python -m pytest -q backend/tests/test_copilot_p5_ticket02.py backend/tests/test_copilot_p5_ticket05b.py` + `ruff check` | 0，65 passed（52.19s）+ All checks passed；修复 `public_facts()` 遇到非 dict `items`/`citations` 报错（全量 365 项后端测试覆盖闭合） | `logs/05b-t02-fix.log`、`logs/05b-t02-lint.log` |

@@ -564,3 +564,27 @@ def test_review_brief_placeholder():
     }
     result = list(public_facts("get_watchlist_brief", {"items": [row], "trade_date": "2025-04-17"}))
     assert all("法定信息披露" not in f for f, _ in result)
+
+
+def test_review_public_facts_malformed_shapes():
+    from backend.copilot.evidence import public_facts
+
+    assert list(public_facts("get_market_news", "not-a-dict")) == []
+    assert list(public_facts("get_market_news", {"items": "not-a-list"})) == []
+    assert list(public_facts("get_market_news", {"items": ["str-item", {}]})) == []
+    assert list(public_facts("search_announcements", {"symbol": "300750.SZ", "items": ["raw", {}]})) == []
+    assert (
+        list(
+            public_facts(
+                "get_watchlist_brief",
+                {
+                    "items": [
+                        "raw",
+                        {"symbol": "300750.SZ", "citations": "not-a-list"},
+                        {"symbol": "300750.SZ", "citations": ["not-a-dict"]},
+                    ]
+                },
+            )
+        )
+        == []
+    )

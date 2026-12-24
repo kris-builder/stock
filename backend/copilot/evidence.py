@@ -66,30 +66,42 @@ def period_matches(question, period):
 def public_facts(tool, data):
     from .research_sources import stamp, visible
 
-    if data.get("status", "OK") != "OK":
+    if not isinstance(data, dict) or data.get("status", "OK") != "OK":
         return
-    for item in data.get("items", [])[:3]:
+    items = data.get("items")
+    if not isinstance(items, list):
+        return
+    for item in items[:3]:
+        if not isinstance(item, dict):
+            continue
         symbol = item.get("symbol") or data.get("symbol")
         if item.get("content_kind") in ("directory_placeholder", "legacy_unverified", "snippet_only"):
             continue
         if tool == "get_watchlist_brief":
-            if not symbol or "巨潮资讯网法定信息披露" in item.get("attribution", ""):
+            attribution = item.get("attribution") or ""
+            if not symbol or not isinstance(attribution, str) or "巨潮资讯网法定信息披露" in attribution:
                 continue
-            tags = "、".join(item.get("anomaly_tags") or [])
-            fact = f"自选异动 {symbol}（{item['name']}）[{tags}]：涨跌幅 {item.get('pct_chg') or '--'}%，{item.get('attribution', '')}"
+            tags = "、".join(str(t) for t in (item.get("anomaly_tags") or []) if t)
+            name = item.get("name") or symbol
+            fact = f"自选异动 {symbol}（{name}）[{tags}]：涨跌幅 {item.get('pct_chg') or '--'}%，{attribution}"
             refs = item.get("citations") or []
+            if not isinstance(refs, list):
+                continue
         else:
+            title = item.get("title") or ""
             if tool == "search_announcements":
                 text = item.get("context_excerpt") or item.get("excerpt") or ""
-                if not symbol or "巨潮资讯网法定信息披露" in text:
+                if not symbol or not isinstance(text, str) or "巨潮资讯网法定信息披露" in text:
                     continue
-                fact = f"{item['source_name']}《{item['title']}》 {' '.join(text.split())[:120]}"
+                source_name = item.get("source_name") or ""
+                fact = f"{source_name}《{title}》 {' '.join(text.split())[:120]}"
             else:
-                fact = f"财经快讯《{item['title']}》：{item.get('summary', '')[:100]}"
+                summary = item.get("summary") or ""
+                fact = f"财经快讯《{title}》：{summary[:100] if isinstance(summary, str) else ''}"
             refs = [item]
         valid = []
         for ref in refs:
-            if not all(ref.get(k) for k in ("title", "source_url", "published_at")):
+            if not isinstance(ref, dict) or not all(ref.get(k) for k in ("title", "source_url", "published_at")):
                 continue
             try:
                 published = stamp(ref.get("published_instant") or ref["published_at"])
