@@ -12,7 +12,12 @@ from pydantic import Field
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
-from .guardrails import HISTORY_TOOLS, PERSONAL_TOOLS, _validate_tool_args, truncate_middle_utf8
+from .guardrails import (
+    HISTORY_TOOLS,
+    PERSONAL_TOOLS,
+    _validate_tool_args,
+    truncate_middle_utf8,
+)
 from .market import SHANGHAI, market_listing, quote
 
 if TYPE_CHECKING:
@@ -92,8 +97,8 @@ class CopilotToolbox:
             profile = self.service.etf_profile.read(canon, year=year)
             if profile.get("status") == "OK":
                 return profile
-        result, latest = self.service.financials.read(canon, periods)
-        if latest and all(latest.get(k) for k in ("source_title", "source_name", "source_url", "published_at")):
+        result,latest=self.service.financials.read(canon,periods,verify=True)
+        if latest and result.get("verified_metric") and latest.get("source_name"):
             result["citation"] = {
                 "title": latest["source_title"], "source_name": latest["source_name"],
                 "source_url": latest["source_url"],

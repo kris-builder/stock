@@ -2,6 +2,7 @@
 """Run AKShare outside the server process so stalled network calls can be terminated."""
 
 import json
+import logging
 import sys
 from contextlib import redirect_stdout
 
@@ -80,6 +81,7 @@ def etf_profile(akshare, code, exchange, year=None):
                 holdings = rows
                 break
         except Exception:
+            logging.getLogger(__name__).exception("provider unavailable")
             continue
 
     industries = []
@@ -97,6 +99,7 @@ def etf_profile(akshare, code, exchange, year=None):
                 industries = valid_rows
                 break
         except Exception:
+            logging.getLogger(__name__).exception("provider unavailable")
             continue
 
     dividends = []
@@ -104,6 +107,7 @@ def etf_profile(akshare, code, exchange, year=None):
         div_frame = akshare.fund_etf_dividend_sina(symbol=exchange.lower() + code)
         dividends = div_frame.to_dict("records") if div_frame is not None and len(div_frame) else []
     except Exception:
+        logging.getLogger(__name__).exception("dividend provider failed")
         dividends = []
 
     return {"holdings": holdings, "industries": industries, "dividends": dividends}
@@ -119,9 +123,7 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
     def _in_range(day):
         if start_date and day and day < start_date:
             return False
-        if end_date and day and day > end_date:
-            return False
-        return True
+        return not (end_date and day and day > end_date)
 
     items = []
     if asset_type == "etf":
@@ -134,7 +136,7 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
                 for row in rows[:limit]:
                     items.append({"kind": "fund_announcement", "row": row})
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("provider unavailable")
     else:
         today = date.today()
         if start_date and end_date:
@@ -147,6 +149,10 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
         else:
             start_str, end_str = (today - timedelta(days=365)).strftime("%Y%m%d"), today.strftime("%Y%m%d")
         try:
+            from .disclosures import cninfo
+            items.extend(cninfo(code,start_str,end_str,limit))
+        except Exception:
+            logging.getLogger(__name__).exception("provider unavailable")
             df = akshare.stock_zh_a_disclosure_report_cninfo(
                 symbol=code, market="沪深京", start_date=start_str, end_date=end_str,
             )
@@ -155,8 +161,6 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
                 rows.sort(key=lambda r: _day_str(r.get("公告时间")), reverse=True)
                 for row in rows[:limit]:
                     items.append({"kind": "cninfo_disclosure", "row": row})
-        except Exception:
-            pass
 
     news_cap = max(0, int(news_limit))
     if news_cap > 0:
@@ -169,7 +173,7 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
                 for row in rows[:news_cap]:
                     items.append({"kind": "eastmoney_news", "row": row})
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("provider unavailable")
     return items
 
 
@@ -185,7 +189,7 @@ def market_news(akshare, limit=25, query=None):
         return {"source": "eastmoney_news_search", "query": cleaned_query, "rows": rows[:limit]}
 
     try:
-        fn = getattr(akshare, "stock_news_global_cls", None) or getattr(akshare, "stock_info_global_cls")
+        fn = getattr(akshare, "stock_news_global_cls", None) or akshare.stock_info_global_cls
         df = fn(symbol="全部")
         if df is not None and len(df):
             rows = df.to_dict("records")
@@ -195,9 +199,9 @@ def market_news(akshare, limit=25, query=None):
             )
             return {"source": "cailianpress_wire", "rows": rows[:limit]}
     except Exception:
-        pass
+        logging.getLogger(__name__).exception("provider unavailable")
 
-    fn_em = getattr(akshare, "stock_news_global_em", None) or getattr(akshare, "stock_info_global_em")
+    fn_em = getattr(akshare, "stock_news_global_em", None) or akshare.stock_info_global_em
     df_em = fn_em()
     rows = df_em.to_dict("records") if df_em is not None and len(df_em) else []
     rows.sort(key=lambda r: str(r.get("发布时间") or ""), reverse=True)

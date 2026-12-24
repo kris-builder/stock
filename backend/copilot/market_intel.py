@@ -16,7 +16,7 @@ from redis.exceptions import LockNotOwnedError
 
 from .catalog import SymbolCatalog, infer_asset_type
 from .market import SHANGHAI
-from .sources import SourceFailure, akshare_request
+from .sources import akshare_request
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,7 @@ class AnnouncementSyncItem:
     source_name: str
     source_url: str
     content_markdown: str
+    metadata: dict | None = None
 
 
 class EtfProfileSource(Protocol):
@@ -287,7 +288,8 @@ class EtfProfileCache:
                     profile = self.source.fetch(symbol, year=year)
                 else:
                     profile = self.source.fetch(symbol)
-            except (SourceFailure, Exception) as exc:
+            except Exception as exc:
+                logger.debug("Provider failed",exc_info=True)
                 logger.warning("ETF profile sync failed for %s (%s)", symbol, type(exc).__name__)
                 self.cache_redis.set(retry_key, "1", ex=DEFAULT_RETRY_COOLDOWN_SECONDS)
                 return {
@@ -350,6 +352,8 @@ class AKShareAnnouncementSync:
             field = {"fund_announcement": "公告日期", "cninfo_disclosure": "公告时间",
                      "eastmoney_news": "发布时间"}.get(kind)
             pub = _parse_published_at(row.get(field)) if field else None
+            if kind=="cninfo_disclosure" and row.get("announcementTime"):
+                pub=datetime.fromtimestamp(int(row["announcementTime"])/1000,SHANGHAI)
             if pub is None:
                 continue
             if kind == "fund_announcement":
@@ -385,7 +389,7 @@ class AKShareAnnouncementSync:
                 url = str(row.get("公告链接") or f"https://www.cninfo.com.cn/new/disclosure/stock?stockCode={code}").strip()
                 short_name = str(row.get("简称") or symbol).strip()
                 body = f"# {title}\n\n标的：{short_name}（{symbol}），披露时间：{pub.date().isoformat()}。来源：巨潮资讯网法定信息披露。"
-                items.append(AnnouncementSyncItem(title, pub, "巨潮资讯", url, body))
+                items.append(AnnouncementSyncItem(title, pub, "巨潮资讯", url, body, row if row.get("adjunctUrl") else None))
                 disclosure_count += 1
             elif kind == "eastmoney_news":
                 if news_count >= news_limit:
@@ -401,7 +405,7 @@ class AKShareAnnouncementSync:
                 src = str(row.get("文章来源") or "东方财富资讯").strip()
                 url = str(row.get("新闻链接") or f"https://so.eastmoney.com/news/s?keyword={code}").strip()
                 body = f"# {title}\n\n{content}" if content else f"# {title}\n\n发布时间：{pub.date().isoformat()}。"
-                items.append(AnnouncementSyncItem(title, pub, src, url, body))
+                items.append(AnnouncementSyncItem(title, pub, src, url, body, {"media":True}))
                 news_count += 1
         return items
 
@@ -489,7 +493,8 @@ class MarketNewsCache:
                 else:
                     self.cache_redis.set(retry_key, "1", ex=60)
                 return data
-            except (SourceFailure, Exception) as exc:
+            except Exception as exc:
+                logger.debug("Provider failed",exc_info=True)
                 logger.warning("Market news sync failed for %s (%s)", cache_key, type(exc).__name__)
                 self.cache_redis.set(retry_key, "1", ex=60)
                 return None

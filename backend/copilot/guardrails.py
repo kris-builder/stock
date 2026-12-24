@@ -4,12 +4,14 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Callable
 from threading import Lock
+from typing import Any
 
 from backend.market.models import MarketError
+
 from .catalog import canonical_symbol
 
 logger = logging.getLogger(__name__)
@@ -53,7 +55,7 @@ def parse_tool_arguments(raw: Any) -> dict:
     if isinstance(raw, str):
         raw = json.loads(raw, parse_constant=reject_constant) if raw.strip() else {}
     if not isinstance(raw, dict):
-        raise ValueError("tool arguments must be a JSON object")
+        raise TypeError("tool arguments must be a JSON object")
     # Reject unsupported JSON values even when an injected client handed us a dict.
     json.dumps(raw, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return raw
@@ -139,7 +141,7 @@ def _is_int(value: Any) -> bool:
 
 def _validate_non_empty_str(value: Any, field: str, max_len: int = 120) -> str:
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a string")
+        raise TypeError(f"{field} must be a string")
     if "\x00" in value:
         raise ValueError(f"{field} must not contain NUL bytes")
     cleaned = value.strip()
@@ -158,7 +160,7 @@ def _validate_int_range(value: Any, field: str, default: int, minimum: int, maxi
 
 def _validate_symbol(value: Any) -> str:
     if not isinstance(value, str):
-        raise ValueError("symbol must be a string")
+        raise TypeError("symbol must be a string")
     try:
         return canonical_symbol(value)
     except MarketError as exc:
@@ -169,7 +171,7 @@ def _validate_optional_iso_date(value: Any, field: str) -> str | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be YYYY-MM-DD")
+        raise TypeError(f"{field} must be YYYY-MM-DD")
     cleaned = value.strip()
     try:
         parsed = date.fromisoformat(cleaned)
@@ -190,7 +192,7 @@ def _validate_optional_int_range(value: Any, field: str, minimum: int, maximum: 
 
 def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
-        raise ValueError("tool arguments must be a JSON object")
+        raise TypeError("tool arguments must be a JSON object")
 
     if tool_name == "search_symbol":
         return {
@@ -386,7 +388,7 @@ class ToolCallGuardrail:
             if parse_error is not None:
                 raise ValueError(parse_error)
             validated = _validate_tool_args(tool_name, args if args is not None else {})
-        except ValueError as exc:
+        except (ValueError,TypeError) as exc:
             reason = str(exc)
             return GuardrailDecision(
                 allowed=False,
@@ -419,6 +421,7 @@ class ToolCallGuardrail:
             try:
                 self.policy_hook(tool_name, validated)
             except Exception as exc:
+                logger.debug("Tool policy failed",exc_info=True)
                 if self.fail_closed:
                     reason = f"Policy check failed ({type(exc).__name__}): {exc}"
                     return GuardrailDecision(

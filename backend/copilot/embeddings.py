@@ -6,6 +6,8 @@ from typing import Protocol
 
 import httpx
 
+from .deadline import post_json
+
 logger = logging.getLogger(__name__)
 VECTOR_DIMENSIONS = 1024
 
@@ -52,13 +54,13 @@ class OpenAIEmbeddings:
             for start in range(0, len(texts), 10):
                 # Long tables are stored intact. Bound the input sent to the embedding gateway.
                 batch = [text[:4000] for text in texts[start:start + 10]]
-                response = client.post(
+                data = post_json(client,
                     self.url,
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json={"model": self.model, "dimensions": self.dimensions, "input": batch},
                 )
-                response.raise_for_status()
-                items = sorted(response.json()["data"], key=lambda item: item["index"])
+
+                items = sorted(data["data"], key=lambda item: item["index"])
                 if [item["index"] for item in items] != list(range(len(batch))):
                     raise ValueError("Incomplete embedding response")
                 vectors.extend(item["embedding"] for item in items)

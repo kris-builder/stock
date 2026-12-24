@@ -166,7 +166,7 @@ def test_standalone_profile_replacement(stack):
 
 def test_blank(stack):
     db = stack[1].database
-    assert db.migrate()[-3:] == ["007_goals_and_tasks.sql", MIGRATION, "008_research_reports.sql"]
+    assert db.migrate()[-4:] == ["007_goals_and_tasks.sql", MIGRATION, "008_research_reports.sql", "009_research_sources.sql"]
     assert db.migrate() == []
 
 
@@ -188,7 +188,7 @@ def test_upgrade_and_cli(stack):
                    (%s,2,'update','agent','confirmed','candidate','original','proposal')""", (mid, mid))
         notices = []
         c.add_notice_handler(lambda diag: notices.append(diag.message_primary))
-    assert db.migrate() == [MIGRATION, "008_research_reports.sql"]
+    assert db.migrate() == [MIGRATION, "008_research_reports.sql", "009_research_sources.sql"]
     assert any("1" in n and "memory_recovery" in n for n in notices)
 
     def run(mode):

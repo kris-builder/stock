@@ -11,6 +11,8 @@ from typing import Literal, Protocol
 from backend.market.models import Adjustment, Bar, MarketError
 from backend.market.sources import BaostockSource, number, optional_number
 
+from .deadline import remaining
+
 AssetType = Literal["stock", "etf"]
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ def akshare_request(action: str, timeout: int, **params):
             [sys.executable, "-m", "backend.copilot.akshare_worker"],
             input=json.dumps({"action": action, **params}),
             text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            capture_output=True, timeout=timeout, check=True,
+            capture_output=True, timeout=remaining(timeout), check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as exc:
@@ -106,6 +108,7 @@ def load_bars(
                 return [bars[day] for day in sorted(bars)]
             logger.warning("%s returned missing or older bars for %s", type(provider).__name__, symbol)
         except Exception as exc:
+            logger.debug("Provider failed",exc_info=True)
             limited |= isinstance(exc, SourceFailure) and exc.limited
             logger.warning("%s could not load bars for %s (%s)", type(provider).__name__, symbol, exc)
     if limited:

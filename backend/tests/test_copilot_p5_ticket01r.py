@@ -121,7 +121,7 @@ def test_epoch_gate_and_history(stack, monkeypatch, hours, minimum, maximum, act
         assert isinstance(handoff["summary"], str) and handoff["summary"]
         assert len(handoff["summary"]) <= 600
         assert handoff["recent_exchanges"][0]["content"].startswith("initial")
-        assert handoff["recent_exchanges"][1]["content"].startswith("answer")
+        assert handoff["recent_exchanges"][1]["content"].startswith("暂未查到")
         assert handoff["related_refs"] == []
         assert len(json.dumps(handoff["recent_exchanges"], ensure_ascii=False, separators=(",", ":"))) <= 100
         assert set(handoff.keys()) == {
@@ -253,7 +253,7 @@ def test_runtime_migration_from_004(stack):
             if migration.name.startswith(("001_", "002_", "003_", "004_")):
                 conn.execute(migration.read_text(encoding="utf-8"))
                 conn.execute("INSERT INTO copilot_schema_migration (version) VALUES (%s)", (migration.name,))
-    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql"]
+    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql"]
     assert service.database.migrate() == []
     service.chat_store.append("migration", "test", "assistant_final", "closing",
                               payload={"symbol": "515880.SH", "headline": "snapshot"})

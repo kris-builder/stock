@@ -7,6 +7,10 @@ name = "quant-agent-backend"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "pymupdf>=1.25,<3",
+    "pypdf>=5,<8",
+    "beautifulsoup4>=4.12,<5",
+    "lxml>=5,<7",
     "akshare>=1.20.75,<2",
     "baostock>=0.9,<1",
     "croniter==8.0.1",
@@ -36,7 +40,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 backend = ["migrations/*.sql"]
-"backend.copilot" = ["migrations/*.sql", "mandarin_initials.txt"]
+"backend.copilot" = ["migrations/*.sql", "mandarin_initials.txt", "evals/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

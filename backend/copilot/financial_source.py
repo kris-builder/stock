@@ -23,6 +23,7 @@ class FinancialReport:
     source_title: str
     source_url: str
     published_at: datetime | None
+    valuation_date: date | None = None
 
 
 class FinancialSource(Protocol):
@@ -83,6 +84,7 @@ class AKShareFinancials:
                 equity=decimal_or_none(balance.get(period, {}).get("归属于母公司股东权益合计")),
                 operating_cash_flow=decimal_or_none(cashflow.get(period, {}).get("经营活动产生的现金流量净额")),
                 pe_ttm=decimal_or_none(valuation.get("PE(TTM)")),
+                valuation_date=parse_day(valuation.get("数据日期")),
                 pb=decimal_or_none(valuation.get("市净率")),
                 source_name="akshare_financial_abstract",
                 source_title=f"新浪财经 {symbol} {period.isoformat()} 财务报表",

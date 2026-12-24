@@ -12,11 +12,12 @@ from .financials import compute_metric, growth_pct
 from .market import SHANGHAI as SH
 from .market import quote
 
-MARKET, FINANCE, ANN, NEWS = TOOLS = (
+MARKET, FINANCE, ANN, NEWS, WEB = TOOLS = (
     "get_market_snapshot",
     "get_financial_metrics",
     "search_announcements",
     "get_market_news",
+    "public_web_search",
 )
 FOLLOW = "应收账款、存货与回款变化能否解释利润与经营现金流背离"
 
@@ -48,7 +49,15 @@ def divergent(row, prior):
     return bool(a and b and a > b > 0 and cash is not None and cash < 0)
 
 
+def needs_original(q):
+    return bool(re.search("原表|页码|哪一?页|原文|正文|年报|披露细节", q))
+
+
 def topic(q):
+    if needs_original(q) and not re.search("网页|公开搜索|联网", q):
+        return ANN
+    if re.search("网页|公开搜索|联网", q):
+        return WEB
     if re.search("海外|竞争|产能|境外|风险|应收|回款|存货", q):
         return ANN
     if re.search("股价|行情|成交|收盘|日线", q):
@@ -96,7 +105,7 @@ class Meter:
         )
 
 
-def financial(rows, end, historical):
+def financial(rows, end):
     history = {
         x["report_period"]: x
         for x in rows
@@ -105,11 +114,13 @@ def financial(rows, end, historical):
         and visible(x["published_at"], end, x.get("published_precision"))
         and x["source_url"]
         and x["source_title"]
-        and (not historical or x["updated_at"] <= end)
+        and x["updated_at"] <= end
     }
     items = []
     for period, x in sorted(history.items(), reverse=True):
         prior = history.get(period.replace(year=period.year - 1))
+        if not x.get("valuation_date") or x["valuation_date"] > end.date():
+            x = dict(x, pe_ttm=None, pb=None)
         metric = compute_metric(x, history)
         metric["divergent"] = divergent(x, prior)
         growth = growth_pct(x["operating_cash_flow"], prior["operating_cash_flow"]) if prior else None
@@ -117,6 +128,13 @@ def financial(rows, end, historical):
         metric["inputs"] = [
             {
                 "period": str(d),
+                "observed_at": str(y["updated_at"]),
+                "valuation_date": str(y.get("valuation_date") or ""),
+                "values": {
+                    k: str(y[k])
+                    for k in ("revenue", "net_profit", "operating_cash_flow", "operating_cost", "equity")
+                    if y.get(k) is not None
+                },
                 "title": y["source_title"],
                 "url": y["source_url"],
                 "published_at": str(y["published_at"]),
@@ -133,7 +151,7 @@ def financial(rows, end, historical):
                 "metric": metric,
             }
         )
-    return items[:4]
+    return items
 
 
 def collect(engine, t, r, tool, q, phase, *, steps=0):
@@ -145,10 +163,40 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
     listing = s.catalog.get(sym)
 
     def fetch(fn):
-        return engine.call(t, fn, steps=steps, searches=1)
+        nonlocal steps
+        charge, steps = steps, 0
+        return engine.call(t, fn, steps=charge, searches=1)
+
+    if tool == WEB:
+        from .public_web import web_items
+
+        pages = web_items(engine.db, listing, fetch, end)
+        terms = [
+            v for v in ("海外", "产能", "风险", "利润", "现金流", "营收", "年报", "投产", "竞争") if v in q
+        ]
+        return [
+            p
+            for p in pages
+            if all(v in p["excerpt"] + p["title"] for v in terms)
+            and (terms or q in ("公开搜索", "网页", "联网"))
+        ]
+    if tool == ANN and (needs_original(q) or re.search("公告|披露", q)):
+        from .disclosures import original
+
+        return original(engine.db, s, sym, q, end, fetch)
 
     if tool == MARKET:
-        data = fetch(lambda: s.market.bars(listing, 120, "raw"))
+        with engine.db.connect() as c:
+            cached = c.execute(
+                """select trade_date::text,high::text,low::text,close::text,volume from market_bar_cache
+             where symbol=%s and adjust='raw' and trade_date<=%s order by trade_date desc limit 30""",
+                (sym, end.date() - timedelta(days=int(end.time() < time(15)))),
+            ).fetchall()
+        data = (
+            {"adjust": "raw", "bars": cached[::-1]}
+            if cached and end.date() < datetime.now(SH).date()
+            else fetch(lambda: s.market.bars(listing, 120, "raw"))
+        )
         if data["adjust"] != "raw":
             raise ValueError("unverified adjustment")
         bars = [
@@ -170,12 +218,19 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
             }
         ]
     if tool == FINANCE:
-        if r["spec"]["historical"]:
-            with engine.db.connect() as c:
-                rows = s.financials._stored(c, sym)
-        else:
-            rows = fetch(lambda: s.financials._reports(sym))
-        items = financial(rows, end, r["spec"]["historical"])
+        with engine.db.connect() as c:
+            rows = c.execute(
+                """select (jsonb_populate_record(null::financial_metric_snapshot,payload||jsonb_build_object('updated_at',observed_at))).*
+             from financial_metric_revision where symbol=%s and observed_at<=%s and published_at<=%s order by observed_at,revision_seq""",
+                (sym, end, end),
+            ).fetchall()
+        if not rows and (end.date() == datetime.now(SH).date()):
+            # Sync for future cutoffs only. Never backdate the first observation.
+            fetch(lambda: s.financials._reports(sym))
+        items = financial(rows, end)
+        from .evidence import period_matches
+
+        items = [x for x in items if period_matches(q, str(x["report_period"]))]
         fields = {
             "利润": "net_profit",
             "现金流": "operating_cashflow",
@@ -186,14 +241,37 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         }
         required = {k for word, k in fields.items() if word in q}
         if "同比" in q:
+            if not required or required & {"gross_margin_pct", "roe_pct"}:
+                return []
             if "net_profit" in required:
                 required.add("net_profit_yoy_pct")
             if "revenue" in required:
                 required.add("revenue_yoy_pct")
             if "operating_cashflow" in required:
                 required.add("operating_cashflow_yoy_pct")
-        return [item for item in items if all(item["metric"].get(k) is not None for k in required)]
-    query = q + (" 风险 下滑 延期 反证" if phase == "counter_evidence" else "")
+        return [item for item in items if all(item["metric"].get(k) is not None for k in required)][:4]
+    # Never send the original supplement to an embedding or rerank endpoint.
+    public_terms = [
+        word
+        for word in (
+            "海外",
+            "竞争",
+            "产能",
+            "应收",
+            "回款",
+            "存货",
+            "风险",
+            "公告",
+            "增长",
+            "利润",
+            "现金流",
+            "营收",
+        )
+        if word in q
+    ]
+    query = " ".join(public_terms or ["公告"]) + (
+        " 风险 下滑 延期 反证" if phase == "counter_evidence" else ""
+    )
     if tool == NEWS:
         if not s.market_news.source:
             return []
@@ -206,7 +284,7 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
             )
         )["items"]
         items = [
-            dict(x, excerpt=x["summary"])
+            dict(x, excerpt=x["summary"], source_category="media_news", content_kind="media_summary")
             for x in rows
             if listing.name in x["title"] + x["summary"] or sym[:6] in x["title"] + x["summary"]
         ]
@@ -223,13 +301,24 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         )["items"]
         if a.sync_source and not any(related(q, x) for x in items):
             raw = fetch(lambda: a.sync_source.fetch(sym, "stock", 60, end_date=end.date().isoformat()))
-            items.extend(dict(asdict(x), excerpt=x.content_markdown) for x in raw)
+            items.extend(
+                dict(asdict(x), excerpt=x.content_markdown)
+                for x in raw
+                if not (x.metadata or {}).get("media")
+                and not re.search("东财|东方财富|财联社", x.source_name)
+            )
     result = []
     for x in items:
         if (
             not visible(x["published_at"], end, x.get("published_precision"))
             or not x.get("source_url")
             or not x.get("title")
+        ):
+            continue
+        if tool == ANN and x.get("content_kind") in (
+            "legacy_unverified",
+            "media_summary",
+            "directory_placeholder",
         ):
             continue
         x["directory"] = "来源：巨潮资讯网法定信息披露" in x.get("excerpt", "")

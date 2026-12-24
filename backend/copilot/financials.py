@@ -1,13 +1,15 @@
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
 from backend.market.models import MarketError
+
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase
+from .deadline import remaining
 from .financial_source import REPORT_TYPES, FinancialSource
 from .market import quote
 from .sources import SourceFailure
@@ -17,14 +19,14 @@ logger = logging.getLogger(__name__)
 UPSERT = """
     INSERT INTO financial_metric_snapshot (
         symbol, report_period, revenue, net_profit, operating_cost, equity, operating_cash_flow,
-        pe_ttm, pb, source_name, source_title, source_url, published_at
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        pe_ttm, pb, source_name, source_title, source_url, published_at, valuation_date
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (symbol, report_period) DO UPDATE SET
         revenue = EXCLUDED.revenue, net_profit = EXCLUDED.net_profit,
         operating_cost = EXCLUDED.operating_cost, equity = EXCLUDED.equity,
         operating_cash_flow = EXCLUDED.operating_cash_flow, pe_ttm = EXCLUDED.pe_ttm, pb = EXCLUDED.pb,
         roe = NULL, source_name = EXCLUDED.source_name, source_title = EXCLUDED.source_title,
-        source_url = EXCLUDED.source_url, published_at = EXCLUDED.published_at, updated_at = now()
+        source_url = EXCLUDED.source_url, published_at = EXCLUDED.published_at, valuation_date=EXCLUDED.valuation_date, updated_at = now()
 """
 
 
@@ -91,7 +93,7 @@ class Financials:
         self.lock_redis = lock_redis
         self.source = source
 
-    def read(self, symbol: str, periods: int):
+    def read(self, symbol: str, periods: int, *, verify=False):
         listing = self.catalog.get(symbol)
         asset_type = listing.asset_type if listing else infer_asset_type(symbol)
         rows = self._reports(symbol) if asset_type == "stock" else []
@@ -111,6 +113,11 @@ class Financials:
             "metrics": [compute_metric(row, history) for row in rows[:periods]],
             "computed_by": "deterministic_python",
         }
+        if verify and latest:
+            from .research_sources import financial
+            verified=financial(rows,datetime.now(UTC))
+            if verified and verified[0]["report_period"]==latest["report_period"]:
+                response["verified_metric"]=verified[0]["metric"]
         if latest:
             period = latest["report_period"]
             latest = {
@@ -132,13 +139,14 @@ class Financials:
         if self.cache_redis.exists(key):
             return rows
         lock_key = f"lock:sync:financials:{symbol}"
-        lock = self.lock_redis.lock(lock_key, timeout=45, blocking_timeout=35)
+        lock = self.lock_redis.lock(lock_key, timeout=45, blocking_timeout=remaining(35))
         if not lock.acquire():
             if rows:
                 return rows
             raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Financial reports are syncing")
         try:
             with self.database.connect(autocommit=True) as conn:
+                conn.execute("select set_config('statement_timeout',%s,false)",(str(max(1,int(remaining(35)*1000))),))
                 conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_key,))
                 rows = self._stored(conn, symbol)
                 if self._fresh(rows) or self.cache_redis.exists(key):
@@ -159,7 +167,7 @@ class Financials:
                     cursor.executemany(UPSERT, [
                         (symbol, report.report_period.isoformat(), report.revenue, report.net_profit,
                          report.operating_cost, report.equity, report.operating_cash_flow, report.pe_ttm,
-                         report.pb, report.source_name, report.source_title, report.source_url, report.published_at)
+                         report.pb, report.source_name, report.source_title, report.source_url, report.published_at, report.valuation_date)
                         for report in reports
                     ])
                 return self._stored(conn, symbol)
@@ -171,7 +179,7 @@ class Financials:
 
     @staticmethod
     def _fresh(rows) -> bool:
-        return bool(rows and max(row["updated_at"] for row in rows) > datetime.now(timezone.utc) - timedelta(days=1))
+        return bool(rows and max(row["updated_at"] for row in rows) > datetime.now(UTC) - timedelta(days=1))
 
     @staticmethod
     def _stored(conn, symbol: str) -> list[dict]:

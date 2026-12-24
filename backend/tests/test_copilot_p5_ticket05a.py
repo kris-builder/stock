@@ -335,11 +335,12 @@ def test_deny_and_cutoff(stack):
         }
 
     rows = [row(2025, end), row(2024, end + timedelta(days=1))]
-    assert financial(rows, end, True)[0]["metric"]["net_profit_yoy_pct"] is None
-    assert financial(rows, end, False)[0]["metric"]["divergent"]
+    assert financial(rows, end)[0]["metric"]["net_profit_yoy_pct"] is None
+    rows[1]["updated_at"] = end
+    assert financial(rows, end)[0]["metric"]["divergent"]
 
     odd = {**rows[0], "report_period": date(2025, 3, 30)}
-    metrics = financial([odd, *rows], end, False)
+    metrics = financial([odd, *rows], end)
     assert len(metrics) == 2
     assert metrics[0]["metric"]["operating_cashflow_yoy_pct"] == "-0.10"
     assert metrics[1]["metric"]["operating_cashflow_yoy_pct"] is None
@@ -372,19 +373,11 @@ def test_derived(stack, monkeypatch):
 
     def retrieve(e, t, r, tool, q, phase, *, steps):
         if tool == FINANCE:
-            return [
-                {
-                    "title": "test",
-                    "source_url": "url",
-                    "published_at": r["as_of"] - timedelta(days=1),
-                    "metric": {
-                        "report_period": "2025",
-                        "net_profit": "2",
-                        "operating_cashflow": "3",
-                        "divergent": True,
-                    },
-                }
-            ]
+            ts=r["as_of"]-timedelta(days=1)
+            return financial([{"report_period":date(year,3,31),"published_at":ts,"updated_at":ts,
+                "source_url":"url","source_title":"test","net_profit":Decimal(profit),"operating_cash_flow":Decimal(cash),
+                "revenue":None,"equity":None,"operating_cost":None,"pe_ttm":None,"pb":None}
+                for year,profit,cash in [(2024,1,4),(2025,2,3)]],r["as_of"])
         return raw(e, t, r, tool, q, phase, steps=steps)
 
     monkeypatch.setattr(graph, "collect", retrieve)

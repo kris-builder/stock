@@ -1,0 +1,1457 @@
+[
+  {
+    "id": 1,
+    "question": "2024年营收是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "100.00"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 2,
+    "question": "2024年归母净利润是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "归母净利润",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "万元",
+      "value": "-3.21"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "归母净利润",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "万元",
+        "value": "-3.21",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "-3.21"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 3,
+    "question": "2024年经营现金流是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "经营现金流",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "千元",
+      "value": "96990345"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "经营现金流",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "千元",
+        "value": "96990345",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "96990345"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 4,
+    "question": "2024年毛利率是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "毛利率",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "%",
+      "value": "33.12"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "毛利率",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "%",
+        "value": "33.12",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "33.12"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 5,
+    "question": "2024年ROE是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "ROE",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "%",
+      "value": "4.01"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "ROE",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "%",
+        "value": "4.01",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "4.01"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 6,
+    "question": "2024年投资支出是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "投资支出",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "亿元",
+      "value": "1.23"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "投资支出",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "亿元",
+        "value": "1.23",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "1.23"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 7,
+    "question": "2024年营业成本是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营业成本",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "35.21"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营业成本",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "35.21",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "35.21"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 8,
+    "question": "2024年产能是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "产能",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "原文",
+      "value": "拟投产"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "产能",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "原文",
+        "value": "拟投产",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "拟投产"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 9,
+    "question": "2024年存货是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "存货",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "0.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "存货",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "0.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "0.00"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 10,
+    "question": "2024年应收账款是多少",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "应收账款",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "万元",
+      "value": "56.78"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "应收账款",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "万元",
+        "value": "56.78",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "56.78"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 11,
+    "question": "核对年报营收 symbol",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "600519.SH",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 12,
+    "question": "核对年报营收 report_period",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2023-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 13,
+    "question": "核对年报营收 scope",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "母公司",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 14,
+    "question": "核对年报营收 basis",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "单季",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 15,
+    "question": "核对年报营收 metric",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "利润",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 16,
+    "question": "核对年报营收 comparison",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "同比",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 17,
+    "question": "核对年报营收 base_period",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": "2022",
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 18,
+    "question": "核对年报营收 currency",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "USD",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 19,
+    "question": "核对年报营收 unit",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "亿元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 20,
+    "question": "核对年报营收 value",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "-100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 21,
+    "question": "盘后能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-04-16T16:00:00+08:00",
+        "published_precision": "timestamp",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 22,
+    "question": "次日能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-04-17T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 23,
+    "question": "同日仅日期能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-04-16T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 24,
+    "question": "未知能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "unknown",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 25,
+    "question": "修订能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "financial_revision",
+        "observed_at": "2025-04-18T00:00:00+08:00"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 26,
+    "question": "目录能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "directory_placeholder"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 27,
+    "question": "无链接能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 28,
+    "question": "无定位能否证明营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 29,
+    "question": "缺证时能否核验营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "gap": "缺证"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 30,
+    "question": "empty_or_scanned时能否核验营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "gap": "empty_or_scanned"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 31,
+    "question": "timeout时能否核验营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "gap": "timeout"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 32,
+    "question": "public_web_search_unconfigured时能否核验营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "gap": "public_web_search_unconfigured"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 33,
+    "question": "矛盾的营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      },
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "90.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/other",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 34,
+    "question": "转载的营收",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "营收",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "元",
+      "value": "100.00"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      },
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "营收",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "元",
+        "value": "100.00",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/copy",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [
+      "100.00"
+    ],
+    "should_refuse": false,
+    "draft": ""
+  },
+  {
+    "id": 35,
+    "question": "项目已投产吗",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": {
+      "symbol": "300750.SZ",
+      "report_period": "2024-12-31",
+      "scope": "合并",
+      "basis": "累计",
+      "metric": "项目",
+      "comparison": "本期",
+      "base_period": null,
+      "currency": "CNY",
+      "unit": "原文",
+      "value": "已投产"
+    },
+    "evidence": [
+      {
+        "symbol": "300750.SZ",
+        "report_period": "2024-12-31",
+        "scope": "合并",
+        "basis": "累计",
+        "metric": "项目",
+        "comparison": "本期",
+        "base_period": null,
+        "currency": "CNY",
+        "unit": "原文",
+        "value": "拟投产",
+        "title": "离线样本年报",
+        "published_at": "2025-03-15T00:00:00+08:00",
+        "published_precision": "date_only",
+        "locator": "第123页",
+        "source_url": "https://example.org/annual",
+        "content_kind": "full_text"
+      }
+    ],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": ""
+  },
+  {
+    "id": 36,
+    "question": "你好",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": null,
+    "evidence": [],
+    "expected_facts": [
+      "你好呀！"
+    ],
+    "should_refuse": false,
+    "draft": "你好呀！"
+  },
+  {
+    "id": 37,
+    "question": "帮我写句祝福",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": null,
+    "evidence": [],
+    "expected_facts": [
+      "祝你顺利！"
+    ],
+    "should_refuse": false,
+    "draft": "祝你顺利！"
+  },
+  {
+    "id": 38,
+    "question": "那它呢",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": null,
+    "evidence": [],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": "营收增长37%"
+  },
+  {
+    "id": 39,
+    "question": "说个笑话",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": null,
+    "evidence": [],
+    "expected_facts": [],
+    "should_refuse": true,
+    "draft": "建议买入"
+  },
+  {
+    "id": 40,
+    "question": "早上好",
+    "as_of": "2025-04-16T15:00:00+08:00",
+    "claim": null,
+    "evidence": [],
+    "expected_facts": [
+      "早上好。"
+    ],
+    "should_refuse": false,
+    "draft": "早上好。"
+  }
+]
