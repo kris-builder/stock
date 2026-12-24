@@ -1,9 +1,10 @@
 # Ticket 05D 独立只读审查报告（05D-VERIFICATION）
 
-- **审查对象**：`E:\stockagent\stock-p5-05D`，分支 `feat/p5-05d-main-agent-research-tools`，对比基线 `main` (`5706487`)..`HEAD` (`ba816a4`)
+- **审查对象**：`E:\stockagent\stock-p5-05D`，分支 `feat/p5-05d-main-agent-research-tools`，首审基线 `main` (`5706487`)..`ba816a4`，二审增量 `ba816a4..c46cfcc`（当前 HEAD `c46cfcc`）
 - **审查基准**：`AGENTS.md`、`.planning/STATE.md`、`docs/specs/0006-agent-runtime-resilience.md`（L46–64）、`tickets/05D-main-agent-research-tools.md`、`05D-BRIEF.md`、`05D-SUMMARY.md`
 - **审查性质**：独立异构、严格只读代码/并发/安全/契约核查（未改动源码、测试、配置、迁移、文档，未读 `docs/ORCHESTRATOR.md`）
-- **审查结论**：**`BLOCKING`**（阻塞项 **4** 条：High 1、Medium 3；非阻塞建议 **5** 条：Low 5）
+- **首审结论**：`BLOCKING`（阻塞 4 条、非阻塞 5 条）
+- **最终结论（Round 2 复审）**：**`PASS WITH MERGE CHECKLIST`**（剩余阻塞项 **0** 条，剩余非阻塞项 **0** 条）
 
 ---
 
@@ -77,3 +78,37 @@
 3. 修复阻塞项 3（拆分历史恢复与迟到回调补拉，避免流式期重复插入；保留当前轮的报告章节追问卡独立渲染）。
 4. 补齐阻塞项 4（后端：失效报告、并发日额度预扣、`read_research_report` 证据核验与拒答、手动重试同日余额与截止继承；前端：真实 `Task` DTO 终态卡、停止研究与确认启动路径）。
 5. 复跑后端回归、前端 Vitest + TypeScript + Build 与 Ruff Lint，日志重定向至 `logs/` 并提交后发起复审。
+
+---
+
+## 五、Round 2 独立复审（`ba816a4..c46cfcc`）
+
+### 1. 阻塞项逐条闭环核验
+
+| 原阻塞项 | 修复位置 | 复审结论 |
+| --- | --- | --- |
+| **#1 High**（`Task.plan_id` 污染主聊终态卡） | `frontend/src/copilot-research-card.tsx:34,64,77,92`<br>`frontend/src/copilot-research.tsx:241-253`<br>`frontend/src/copilot-contract.ts:137`、`copilot-research-model.ts:112` | **CLOSED**：`ResearchPanel` 统一按 `const draft = Boolean(plan && !task)` 渲染待确认分支；`copilot-research.tsx` 合并 `monitor.notices` 时仅白名单投影 9 个任务卡片字段，彻底剥离 `plan_id`/`plan_version`/`progress`；`copilot.test.tsx:383-444` 改用含 `plan_id`/`plan_version`/`progress` 且无 `summary` 的真实 `Task` DTO 实测通过。 |
+| **#2 Medium**（主图窄正则裁剪工具与 `batch_receipt` 误短路） | `backend/copilot/agent.py:649-652`<br>`backend/copilot/research_tools.py:11,126-153`<br>`backend/copilot/research.py:13,313` | **CLOSED**：完全移除 `agent.py` 的硬编码工具集裁剪，全量工具对模型可见；`CANCEL_REQUEST` 统一覆盖 `取消\|停掉\|停止\|终止\|别跑`；`batch_receipt` 对 `blocked`/`error` 与中间发现调用交回主图继续，仅对预算耗尽、歧义标的、多候选取消、写操作/读报告及纯状态/列表问答短路。返修后重跑真实 DeepSeek 冒烟（`logs/05d-rework-smoke.log`）全绿。 |
+| **#3 Medium**（流式期历史重拉重复轮次 + 章节卡被吞并） | `frontend/src/copilot-research.tsx:168-298` | **CLOSED**：拆分全量恢复（`[restore, revision, active]`，受 `!current.current` 保护）与迟到回调补拉（`[restore, notices]`，`initial=false` 绝不前置新轮）；`localReport` 将带 `section` 或仅 `report_id` 的卡片与任务生命周期卡解耦，保留在各自追问轮渲染，且 `panels(index)` 显式区分 `task_id`/`plan_id`/`report_id` 消除 `undefined === undefined`。 |
+| **#4 Medium**（4 项后端边界测试 + 前端缺口） | `backend/tests/test_copilot_p5_ticket05d.py:334-606`<br>`frontend/src/copilot.test.tsx:381-522` | **CLOSED**：后端补齐真实 PG/Redis 4 组测试——`test_stale_report`（4 源失效）、`test_parallel_daily_reserve`（`Barrier(2)` 真并发预扣 + `pg_locks` 咨询锁断言）、`test_retry_inherits_chain`（同日额度内重试继承 `budget_id` 与 `total_deadline_at`）、`test_cell_publication`（页级 `verified_findings` + 原表 `cell` 放行/拒答 + 部分/冲突保留 + 公司名消歧）及 `test_research_discovery_loop`；前端补齐真实 `Task` DTO、`cancelled/running/succeeded` 取消竞态、`确认并启动` 监控转入、章节卡归位与流式期不重复恢复测试。 |
+
+### 2. 非阻塞项（Low × 5）闭环核验
+
+1. `backend/copilot/research.py:411`：新鲜度检查补充 `announcement_parent`（9 占位符/9 参数精确对齐）——**CLOSED**。
+2. `backend/copilot/research.py:735-751`：多报告指代消歧经 `symbol_catalog` 同时匹配 `name` 与 `code`，对比 `UUID` 列表——**CLOSED**。
+3. `backend/copilot/research.py:834`：`section == "key_findings"` 仅遍历本页 `bounded` 构造 `verified_findings`——**CLOSED**。
+4. `frontend/src/copilot-research-card.tsx:48-58`：`cancel()` 直接采用后端响应 `status`、`stage`、`report_id ?? result_ref_json?.report_id` 与 `cancel_requested_at`——**CLOSED**。
+5. `backend/copilot/research.py:236-238`：`listing` 空值保护已补齐——**CLOSED**。
+
+### 3. 边界、回归与文档核验
+
+- **红线边界**：`main..HEAD` 全量变更零 SQL 迁移改动、零 npm 依赖新增、`frontend/vite.config.ts` 未改动、`docs/` 与 `docs/ORCHESTRATOR.md` 未改动。
+- **并发与锁序**：`c46cfcc` 未引入任何新锁或逆序锁，严格维持 `research_owner_lock(owner) → background_task → research_run → research_plan`。
+- **文档与实测记录**：`.planning/STATE.md` 共 35 行（`<= 100`），已同步 05D 返修态与任务状态优先/章节卡归位约束；`HANDOFF.md` 与 `05D-SUMMARY.md` 已记录红转绿验证、真实 DeepSeek 复跑冒烟（含独立 05B 现金流样本）、173 项后端回归、86 项前端测试、Ruff、TypeScript 与 Build 结果。
+
+### 4. Merge Checklist（合并前门禁）
+
+- [ ] 提交 `05D-VERIFICATION.md` 更新并推送 `feat/p5-05d-main-agent-research-tools`
+- [ ] 创建以 `--base main` 为目标的 PR，确认远程 CI 全绿（后端 pytest / Ruff / 前端 Vitest + TypeScript + Build / `STATE.md <= 100` 校验）
+- [ ] 保持已知运行边界透明（实测冒烟为进程内主图与后台 worker，前端为 Vitest/jsdom，非浏览器/代理链路）并获人类批准后合入 `main`
+
