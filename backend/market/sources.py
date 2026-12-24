@@ -71,11 +71,12 @@ class BaostockSource:
         # The SDK uses a shared socket without a receive timeout. One child owns
         # the session and can be terminated if the server stops responding.
         try:
+            from backend.copilot.deadline import remaining
             result = subprocess.run(
                 [sys.executable, "-m", "backend.market.baostock_worker"],
                 input=json.dumps({"symbols": symbols, "start": str(start), "end": str(end)}),
                 text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-                capture_output=True, timeout=60, check=True,
+                capture_output=True, timeout=remaining(60), check=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:

@@ -104,6 +104,16 @@ class Research(Budget):
             return
         execute_graph(self, t)
 
+    def attachment(self, owner, report_id, document_id):
+        with self.db.connect() as c:
+            report=owned(c,"research_report",owner,report_id)
+            if not any(ref.get("document_id")==document_id and ref.get("cell")
+                       for ref in report["content"]["evidence_refs"]):
+                missing()
+            doc=c.execute("""select raw_bytes from announcement_document
+                where id=%s and parse_status='parsed'""",(uid(document_id),)).fetchone()
+            return bytes(doc["raw_bytes"]) if doc else missing()
+
     def write(self, owner, action, id, data, key):
         # Resolve outside the transaction. Planning is local and never sends a model request.
         fingerprint = digest([action, id, data])
@@ -127,7 +137,7 @@ class Research(Budget):
                     base = owned(c, "research_report", owner, parent, for_update=True)
                 if data.get("symbol", base["symbol"]) != base["symbol"]:
                     invalid()
-                data = {**data, "symbol": base["symbol"], "parent_report_id": parent}
+                data = {"as_of": base["as_of"].isoformat(), **data, "symbol": base["symbol"], "parent_report_id": parent}
             q = texts([data.get("symbol")])[0]
             items = self.service.catalog.search(q, 30)["items"]
             if len(items) > 1:
@@ -162,7 +172,6 @@ class Research(Budget):
             if not cut.tzinfo or cut > now(c):
                 invalid()
             spec = specification(data)
-            spec["historical"] = "as_of" in data
             p = c.execute(
                 """insert into research_plan(owner_id,symbol,as_of,parent_report_id,spec)
     values(%s,%s,%s,%s,%s) returning *""",

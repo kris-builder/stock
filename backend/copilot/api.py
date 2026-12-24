@@ -1,12 +1,19 @@
 
 import logging
+from datetime import date
 from typing import Annotated, Literal
 
 import anyio
 import psycopg
-from datetime import date
-from fastapi import Response
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -15,6 +22,7 @@ from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstra
 from redis.exceptions import RedisError
 
 from backend.market.models import Adjustment, MarketError
+
 from .catalog import canonical_symbol
 from .market import DEFAULT_DAYS, market_listing
 from .service import CopilotService
@@ -183,6 +191,12 @@ def create_copilot_router() -> APIRouter:
     @router.get("/research/reports/{id}")
     def research_reports_detail(id: str, service: Service, owner: Owner, section: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
         return service.research.read(owner, "reports", id, section, page, page_size)
+
+    @router.get("/research/reports/{id}/documents/{document_id}")
+    def research_attachment(id: str, document_id: str, service: Service, owner: Owner):
+        return Response(service.research.attachment(owner,id,document_id),media_type="application/pdf",
+                        headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff",
+                                 "Content-Disposition":'attachment; filename="disclosure.pdf"'})
 
     @router.post("/research/plans", status_code=201)
     def research_create(service: Service, owner: Owner, payload: dict | None = None,

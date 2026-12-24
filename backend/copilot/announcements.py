@@ -11,6 +11,7 @@ from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
 from backend.market.models import MarketError
+
 from .announcement_chunks import chunk_markdown, split_parent_child
 from .catalog import SymbolCatalog
 from .db import CopilotDatabase
@@ -36,8 +37,11 @@ WITH query AS (
         ) THEN 1 ELSE 0 END AS relevance, a.published_at
     FROM announcement_chunk a CROSS JOIN query
     WHERE a.symbol = %(symbol)s
+      AND visible_document(a.document_id,%(until)s::timestamptz)
       AND (%(since)s::timestamptz IS NULL OR a.published_at >= %(since)s)
       AND (%(until)s::timestamptz IS NULL OR a.published_at < %(until)s)
+      AND (%(exclude_instant)s::timestamptz IS NULL OR (a.published_precision <> 'unknown'
+       AND (a.published_precision <> 'date_only' OR a.published_at < %(exclude_instant)s)))
       AND a.published_at IS DISTINCT FROM %(exclude_instant)s::timestamptz
       AND (cardinality(%(titles)s::text[]) = 0 OR EXISTS (
           SELECT 1 FROM unnest(%(titles)s::text[]) AS term WHERE strpos(a.title, term) > 0
@@ -52,8 +56,11 @@ WITH query AS (
     SELECT a.id, a.embedding <=> %(vector)s::vector AS distance, a.published_at
     FROM announcement_chunk a
     WHERE a.symbol = %(symbol)s AND a.embedding IS NOT NULL AND %(vector)s::vector IS NOT NULL
+      AND visible_document(a.document_id,%(until)s::timestamptz)
       AND (%(since)s::timestamptz IS NULL OR a.published_at >= %(since)s)
       AND (%(until)s::timestamptz IS NULL OR a.published_at < %(until)s)
+      AND (%(exclude_instant)s::timestamptz IS NULL OR (a.published_precision <> 'unknown'
+       AND (a.published_precision <> 'date_only' OR a.published_at < %(exclude_instant)s)))
       AND a.published_at IS DISTINCT FROM %(exclude_instant)s::timestamptz
       AND (cardinality(%(titles)s::text[]) = 0 OR EXISTS (
           SELECT 1 FROM unnest(%(titles)s::text[]) AS term WHERE strpos(a.title, term) > 0
@@ -139,6 +146,7 @@ class Announcements:
                     symbol, asset_type, limit, start_date=start_str, end_date=end_str,
                 )
             except Exception as exc:
+                logger.debug("Provider failed",exc_info=True)
                 logger.warning("Announcement auto-sync failed for %s (%s)", symbol, type(exc).__name__)
                 self.cache_redis.set(sync_key, "retry", ex=120)
                 return
@@ -180,6 +188,9 @@ class Announcements:
         vec_offset = 0
         with self.database.connect() as conn:
             for item, parent_groups, embed_inputs in prepared:
+                if item.source_name=="巨潮资讯":
+                    from .disclosures import record
+                    record(conn,symbol,item)
                 doc_vectors = all_vectors[vec_offset : vec_offset + len(embed_inputs)]
                 vec_offset += len(embed_inputs)
                 document = (symbol, item.title, item.source_url, item.published_at)
@@ -190,17 +201,17 @@ class Announcements:
                     saved_vectors = {
                         row["content_markdown"]: row["vector"] for row in conn.execute("""
                             SELECT content_markdown, embedding::text AS vector FROM announcement_chunk
-                            WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                            WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
                               AND embedding IS NOT NULL
                         """, document)
                     }
                 conn.execute("""
                     DELETE FROM announcement_chunk
-                    WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                    WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
                 """, document)
                 conn.execute("""
                     DELETE FROM announcement_parent
-                    WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                    WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
                 """, document)
                 child_rows = []
                 vec_cursor = 0
@@ -270,17 +281,17 @@ class Announcements:
                 saved_vectors = {
                     row["content_markdown"]: row["vector"] for row in conn.execute("""
                         SELECT content_markdown, embedding::text AS vector FROM announcement_chunk
-                        WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                        WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
                           AND embedding IS NOT NULL
                     """, document)
                 }
             conn.execute("""
                 DELETE FROM announcement_chunk
-                WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
             """, document)
             conn.execute("""
                 DELETE FROM announcement_parent
-                WHERE symbol = %s AND title = %s AND source_url = %s AND published_at = %s
+                WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
             """, document)
 
             child_rows = []
@@ -389,6 +400,8 @@ class Announcements:
             items.append({
                 "chunk_id": str(row["id"]),
                 "chunk_index": row.get("chunk_index"),
+                **{k:row.get(k) for k in ("source_category","content_kind","published_precision","page_number","content_version")},
+                "document_id":str(row["document_id"]) if row.get("document_id") else None,
                 "title": row["title"],
                 "published_at": instant(row["published_at"]),
                 "source_name": row["source_name"],

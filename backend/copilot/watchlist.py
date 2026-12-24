@@ -1,12 +1,13 @@
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
 from backend.market.models import MarketError
+
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase
 from .market import MarketCache, quote
@@ -16,7 +17,7 @@ ACTOR_SCOPE = "personal-copilot:watchlist"
 
 
 def instant(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def serialize_item(row: dict, syncing: bool = False) -> dict:
@@ -28,14 +29,14 @@ def serialize_item(row: dict, syncing: bool = False) -> dict:
     elif trade_date is None:
         status = "empty"
     else:
-        status = "fresh" if expires_at and expires_at > datetime.now(timezone.utc) else "stale"
+        status = "fresh" if expires_at and expires_at > datetime.now(UTC) else "stale"
     return {
         "id": str(row["id"]), "symbol": row["symbol"], "name": row["name"],
         "asset_type": row["asset_type"], "group_name": row["group_name"],
         "latest_close": quote(row.get("close"), price=True), "pct_chg": quote(change),
         "volume": row.get("volume"), "amount": quote(row.get("amount")),
         "trade_date": trade_date.isoformat() if trade_date else None,
-        "is_anomaly": change is not None and abs(change) > Decimal("3"),
+        "is_anomaly": change is not None and abs(change) > Decimal(3),
         "cache_status": status, "created_at": instant(row["created_at"]),
     }
 
@@ -69,7 +70,7 @@ class Watchlist:
             syncing = pipe.execute()
         return {
             "items": [serialize_item(row, bool(active)) for row, active in zip(rows, syncing)],
-            "as_of": instant(datetime.now(timezone.utc)),
+            "as_of": instant(datetime.now(UTC)),
         }
 
     def find(self, symbol: str) -> dict | None:

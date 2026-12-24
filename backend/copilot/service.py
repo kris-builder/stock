@@ -2,31 +2,28 @@
 import json
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, Thread
-from .goals import Goals
-from .tasks import Tasks
-from .runs import RunRegistry
-from typing import Any, Callable
+from typing import Any
 
 from redis import Redis
 
 from backend.agent.llm import LLMProvider
 from backend.market.models import MarketError
+
 from .agent import SYSTEM_PROMPT, ChatLLMProtocol, CopilotAgent, _DeepSeekChatClient
-from .artifacts import build_artifact_store
-from .chat_store import ChatEntryStore
 from .announcements import Announcements
+from .artifacts import build_artifact_store
 from .breakdown import FinancialBreakdown
 from .brief import EodBriefService
+from .catalog import SymbolCatalog
+from .chat_store import ChatEntryStore
+from .db import CopilotDatabase
 from .embeddings import Embeddings, OpenAIEmbeddings
-from .mcp_server import CopilotToolbox
-from .memory_store import MemoryStore
-from .reranker import OpenAICompatibleReranker, Reranker
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
-from .catalog import SymbolCatalog
-from .db import CopilotDatabase
+from .goals import Goals
 from .market import MarketCache
 from .market_intel import (
     AKShareAnnouncementSync,
@@ -38,7 +35,12 @@ from .market_intel import (
     MarketNewsCache,
     MarketNewsSource,
 )
+from .mcp_server import CopilotToolbox
+from .memory_store import MemoryStore
+from .reranker import OpenAICompatibleReranker, Reranker
+from .runs import RunRegistry
 from .sources import AKShareBars, AKShareCatalog, BaostockBars, BarSource, CatalogSource
+from .tasks import Tasks
 from .watchlist import Watchlist
 
 logger = logging.getLogger(__name__)

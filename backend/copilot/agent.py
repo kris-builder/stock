@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import replace
-
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing, nullcontext
 import json
 import logging
 import math
 import operator
 import os
 import re
-import time
 import socket
-from typing import Annotated, Any, Callable, Generator, Iterator, Protocol, TypedDict
+import time
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from typing import Annotated, Any, Protocol, TypedDict
 from uuid import uuid4
 
 import httpx
@@ -22,15 +22,30 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from backend.market.models import MarketError
-from .runs import conversation_for
+
 from .artifacts import preview_output
-from .brief import DISCLAIMER, _format_published_date
+from .brief import DISCLAIMER
 from .catalog import canonical_symbol
-from .chat_store import ChatEntry, ChatEntryStore, ChatTurn, env_int as _env_int, estimate_tokens, input_tokens
-from .guardrails import (HISTORY_TOOLS, PERSONAL_TOOLS, WRITE_TOOLS, ToolCallGuardrail, TurnToolBudget,
-                         parse_tool_arguments, recovery_error,
-                         truncate_middle_utf8)
+from .chat_store import (
+    ChatEntry,
+    ChatEntryStore,
+    ChatTurn,
+    estimate_tokens,
+    input_tokens,
+)
+from .chat_store import env_int as _env_int
+from .guardrails import (
+    HISTORY_TOOLS,
+    PERSONAL_TOOLS,
+    WRITE_TOOLS,
+    ToolCallGuardrail,
+    TurnToolBudget,
+    parse_tool_arguments,
+    recovery_error,
+    truncate_middle_utf8,
+)
 from .mcp_server import CopilotToolbox, ToolExecutionContext
+from .runs import conversation_for
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +463,7 @@ class CopilotAgent:
                 if name and (name in message or (len(name) >= 2 and name[-2:] in message)):
                     return item["symbol"]
         except Exception:
+            logger.debug("Provider failed",exc_info=True)
             logger.debug("Watchlist lookup skipped during deterministic symbol resolution")
         return None
 
@@ -500,6 +516,7 @@ class CopilotAgent:
         if tool_name == "get_market_snapshot":
             latest = data.get("latest_bar")
             if latest and data.get("bars_count", 0) > 0:
+                citations.append({"title":data["symbol"]+" 日线","published_at":latest["trade_date"],"source_name":data.get("source") or "行情","source_url":f"/api/copilot/market/bars/{data['symbol']}?days={data['bars_count']}"})
                 evidence.append(
                     f"{data['symbol']}（{data['name']}）截至 {latest['trade_date']} 收盘 {latest['close']}，"
                     f"涨跌幅 {latest.get('pct_chg') or '--'}%，区间高/低 {data.get('period_high')}/{data.get('period_low')}。"
@@ -533,57 +550,25 @@ class CopilotAgent:
             if data.get("status") == "OK" and metrics:
                 if not data.get("citation"):
                     return
-                citations.append(data["citation"])
-                m = metrics[0]
-                evidence.append(
-                    f"{data['symbol']}（{data['name']}）{m['report_period']}（{m['report_type']}）"
-                    f"营收 {m.get('revenue') or '--'}（同比 {m.get('revenue_yoy_pct') or '--'}%），"
-                    f"归母净利润 {m.get('net_profit') or '--'}（同比 {m.get('net_profit_yoy_pct') or '--'}%），"
-                    f"ROE {m.get('roe_pct') or '--'}%，毛利率 {m.get('gross_margin_pct') or '--'}%。"
-                )
-        elif tool_name == "get_market_news":
-            items = data.get("items") or []
-            if data.get("status") == "OK" and items:
-                for item in items[:3]:
-                    evidence.append(f"财经快讯《{item['title']}》：{item.get('summary', '')[:100]}")
-                    cit = {
-                        "title": item["title"],
-                        "published_at": _format_published_date(item["published_at"]) if item.get("published_at") else "",
-                        "source_name": item.get("source_name") or "财联社电报",
-                        "source_url": item.get("source_url") or "https://www.cls.cn/telegraph",
-                    }
-                    if cit not in citations:
-                        citations.append(cit)
-        elif tool_name == "search_announcements":
-            items = data.get("items") or []
-            if data.get("status") == "OK" and items:
-                for item in items[:3]:
-                    excerpt = " ".join((item.get("context_excerpt") or item.get("excerpt") or "").split())[:120]
-                    evidence.append(f"{item['source_name']}《{item['title']}》 {excerpt}".strip())
-                    citation = {
-                        "title": item["title"],
-                        "published_at": _format_published_date(item["published_at"]),
-                        "source_name": item["source_name"],
-                        "source_url": item["source_url"],
-                    }
-                    if citation not in citations:
-                        citations.append(citation)
-        elif tool_name == "get_watchlist_brief":
-            items = data.get("items") or []
-            if items:
-                for item in items[:3]:
-                    tags = "、".join(item.get("anomaly_tags") or [])
-                    evidence.append(
-                        f"自选异动 {item['symbol']}（{item['name']}）[{tags}]："
-                        f"涨跌幅 {item.get('pct_chg') or '--'}%，{item.get('attribution', '')}"
-                    )
-                    for cit in item.get("citations") or []:
-                        if cit not in citations:
-                            citations.append(cit)
-            elif data.get("watchlist_count", 0) > 0:
-                evidence.append(
-                    f"截至 {data.get('trade_date') or '最新交易日'}，自选池共 {data['watchlist_count']} 只标的，暂无触发异动阈值的标的。"
-                )
+                from datetime import datetime
+
+                from .evidence import render_metrics
+                from .market import SHANGHAI
+
+                citation = data["citation"]
+                metric = data.get("verified_metric")
+                if not metric or data.get("as_of") != metric["report_period"]:
+                    return
+                fact = render_metrics(data["symbol"], metric, citation, datetime.now(SHANGHAI))
+                if fact:
+                    citations.append(citation)
+                    evidence.append(f"{data['symbol']}（{data['name']}）{fact}。")
+        elif tool_name in ("get_market_news", "search_announcements", "get_watchlist_brief"):
+            from .evidence import public_facts
+
+            for fact, refs in public_facts(tool_name, data):
+                evidence.append(fact)
+                citations.extend(refs)
         elif tool_name == "search_symbol":
             items = data.get("items") or []
             if items:
@@ -634,6 +619,14 @@ class CopilotAgent:
                         call_messages.append({"role": "user", "content": loop_warning})
                     active_tools = tool_schemas
 
+                # A greeting is the only turn known to be tool-free before the first delta.
+                greeting = not step and not state.get("symbol") and re.fullmatch(
+                    r"(?:你好|您好|早上好|下午好|晚上好|嗨|hello|hi)[！!。？? ]*",state["message"].strip(),re.IGNORECASE
+                )
+                if greeting:
+                    active_tools=[]
+                safe_prefix=""
+                writer=get_stream_writer()
                 for index, message in enumerate(call_messages):
                     if 0 < message.get("_mask_group_seq", 0) <= applied_mask_seq:
                         call_messages[index] = dict(message, content=message["_mask_content"])
@@ -644,7 +637,6 @@ class CopilotAgent:
                 )
                 applied_mask_seq = max(applied_mask_seq, new_mask_seq)
                 estimated = input_tokens(call_messages, active_tools)
-                writer = get_stream_writer()
                 started = time.perf_counter()
                 ttft_ms = None
                 streamed_live = False
@@ -669,7 +661,12 @@ class CopilotAgent:
                                         ttft_ms = int((time.perf_counter() - started) * 1000)
                                     streamed_live = True
                                     partial_chunks.append(text_delta)
-                                    writer({"type": "llm_delta", "delta": text_delta})
+                                    if greeting and not safe_prefix:
+                                        match=re.match(r"^(?:你好|您好|早上好|下午好|晚上好|嗨|Hello|Hi)[呀啊]?[。！!]", "".join(partial_chunks))
+                                        if match:
+                                            safe_prefix=match[0]
+                                            writer({"type":"checked_sentence","delta":safe_prefix})
+
                             elif kind == "partial_usage":
                                 partial_usage = item["usage"]
                             elif kind == "done":
@@ -710,7 +707,7 @@ class CopilotAgent:
                     actual = resp.get("actual_prompt_tokens", (resp.get("usage") or {}).get("prompt_tokens"))
                     if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
                         calibration = min(2.5, max(0.5, actual / max(1, estimated)))
-                    raw_calls = [] if force_wrap_up else (resp.get("tool_calls") or [])
+                    raw_calls = [] if force_wrap_up or greeting else (resp.get("tool_calls") or [])
                     reasoning = resp.get("reasoning_content")
                     if raw_calls and step < self.max_steps:
                         normalized = [_normalize_tool_call(call) for call in raw_calls]
@@ -743,7 +740,7 @@ class CopilotAgent:
                             "finish_reason": resp.get("finish_reason"),
                         }
                         self.chat_store.append(
-                            turn.conversation_id, turn.turn_id, "assistant_tool_call", content, payload=payload,
+                            turn.conversation_id, turn.turn_id, "assistant_tool_call", "", payload=payload,
                         )
                         return {
                             "mode": "llm",
@@ -854,6 +851,7 @@ class CopilotAgent:
                         kwargs["context"] = replace(execution_context, tool_call_id=tool_call_id)
                     res = self.toolbox.execute(tool_name, decision.args, **kwargs)
                 except Exception as exc:
+                    logger.debug("Provider failed",exc_info=True)
                     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
                     end_event = {
                         "event": "tool_end",
@@ -892,7 +890,11 @@ class CopilotAgent:
                     "name": tool_name,
                     "content": getattr(res, "raw_text", None) or res.text,
                 }
-                self._collect_evidence(tool_name, res.data, ev_list, cit_list)
+                requested=_extract_symbol_from_text(state["message"]) or state.get("symbol")
+                if not requested or res.data.get("symbol",requested)==requested:
+                    self._collect_evidence(tool_name, res.data, ev_list, cit_list)
+                    for cit in cit_list:
+                        cit.setdefault("_supports", tuple(ev_list))
                 return idx, msg, ev_list, cit_list, end_event
 
             def emit(result):
@@ -1077,7 +1079,10 @@ class CopilotAgent:
                 raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
             with closing(self._turn_events(message, symbol, session_id, turn, started, usage)) as events:
                 for event, data in events:
-                    control.check()
+                    if event in ("token","card") and control.done.is_set():
+                        finished=True
+                    if not finished:
+                        control.check()
                     if event == "token":
                         control.fragments.append(data["delta"])
                     if event == "card":
@@ -1131,8 +1136,9 @@ class CopilotAgent:
         }
         final_state: dict[str, Any] = dict(initial_state)
         reducer_keys = ("messages", "tool_events", "evidence", "citations")
-        live_streamed = False
         emitted_tool_events_live = False
+        sent=""
+        first_visible_ms = None
 
         # LangGraph physical recursion ceiling acts as the outermost safety fuse.
         recursion_limit = max(25, self.max_steps * 2 + 6)
@@ -1145,14 +1151,14 @@ class CopilotAgent:
                 if not isinstance(payload, dict):
                     continue
                 kind = payload.get("type")
+                if kind=="checked_sentence":
+                    if first_visible_ms is None:
+                        first_visible_ms = int((time.perf_counter()-started)*1000)
+                    sent+=payload["delta"]
+                    yield "token",{"delta":payload["delta"]}
                 if kind == "tool_event":
                     emitted_tool_events_live = True
                     yield payload["event"], payload["data"]
-                elif kind == "llm_delta":
-                    delta = payload.get("delta") or ""
-                    if delta:
-                        live_streamed = True
-                        yield "token", {"delta": delta}
                 continue
 
             if not isinstance(payload, dict):
@@ -1170,12 +1176,45 @@ class CopilotAgent:
                         yield item["event"], item["data"]
 
         evidence = final_state.get("evidence") or []
-        if not live_streamed:
-            chunks = final_state.get("draft_chunks")
-            if not chunks:
-                chunks = _chunk_text(final_state.get("draft_text") or "")
-            for chunk in chunks:
-                yield "token", {"delta": chunk}
+        from .evidence import publish_text
+
+        requested = _extract_symbol_from_text(message) or symbol
+        if not requested:
+            requested = next(
+                (
+                    f.split("（")[0]
+                    for f in evidence
+                    if "（" in f and f.split("（")[1].split("）")[0] in message and re.match(r"^\d{6}\.", f)
+                ),
+                None,
+            )
+        refs = final_state["card"]["citations"]
+        listing = None
+        if requested and any(c.get("_tool") == "get_market_news" and not c.get("_symbol") for c in refs):
+            listing = self.toolbox.service.catalog.get(requested)
+        text, checked = publish_text(
+            message,
+            final_state["draft_text"],
+            evidence,
+            requested,
+            refs,
+            listing.name if listing else None,
+        )
+        if sent and not text.startswith(sent):
+            text = sent + text
+        final_state["draft_text"] = text
+        if checked is not None:
+            evidence = checked
+            final_state["card"].update(
+                facts=checked,
+                headline=checked[0] if checked else text,
+                citations=[
+                    c for c in final_state["card"]["citations"] if set(c.get("_supports", ())) & set(checked)
+                ],
+            )
+        usage["visible_ttft_ms"] = (
+            first_visible_ms if first_visible_ms is not None else int((time.perf_counter() - started) * 1000)
+        )
 
         card = dict(final_state.get("card") or {})
         headline = str(card.get("headline") or "")
@@ -1190,11 +1229,11 @@ class CopilotAgent:
         sanitized_card = {
             "headline": headline or "暂未查到足够公开证据",
             "facts": sanitized_facts,
-            "citations": card.get("citations") or [],
+            "citations": [{k:v for k,v in c.items() if not k.startswith("_")} for c in card.get("citations") or []],
             "follow_ups": card.get("follow_ups") or [],
             "disclaimer": DISCLAIMER,
         }
-        if not usage:
+        if "prompt_tokens" not in usage:
             usage.update({field: 0 for field in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
         payload = {
             "card": sanitized_card, "symbol": symbol or _extract_symbol_from_text(message),
@@ -1208,6 +1247,9 @@ class CopilotAgent:
             turn, ChatEntry("assistant_final", final_state["draft_text"], payload, usage),
         ):
             raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
+        for sentence in re.split(r"(?<=[。！？\n])",text[len(sent):]):
+            if sentence:
+                yield "token", {"delta": sentence}
         yield "card", sanitized_card
         yield "done", {
             "run_id": run_id,

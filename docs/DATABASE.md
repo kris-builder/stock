@@ -6,8 +6,8 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L24
-- 核心表目录：L25–L53
-- Redis 缓存键与并发边界：L54–L61
+- 核心表目录：L25–L56
+- Redis 缓存键与并发边界：L57–L64
 
 ## 通用建表与精度约定
 
@@ -45,6 +45,9 @@
 | `background_task` / `task_event` | 一次、定时、事件任务及进度。领取递增 lease_epoch，心跳不得延长硬截止，任务产物默认保护 30 天 | 非空 (owner_id, idempotency_key) 唯一 | `copilot_agent` |
 | `task_callback_outbox` / `task_callback_receipt` | 终态与投递记录同事务，消费回执和本地效果同事务 | 各自唯一 (task_id, consumer_name) | `copilot_agent` |
 | `chat_run_lease` | UUIDv7 run_id，取消标记与租约。开轮和终结分别同事务写入 chat_entry，迁移遇重复终态中止 | 每用户会话最多一条 running，chat_entry 每 (conversation_id, turn_id) 最多一个终态 | `copilot_agent` |
+| `announcement_directory` / `announcement_document` | 009 目录仅证披露。原件 bytea、哈希、解析器与版本不可改删，父子块按 document_id 绑定物理页、段落与原表，旧占位、基金和媒体分开标记 | UUIDv7，目录内版本唯一，目录、哈希与解析器组合唯一 | `rag_memory` |
+| `financial_metric_revision` | 009 快照写锁内只比较相邻负荷，A→B→A 保留三次观察。历史同时要求披露、观察可见，PE/PB 单查 valuation_date。旧快照不倒推观察时间 | UUIDv7，唯一 (source_name,symbol,report_period,revision_seq)，禁止更新删除 | `copilot_agent` |
+| `public_web_document` | 009 原页请求、跳转终点、来源域、时间精度、摘录、内容哈希和失败信号。摘要不作证据 | UUIDv7 | `copilot_agent` |
 | `research_plan` / `research_plan_version` / `research_receipt` | 008 个人草案、确认快照与请求回执，冻结与任务入队同事务 | 唯一 (plan_id,version) 和 (owner_id,key) | `copilot_agent` |
 | `research_run` / `research_run_step` | 首领总截止、补充和取证进度。先锁任务再锁运行，手动重试沿用预算账户 | 初次启动部分唯一 (plan_id,plan_version)，步骤唯一 (run_id,step_key) | `copilot_agent` |
 | `research_budget_ledger` | 规划和执行分别预扣，未决与未知费用均占额，按 reservation_id 条件结算 | 唯一 reservation_id，索引 (scope_type,scope_id) | `copilot_agent` |
@@ -56,5 +59,5 @@
 - **缓存实例** `redis-cache`（`allkeys-lru`）存放行情 `quote:snap:{symbol}`、证券目录刷新标记及报告缓存。日线缺失或过期时默认先用 BaoStock 获取，失败回退 AKShare。
 - **锁实例** `redis-lock`（`noeviction`）存放 `lock:sync:{symbol}` 等短 TTL 单飞锁。行情同步额外持有 PostgreSQL 会话级 `pg_advisory_lock`，覆盖锁过期或 Redis 重启时的并发窗口。
 - **运行互斥** 使用 `lock:chat:{conversation_id}` 和 worker_id、run_id 组合令牌，按令牌续期和释放。PG 加锁依次为用户记忆、目标、会话、目标行、任务行、聊天租约行。租约与硬截止取先到者，宽限期只推迟回收。外部调用在事务外执行。
-- **每日简报缓存**使用 `brief:eod:v2:{trade_date}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
+- **每日简报缓存**使用 `brief:eod:v3:{trade_date}:{version}:{symbols}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
 - **部署档**以本地生产级 Compose 为主，2C2G 为 Phase 6 可选轻量档。

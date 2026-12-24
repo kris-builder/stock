@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
 from redis import Redis
 
 from backend.market.models import MarketError
+
 from .announcements import Announcements
 from .db import CopilotDatabase
 from .market import SHANGHAI, MarketCache, quote
@@ -39,7 +40,7 @@ def _validate_trade_date(trade_date: str | None) -> str | None:
 
 def _format_published_date(value: datetime | str) -> str:
     if isinstance(value, str):
-        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        value = datetime.fromisoformat(value)
     return value.astimezone(SHANGHAI).date().isoformat()
 
 
@@ -125,11 +126,11 @@ class EodBriefService:
                        title, published_at, source_name, source_url, content_markdown
                 FROM announcement_chunk
                 WHERE symbol = %s AND published_at >= %s AND published_at < %s
-                  AND published_at <> %s
+                  AND visible_document(document_id,%s) AND published_precision!='unknown' AND (published_precision='timestamp' OR published_at<%s) AND published_at <> %s
                 ORDER BY published_at DESC, title, source_url, chunk_index ASC
                 LIMIT 3
                 """,
-                (symbol, since, until, exclude_instant),
+                (symbol, since, until, until, exclude_instant, exclude_instant),
             ).fetchall()
 
     def _attribute_anomaly(self, symbol: str, name: str, bar_date: date) -> tuple[str, list[dict]]:
@@ -163,7 +164,9 @@ class EodBriefService:
         citations = []
         for item in hits:
             citation = {field: item[field] for field in CITATION_FIELDS}
-            citation["published_at"] = _format_published_date(item["published_at"])
+            published = item["published_at"]
+            citation["published_instant"] = published.isoformat() if isinstance(published,datetime) else published
+            citation["published_at"] = _format_published_date(published)
             if citation not in citations:
                 citations.append(citation)
         first = hits[0]
@@ -177,7 +180,7 @@ class EodBriefService:
     def get_brief(self, trade_date: str | None = None) -> dict:
         requested_date = _validate_trade_date(trade_date)
         watchlist_items = self.watchlist.list()["items"]
-        now_iso = instant(datetime.now(timezone.utc))
+        now_iso = instant(datetime.now(UTC))
 
         if not watchlist_items:
             return {
@@ -194,10 +197,17 @@ class EodBriefService:
         target_date = requested_date or self._latest_watchlist_trade_date(symbols)
 
         if target_date is not None:
-            cache_key = f"brief:eod:v2:{target_date}"
+            with self.database.connect() as conn:
+                version=conn.execute("""select md5(coalesce(string_agg(id::text,',' order by id),'')) as key
+                from announcement_chunk where symbol=any(%s) and published_at >= %s and published_at < %s""",
+                 (symbols,datetime.combine(date.fromisoformat(target_date)-timedelta(days=3),time.min,SHANGHAI),
+                 datetime.combine(date.fromisoformat(target_date),time(15),SHANGHAI))).fetchone()["key"]
+            cache_key = f"brief:eod:v3:{target_date}:{version}:{','.join(symbols)}"
             cached = self.cache_redis.get(cache_key)
             if cached:
-                return json.loads(cached)
+                snapshot=json.loads(cached)
+                if snapshot.get("trade_date")==target_date and all(c["published_at"]<=target_date for i in snapshot["items"] for c in i["citations"]):
+                    return snapshot
 
         anomaly_items: list[dict] = []
         if target_date is not None:
@@ -261,7 +271,7 @@ class EodBriefService:
 
         if target_date is not None:
             self.cache_redis.set(
-                f"brief:eod:v2:{target_date}",
+                cache_key,
                 json.dumps(result, ensure_ascii=False),
                 ex=300,
             )

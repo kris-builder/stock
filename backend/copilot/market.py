@@ -1,7 +1,7 @@
 
 import json
 import logging
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from math import ceil
 from zoneinfo import ZoneInfo
@@ -11,8 +11,10 @@ from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
 from backend.market.models import Adjustment, MarketError
+
 from .catalog import infer_asset_type
 from .db import CopilotDatabase
+from .deadline import remaining
 from .sources import BarSource, Listing, load_bars
 
 logger = logging.getLogger(__name__)
@@ -77,7 +79,7 @@ class MarketCache:
         cached = self._current(symbol, days, adjust)
         if cached is None:
             # AKShare and BaoStock subprocesses have a combined 80s bound.
-            lock = self.lock_redis.lock(self.lock_key(symbol), timeout=100, blocking_timeout=85)
+            lock = self.lock_redis.lock(self.lock_key(symbol), timeout=100, blocking_timeout=remaining(85))
             if not lock.acquire():
                 raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Market data sync is busy")
             try:
@@ -100,7 +102,7 @@ class MarketCache:
         # Fence writers if the Redis lease expires or is lost on restart,
         # without keeping a SQL transaction open during the upstream request.
         with self.database.connect(autocommit=True) as session:
-            session.execute("SET statement_timeout = '85s'")
+            session.execute("select set_config('statement_timeout',%s,false)", (str(max(1,int(remaining(85)*1000))),))
             try:
                 session.execute(
                     "SELECT pg_advisory_lock(hashtextextended(%s, 0))", (self.lock_key(listing.symbol),),
@@ -111,7 +113,7 @@ class MarketCache:
             return cached if cached is not None else self._sync(listing, days, adjust)
 
     def _current(self, symbol: str, days: int, adjust: Adjustment):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         raw = self.cache_redis.hget(self.cache_key(symbol), adjust)
         if raw:
             entry = json.loads(raw)
@@ -143,7 +145,7 @@ class MarketCache:
 
     def _remember(self, symbol: str, adjust: Adjustment, state: dict, bars: list[dict]):
         expiry = state["expires_at"].timestamp()
-        ttl = max(1, ceil(expiry - datetime.now(timezone.utc).timestamp()))
+        ttl = max(1, ceil(expiry - datetime.now(UTC).timestamp()))
         entry = {"covered_days": state["covered_days"], "expires_at": expiry, "bars": bars}
         key = self.cache_key(symbol)
         with self.cache_redis.pipeline() as pipe:
@@ -175,7 +177,7 @@ class MarketCache:
             self.cache_redis.set(retry_key, exc.status, ex=20)
             return self._stale_or_error(symbol, days, adjust, exc.status)
 
-        expiry = expires_at(datetime.now(timezone.utc), bars[-1].trade_date)
+        expiry = expires_at(datetime.now(UTC), bars[-1].trade_date)
         with self.database.connect() as conn, conn.cursor() as cur:
             # Replace the cached adjustment atomically. Forward-adjusted
             # historical prices can change when a corporate action occurs.

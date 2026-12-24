@@ -1,7 +1,10 @@
 import re
 from dataclasses import dataclass
 
-from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
+from langchain_text_splitters import (
+    MarkdownHeaderTextSplitter,
+    RecursiveCharacterTextSplitter,
+)
 
 CELL_SEPARATOR = re.compile(r"(?<!\\)\|")
 HEADER_RULE = re.compile(r":?-+:?")
@@ -95,7 +98,7 @@ def _split_tables_and_prose(section_text: str) -> list[tuple[str, bool]]:
                 if end + 1 < len(lines) and starts_table(lines[end], lines[end + 1]):
                     break
                 end += 1
-            table_lines = [row[:-2] if row.endswith("  ") else row for row in lines[index:end]]
+            table_lines = [row.removesuffix("  ") for row in lines[index:end]]
             segments.append(("\n".join(table_lines), True))
             index = end
             continue

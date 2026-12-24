@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta
 import httpx
 
 from backend.agent.llm import LLMProvider, OpenAICompatibleProvider
+
 from .announcements import Announcements
 from .financials import Financials, pct
 from .market import SHANGHAI, quote
@@ -103,7 +104,7 @@ class FinancialBreakdown:
         for item in search["items"]:
             citation = {field: item[field] for field in CITATION_FIELDS}
             citation["published_at"] = datetime.fromisoformat(
-                item["published_at"].replace("Z", "+00:00"),
+                item["published_at"],
             ).astimezone(SHANGHAI).date().isoformat()
             if citation not in citations:
                 citations.append(citation)

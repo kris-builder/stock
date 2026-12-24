@@ -1,15 +1,17 @@
 """Transactional personal memory and incremental conversation consolidation."""
 import hashlib
 import json
+import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 from redis.exceptions import LockNotOwnedError
 
 from backend.market.models import MarketError
+
 from .artifacts import ARTIFACT_ID
 from .chat_store import ChatEntryStore, _clip_text, _json, env_int, estimate_tokens
 from .market import SHANGHAI
@@ -18,7 +20,7 @@ OWNER = "default"
 LOW_RISK = {"communication_style", "format_preference", "workflow_preference"}
 SENSITIVE = re.compile(
     r"password|passport|identity|salary|income|leverage|margin|portfolio|position|risk|"
-    r"银行|身份证|密码|收入|工资|资产|资金|亏损|杠杆|持仓|仓位|风控|风险|账户", re.I,
+    r"银行|身份证|密码|收入|工资|资产|资金|亏损|杠杆|持仓|仓位|风控|风险|账户", re.IGNORECASE,
 )
 KINDS = {"profile", "core", "daily"}
 
@@ -149,7 +151,7 @@ class MemoryStore:
     @staticmethod
     def redact(text, contents):
         for value in sorted(_redaction_phrases(contents), key=lambda value: (-len(value), value)):
-            text = re.sub(re.escape(value), "[forgotten]", text, flags=re.I)
+            text = re.sub(re.escape(value), "[forgotten]", text, flags=re.IGNORECASE)
         return text
 
     def _create(self, conn, owner, actor, data, conversation=None, source=None, statement=None, *, base=None):
@@ -398,7 +400,7 @@ class MemoryStore:
                     omitted += 1
             snapshot = {"profile": profile, "core_items": core, "omitted_core_count": omitted,
                         **freeze(conn, owner_id, conversation), "token_count": estimate_tokens([profile, core]),
-                        "frozen_at": datetime.now(timezone.utc).isoformat()}
+                        "frozen_at": datetime.now(UTC).isoformat()}
             conn.execute("""
                 INSERT INTO epoch_memory_snapshot (conversation_id, epoch_seq, owner_id, snapshot_json)
                 VALUES (%s,%s,%s,%s)
@@ -497,6 +499,7 @@ class MemoryStore:
                 if previous_summary and previous_summary not in summary:
                     summary = self.combine_summary(previous_summary, summary)
             except Exception as exc:
+                logging.getLogger(__name__).debug("Provider failed",exc_info=True)
                 return self._dream_failure(conversation, cursor, cooldown, type(exc).__name__)
             draft = prior
             if epoch_rows_new:
@@ -505,7 +508,7 @@ class MemoryStore:
                          "source_seq_start": prior.get("source_seq_start", epoch_seq + 1),
                          "source_seq_end": end, "summary": summary,
                          "version": prior.get("version", 0) + 1,
-                         "generated_at": datetime.now(timezone.utc).isoformat()}
+                         "generated_at": datetime.now(UTC).isoformat()}
             with self.database.connect() as conn:
                 self.lock(conn)
                 ChatEntryStore._lock(conn, conversation)
@@ -558,7 +561,7 @@ class MemoryStore:
     @staticmethod
     def _dream_output(result, visible):
         if not isinstance(result, dict) or not isinstance(result.get("summary"), str):
-            raise ValueError("Invalid Dreaming summary")
+            raise TypeError("Invalid Dreaming summary")
         candidates = result.get("memories")
         if not isinstance(candidates, list) or len(candidates) > 30:
             raise ValueError("Invalid Dreaming memories")
@@ -569,7 +572,7 @@ class MemoryStore:
                 raise ValueError("Invalid Dreaming memory kind")
             source = candidate.get("source_entry_id")
             if not isinstance(source, str):
-                raise ValueError("Missing Dreaming source")
+                raise TypeError("Missing Dreaming source")
             if source not in sources:
                 continue
             content = _text(candidate.get("content"))

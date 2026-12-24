@@ -1,6 +1,7 @@
 """Cumulative execution allowance. Manual descendants share the initial task account."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import timedelta
 from decimal import Decimal
 from time import monotonic
@@ -8,6 +9,7 @@ from time import monotonic
 from backend.market.models import MarketError
 
 from .chat_store import env_int
+from .deadline import deadline_monotonic, remaining
 from .tasks import cfg, now
 
 PRICING = "research-v1-byte-bound"
@@ -152,16 +154,22 @@ class Budget:
             try:
                 with self.db.connect() as c:
                     self.lock_run(c, t)
-            except Lost as e:
+                    remaining(60)
+            except (Lost, TimeoutError) as e:
                 raise NotSent from e
             return fn()
 
         future = None
         try:
-            future = self.pool.submit(invoke)
             with self.db.connect() as c:
-                timeout = (t["execution_deadline_at"] - now(c)).total_seconds() - 1
-            result = future.result(timeout=max(0, timeout))
+                r = self.lock_run(c, t)
+                timeout = (min(t["execution_deadline_at"], r["total_deadline_at"]) - now(c)).total_seconds()
+            ctx = copy_context()
+            ctx.run(deadline_monotonic.set, monotonic() + timeout)
+            future = self.pool.submit(ctx.run, invoke)
+            result = future.result(timeout=timeout)
+            with self.db.connect() as c:
+                self.lock_run(c, t)
         except NotSent:
             self.settle(rid, "released")
             raise Lost()

@@ -3,20 +3,26 @@ from __future__ import annotations
 import json
 import logging
 import math
-import re
 import os
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
-
-from .guardrails import HISTORY_TOOLS, MEMORY_TOOLS, parse_tool_arguments, recovery_error
 
 from psycopg.types.json import Jsonb
 
 from backend.market.models import MarketError
+
 from .db import CopilotDatabase
+from .guardrails import (
+    HISTORY_TOOLS,
+    MEMORY_TOOLS,
+    parse_tool_arguments,
+    recovery_error,
+)
 from .market import SHANGHAI
 
 logger = logging.getLogger(__name__)
@@ -111,7 +117,7 @@ class ChatEntryStore:
         tool_schemas: Callable[[], list[dict]],
         *,
         memory_store=None,
-        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         self.database = database
         self.system_prompt = system_prompt
@@ -215,7 +221,7 @@ class ChatEntryStore:
             results: dict[str, tuple[dict, int]] = {}
             used_ids: set[str] = set()
 
-            def flush_group():
+            def flush_group(group=group,results=results,used_ids=used_ids):
                 if not group:
                     return
                 assistant, = group
@@ -363,7 +369,8 @@ class ChatEntryStore:
         *, owner_id="default", connection=None,
     ) -> ChatTurn:
         from contextlib import nullcontext
-        from .goals import lock, cursor
+
+        from .goals import cursor, lock
         if connection is None:
             from .runs import conversation_for
             conversation_id = conversation_for(owner_id, conversation_id)
@@ -621,13 +628,13 @@ class ChatEntryStore:
             ).fetchall()
         for row in rows:
             offset = max(0, (row.pop("match_pos") or 0) - 61)
-            for field in ("matched_snippet", "user_utterance", "assistant_view"):
-                if row[field] is not None and forgotten:
-                    row[field] = self.memory_store.redact(row[field], forgotten)
+            for key in ("matched_snippet", "user_utterance", "assistant_view"):
+                if row[key] is not None and forgotten:
+                    row[key] = self.memory_store.redact(row[key], forgotten)
             row["matched_snippet"] = row["matched_snippet"][offset:offset + snippet_limit]
-            for field in ("user_utterance", "assistant_view"):
-                if row[field] is not None:
-                    row[field] = row[field][:1200]
+            for key in ("user_utterance", "assistant_view"):
+                if row[key] is not None:
+                    row[key] = row[key][:1200]
         return {"notice": HISTORY_NOTICE, "items": rows}
 
     def read_history(self, conversation_id: str, turn_id: str, epoch_seq: int, *,

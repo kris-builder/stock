@@ -1,6 +1,7 @@
 """Isolated, resumable research. The queue is the frozen input + append-only deltas minus steps."""
 
 from datetime import time
+from decimal import Decimal
 from typing import TypedDict
 
 from fastapi.encoders import jsonable_encoder
@@ -11,6 +12,7 @@ from redis.exceptions import RedisError
 
 from backend.market.models import MarketError
 
+from .evidence import UNSAFE, session_window
 from .goals import digest
 from .research_budget import Exhausted, Lost
 from .research_sources import (
@@ -21,6 +23,7 @@ from .research_sources import (
     NEWS,
     SH,
     collect,
+    needs_original,
     stamp,
     topic,
     visible,
@@ -66,7 +69,14 @@ def save(engine, t, r, key, phase, q, source, version, items, detail):
             )
             if not visible(ts, r["as_of"], precision):
                 continue
-            content = jsonable_encoder(item)
+            if item.get("symbol", r["symbol"]) != r["symbol"] or UNSAFE.search(
+                item["title"] + item.get("excerpt", "")
+            ):
+                continue
+
+            content = jsonable_encoder(
+                dict(item, session_window=session_window(ts, r["as_of"]), symbol=r["symbol"])
+            )
             c.execute(
                 """insert into research_evidence_snapshot(owner_id,run_id,step_id,symbol,published_at,published_precision,report_period,content,content_sha256)
     values(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -91,9 +101,15 @@ def expand(engine, t, state, phase):
         return {}
     for q, version in state["questions"]:
         primary = topic(q)
-        if phase == "counter_evidence" and primary != ANN:
+        if phase == "counter_evidence" and (
+            primary != ANN or needs_original(q) or "披露" in q or "公告" in q
+        ):
             continue
-        sources = [ANN, NEWS] if primary == ANN else [primary]
+        sources = [ANN, NEWS] if primary == ANN and not needs_original(q) and "披露" not in q else [primary]
+        if primary == ANN and "公告" in q:
+            sources = [ANN]
+        if primary == ANN and "现金流" in q and needs_original(q):
+            sources.append(FINANCE)
         charged = False
         for source in sources:
             if source not in r["spec"]["scope"]:
@@ -115,7 +131,7 @@ def expand(engine, t, state, phase):
                 # External fetches reserve their round and search together. Local reads
                 # charge here because they need no provider call to get started.
                 steps = int(not charged)
-                local = source == ANN or (source == FINANCE and r["spec"]["historical"])
+                local = source in (ANN, FINANCE)
                 if local:
                     searches = int(source == ANN)
                     if steps or searches:
@@ -138,7 +154,15 @@ def expand(engine, t, state, phase):
                 ValueError,
                 ConnectionError,
             ) as exc:
-                items, detail = [], {"error": type(exc).__name__}
+                items, detail = (
+                    [],
+                    {
+                        "error": str(exc)
+                        if str(exc)
+                        in ("public_web_search_unconfigured", "dynamic_shell", "snippet_only", "fetch_failed")
+                        else type(exc).__name__
+                    },
+                )
             save(engine, t, r, key, phase, q, source, version, items, detail)
     return {}
 
@@ -160,11 +184,50 @@ def assemble(state, rows, errors):
     core = r["spec"]["questions"]
     supported = False
     for q, _ in state["questions"]:
-        matches = [x for x in rows if x["question"] == q]
+        matches = [
+            x for x in rows if x["question"] == q and not (needs_original(q) and x["source_scope"] == FINANCE)
+        ]
+        crosscheck = "unavailable"
+        for x in matches:
+            cell = x["content"].get("cell")
+            if not cell:
+                continue
+            for other in rows:
+                m = other["content"].get("metric", {})
+                if (
+                    other["question"] != q
+                    or m.get("report_period") != str(cell["period"]) + "-12-31"
+                    or not m.get("operating_cashflow")
+                ):
+                    continue
+                scale = {"元": 1, "千元": 1000, "万元": 10000, "亿元": 100000000}[cell["unit"]]
+                from .evidence import decimal_match
+
+                crosscheck = (
+                    "consistent"
+                    if decimal_match(
+                        Decimal(m["operating_cashflow"]) / scale,
+                        cell["current"].replace(",", ""),
+                        cell["unit"],
+                        cell["unit"],
+                    )
+                    else "conflicted"
+                )
+                if crosscheck == "conflicted":
+                    matches = matches + [other]
         ids = [str(x["id"]) for x in matches]
-        if not ids:
+        if crosscheck == "conflicted":
+            status = "conflicted"
+        elif not ids:
             status = "unanswered"
-        elif topic(q) in (FINANCE, MARKET) or all(x["content"].get("directory") for x in matches):
+        elif any(x["content"].get("gap") for x in matches):
+            status = "partially_answered"
+            gaps.extend(x["content"]["gap"] for x in matches if x["content"].get("gap"))
+        elif (
+            any(x["content"].get("cell") for x in matches)
+            or topic(q) in (FINANCE, MARKET)
+            or all(x["content"].get("directory") for x in matches)
+        ):
             status = "answered"
         else:
             snippets = [x["content"].get("excerpt", "") for x in matches]
@@ -174,7 +237,17 @@ def assemble(state, rows, errors):
                 and any("下降" in s or "下滑" in s for s in snippets)
                 else "partially_answered"
             )
-        verdicts.append({"question": q, "status": status, "evidence_ids": ids})
+        verdicts.append(
+            {
+                "crosscheck": crosscheck,
+                "required": topic(q),
+                "authorized": topic(q) in r["spec"]["scope"],
+                "obtained": bool(ids),
+                "question": q,
+                "status": status,
+                "evidence_ids": ids,
+            }
+        )
         if status != "answered":
             gaps.append(q)
         if q in core and ids:
@@ -183,34 +256,40 @@ def assemble(state, rows, errors):
             item = x["content"]
             eid = str(x["id"])
             refs[eid] = {
+                **{
+                    k: item[k]
+                    for k in (
+                        "document_id",
+                        "content_version",
+                        "content_sha256",
+                        "page_number",
+                        "paragraph_index",
+                        "cell",
+                        "retrieved_at",
+                        "source_category",
+                        "session_window",
+                    )
+                    if k in item
+                },
                 "evidence_id": eid,
                 "title": item["title"],
                 "source_url": item["source_url"],
                 "published_at": x["published_at"].isoformat(),
                 "published_precision": x["published_precision"],
-                "report_period": item.get("report_period"),
+                "report_period": item.get("report_period") or item.get("metric", {}).get("report_period"),
             }
             if "metric" in item:
                 m = item["metric"]
-                fields = {
-                    "net_profit": "归母净利润",
-                    "operating_cashflow": "经营现金流",
-                    "revenue": "营收",
-                    "net_profit_yoy_pct": "归母净利润同比(%)",
-                    "operating_cashflow_yoy_pct": "经营现金流同比(%)",
-                    "revenue_yoy_pct": "营收同比(%)",
-                    "roe_pct": "ROE(%)",
-                    "gross_margin_pct": "毛利率(%)",
-                }
-                fact = (
-                    m["report_period"]
-                    + " "
-                    + "，".join(
-                        label + " " + str(m[k]) for k, label in fields.items() if m.get(k) is not None
-                    )
-                )
+                from .evidence import render_metrics
+
+                fact = render_metrics(r["symbol"], m, refs[eid], r["as_of"])
+                if not fact:
+                    raise PermissionError("invalid metric")
                 if m["divergent"]:
                     fact += "，同期归母净利润增加、经营现金流减少"
+            elif "cell" in item:
+                cell = item["cell"]
+                fact = f"{cell['table']} 第{cell['page_number']}页 {cell['row']} {cell['columns'][0]} {cell['current']}{cell['unit']}，{cell['columns'][1]} {cell['prior']}{cell['unit']}"
             elif "bars" in item:
                 fact = f"{item['bars'][-1]['trade_date']} 收盘 {item['bars'][-1]['close']}，区间 {item['low']} 至 {item['high']}"
             else:
@@ -218,6 +297,7 @@ def assemble(state, rows, errors):
             if not any(v["fact"] == fact for v in findings):
                 findings.append(
                     {
+                        "fact_id": digest([eid, fact]),
                         "fact": fact,
                         "evidence_id": eid,
                         "inputs": item.get("metric", {}).get("inputs", []),
@@ -226,9 +306,11 @@ def assemble(state, rows, errors):
                 )
     if not supported:
         return {}
-    unavailable = ["announcement_full_pdf", "public_web_search", *errors]
-    if r["spec"]["historical"]:
-        unavailable.append("unverified_financial_revisions")
+    unavailable = list(
+        dict.fromkeys(
+            [topic(q) for q, _ in state["questions"] if topic(q) not in r["spec"]["scope"]] + errors
+        )
+    )
     conflict = any(x["status"] == "conflicted" for x in verdicts)
     reason = (
         "budget_exhausted"
@@ -243,6 +325,9 @@ def assemble(state, rows, errors):
     )
     return {
         "summary": "；".join(x["fact"] for x in findings[:3]),
+        "facts": findings,
+        "interpretations": [],
+        "hypotheses": [],
         "key_findings": findings,
         "questions": verdicts,
         "unavailable_sources": unavailable,
@@ -275,6 +360,28 @@ def publish(c, r, body):
             or stamp(ref["published_at"]) != snapshot["published_at"]
         ):
             raise PermissionError("citation mismatch")
+    # Rebuild all visible claims from immutable rows under the publication lock.
+    questions = list(dict.fromkeys(r["spec"]["questions"] + r["spec"]["focus_areas"] + r["supplements"]))
+    if any(x["question"] == FOLLOW for x in body["questions"]) and FOLLOW not in questions:
+        questions.append(FOLLOW)
+    canonical = assemble(
+        {"run": r, "questions": [(q, 0) for q in questions], "duplicate": False, "exhausted": False},
+        list(valid.values()),
+        [],
+    )
+    if not canonical or any(
+        body.get(k) != canonical[k]
+        for k in (
+            "facts",
+            "key_findings",
+            "summary",
+            "questions",
+            "evidence_refs",
+            "interpretations",
+            "hypotheses",
+        )
+    ):
+        raise PermissionError("claim mismatch")
     rid = c.execute(
         """insert into research_report(owner_id,task_id,run_id,symbol,as_of,parent_report_id,delivery_status,content,content_sha256)
  values(%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
@@ -363,9 +470,9 @@ def execute_graph(engine, t):
             r = state["run"]
             rows = evidence(c, r)
             errors = [
-                x["source_scope"]
+                x["detail"].get("error", x["source_scope"])
                 for x in c.execute(
-                    "select source_scope from research_run_step where run_id=%s and status='failed'",
+                    "select source_scope,detail from research_run_step where run_id=%s and status='failed'",
                     (r["id"],),
                 )
             ]

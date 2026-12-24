@@ -1,14 +1,15 @@
 
-from datetime import datetime, timedelta, timezone
-from functools import cache
-from importlib.resources import files
 import logging
 import re
+from datetime import UTC, datetime, timedelta
+from functools import cache
+from importlib.resources import files
 
 from redis import Redis
 from redis.exceptions import LockError
 
 from backend.market.models import MarketError
+
 from .db import CopilotDatabase
 from .sources import AssetType, CatalogSource, Listing
 
@@ -127,7 +128,7 @@ class SymbolCatalog:
                             SELECT max(updated_at) AS refreshed_at FROM symbol_catalog WHERE NOT is_seed
                         """).fetchone()
                     refreshed_at = row["refreshed_at"]
-                    if refreshed_at and refreshed_at > datetime.now(timezone.utc) - timedelta(days=1):
+                    if refreshed_at and refreshed_at > datetime.now(UTC) - timedelta(days=1):
                         self.cache_redis.set("catalog:refresh_ok", "1", ex=300)
                         return 0
                     if self.cache_redis.exists("catalog:refresh_failed"):
@@ -152,7 +153,7 @@ class SymbolCatalog:
         if not items and self.refresh():
             items, as_of = self._search(query, limit)
         return {"items": items, "source": "catalog_cache",
-                "as_of": as_of.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+                "as_of": as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")}
 
     def _search(self, query: str, limit: int):
         with self.database.connect() as conn:

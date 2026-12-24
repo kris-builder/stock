@@ -5,6 +5,8 @@ from typing import Protocol
 
 import httpx
 
+from .deadline import post_json
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_RERANK_BASE_URL = "https://dashscope.aliyuncs.com/compatible-api/v1"
@@ -40,7 +42,7 @@ class OpenAICompatibleReranker:
             return []
         url = f"{self.base_url}/reranks"
         with httpx.Client(timeout=10) as client:
-            response = client.post(
+            data = post_json(client,
                 url,
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={
@@ -50,23 +52,23 @@ class OpenAICompatibleReranker:
                     "top_n": top_n,
                 },
             )
-            response.raise_for_status()
-            data = response.json()
+
+
 
         if not isinstance(data, dict):
-            raise ValueError("Rerank response must be a JSON object")
+            raise TypeError("Rerank response must be a JSON object")
 
         raw_results = data.get("results")
         if raw_results is None and isinstance(data.get("output"), dict):
             raw_results = data["output"].get("results")
         if not isinstance(raw_results, list):
-            raise ValueError("Rerank response missing results list")
+            raise TypeError("Rerank response missing results list")
 
         parsed: list[tuple[int, float]] = []
         seen_indices: set[int] = set()
         for item in raw_results:
             if not isinstance(item, dict):
-                raise ValueError("Rerank result item must be an object")
+                raise TypeError("Rerank result item must be an object")
             idx = item["index"]
             score = item["relevance_score"]
             if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(documents)):

@@ -335,7 +335,7 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
         service.close()
 
 
-def test_sse_streams_tokens_directly_without_regex_buffering(tmp_path, database_url, monkeypatch):
+def test_sse_withholds_unsupported_financial_chunks(tmp_path, database_url, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
 
@@ -359,7 +359,7 @@ def test_sse_streams_tokens_directly_without_regex_buffering(tmp_path, database_
             assert resp.status_code == 200
             events = _parse_sse(resp.text)
             token_chunks = [data["delta"] for ev, data in events if ev == "token"]
-            assert token_chunks == chunks
+            assert '暂未查到' in ''.join(token_chunks) and '稳健' not in resp.text
             assert [ev for ev, _ in events if ev == "replace"] == []
 
             cards = [data for ev, data in events if ev == "card"]
@@ -410,6 +410,7 @@ def test_brief_only_uses_sources_known_before_close(stack, monkeypatch, fallback
         monkeypatch.setattr(service.announcements, "search", lambda *a, **kw: {"items": []})
     text, refs = service.brief._attribute_anomaly("300750.SZ", "宁德时代", date(2026, 4, 16))
     assert [r["title"] for r in refs] == ["盘中新闻"]
+    assert datetime.fromisoformat(refs[0]["published_instant"]) == datetime.fromisoformat("2026-04-16T14:59:00+08:00")
     assert "媒体" in text and "公告" not in text
 
 
@@ -433,7 +434,7 @@ def test_financial_tool_carries_publication_date_and_link(stack):
     facts, citations = [], []
     service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
     assert facts and citations == [{"title": "2026Q3", "source_name": "akshare_financial_abstract",
-                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25"}]
+                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25T00:00:00+08:00","published_precision":"date_only"}]
     data.pop("citation")
     facts, citations = [], []
     service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
@@ -500,10 +501,10 @@ def test_eod_brief_empty_anomaly_attribution_and_cache_invalidation(stack):
     assert moutai["citations"] == []
 
     # Verify Redis cache populated & invalidated on watchlist mutation
-    assert service.cache_redis.get("brief:eod:v2:2026-12-12") is not None
+    assert next(service.cache_redis.scan_iter("brief:eod:v3:2026-12-12:*"),None) is not None
     del_resp = client.delete(PREFIX + "/watchlist/510300.SH")
     assert del_resp.status_code == 200
-    assert service.cache_redis.get("brief:eod:v2:2026-12-12") is None
+    assert next(service.cache_redis.scan_iter("brief:eod:v3:2026-12-12:*"),None) is None
 
 
 def test_e2e_sse_chat_stream_order_citations_and_no_evidence(stack):
@@ -599,7 +600,7 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
             assert loop_llm.saw_warning is True
             assert loop_llm.wrap_up_tools == []
             assert loop_llm.calls == 4  # 3 tool attempts + 1 tool-free graceful wrap-up
-            assert "已停止重复查询" in tokens
+            assert "暂未查到" in tokens and "完成总结" not in tokens
     finally:
         svc_loop.cache_redis.flushdb()
         svc_loop.lock_redis.flushdb()
@@ -622,7 +623,7 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
     svc_retry = _make_service(database_url, chat_llm=flaky_llm)
     try:
         with TestClient(create_app(tmp_path, copilot=svc_retry)) as client:
-            resp = client.post(PREFIX + "/chat/stream", json={"message": "测试重试", "symbol": "600519.SH"})
+            resp = client.post(PREFIX + "/chat/stream", json={"message": "测试重试"})
             assert resp.status_code == 200
             events = _parse_sse(resp.text)
             tokens = "".join(data["delta"] for ev, data in events if ev == "token")
@@ -689,19 +690,19 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
     class LiveStreamingLLM:
         def chat_stream(self, messages, tools):
             nonlocal stream_finished
-            yield {"type": "delta", "delta": "贵州茅台最新公开财务指标显示营收保持稳健增长，现金流表现良好，"}
+            yield {"type": "delta", "delta": "你好！"}
             assert chunk2_gate.wait(timeout=5), "First token was not streamed live before chunk 2!"
-            yield {"type": "delta", "delta": "整体经营质量维持高位。"}
+            yield {"type": "delta", "delta": "很高兴见到你。"}
             stream_finished = True
             yield {
                 "type": "done",
-                "content": "贵州茅台最新公开财务指标显示营收保持稳健增长，现金流表现良好，整体经营质量维持高位。",
+                "content": "你好！很高兴见到你。",
                 "tool_calls": [],
             }
 
     svc_stream = _make_service(database_url, chat_llm=LiveStreamingLLM())
     try:
-        for frame in svc_stream.agent.stream_chat("看看茅台", symbol="600519.SH"):
+        for frame in svc_stream.agent.stream_chat("你好"):
             if frame.startswith("event: token\n") and not stream_finished:
                 token_seen_before_finish = True
                 chunk2_gate.set()
@@ -747,7 +748,7 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             assert step_llm.calls[1]["tools_len"] == 17
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
-            assert "优雅总结" in tokens
+            assert "暂未查到" in tokens and "优雅总结" not in tokens
     finally:
         svc_wrap.cache_redis.flushdb()
         svc_wrap.lock_redis.flushdb()
