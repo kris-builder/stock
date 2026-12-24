@@ -13,7 +13,14 @@ from redis.exceptions import LockNotOwnedError
 from backend.market.models import MarketError
 
 from .artifacts import ARTIFACT_ID
-from .chat_store import ChatEntryStore, _clip_text, _json, env_int, estimate_tokens
+from .chat_store import (
+    ChatEntryStore,
+    _clip_text,
+    _dialogue,
+    _json,
+    env_int,
+    estimate_tokens,
+)
 from .market import SHANGHAI
 
 OWNER = "default"
@@ -439,11 +446,12 @@ class MemoryStore:
                 ChatEntryStore._lock(conn, conversation)
                 cursor = self._cursor(conn, conversation)
                 epoch, epoch_rows = ChatEntryStore._epoch(conn, conversation)
+                epoch_rows = _dialogue(epoch_rows)
                 epoch_seq = epoch["seq"] if epoch else 0
                 _, revoked_sources, hashes, contents = self.revoked(conn)
                 rows = conn.execute("""
                     SELECT id, seq, turn_id, entry_type, content, created_at FROM chat_entry
-                    WHERE conversation_id=%s AND seq>%s ORDER BY seq
+                    WHERE conversation_id=%s AND seq>%s AND payload_json->>'kind' IS DISTINCT FROM 'research_callback' ORDER BY seq
                     """, (conversation, cursor["last_processed_seq"])).fetchall()
             open_turns, closed_count, boundary = set(), 0, 0
             for i, row in enumerate(rows, 1):

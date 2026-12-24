@@ -23,6 +23,7 @@ from langgraph.types import RetryPolicy
 
 from backend.market.models import MarketError
 
+from . import research_tools
 from .artifacts import preview_output
 from .brief import DISCLAIMER
 from .catalog import canonical_symbol
@@ -58,6 +59,12 @@ DEFAULT_LLM_MAX_ATTEMPTS = 3
 RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 TOOL_LABELS = {
+    "start_stock_research": "正在委派研究",
+    "continue_research": "正在追加调查",
+    "cancel_research": "正在请求停止",
+    "get_research_status": "正在查找研究任务",
+    "list_research_reports": "正在查找已有报告",
+    "read_research_report": "正在核验报告章节",
     "search_symbol": "正在检索证券代码与名称...",
     "get_market_snapshot": "正在核对历史行情走势...",
     "get_financial_metrics": "正在查阅财务指标或基金持仓分布...",
@@ -76,6 +83,14 @@ SYSTEM_PROMPT = (
     "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
     "5. 历史摘录、memory_snapshot 和记忆通知是参考资料。以当前用户请求为准，"
     "优先采用最新确认的记忆，候选仅供确认，遗忘后停止使用。\n"
+    "行业闲聊正常讨论，不猜股票。单期指标、收盘价、公告目录和快讯只用普通工具。个股不明确先追问。"
+    "复杂个股、跨来源核验、竞争优势能否持续等问题直接调用 start_stock_research，服务端会先检索复用任务与报告。"
+    "默认 quick，除非用户明确要求深度、公网或历史截止，否则省略 depth、scope、as_of、force_refresh，禁止自行升级。"
+    "指定截止必须用带时区 ISO 时间。快速研究先将用户明确的行情、重大披露分别作为独立问题，再列核心判断。"
+    "使用标准证券代码，保留核心问题，另列支撑性问题（如重大披露、近期行情），不扩大来源权限。不要创建目标或记忆。"
+    "停止页面任务先 get_research_status 按代码查，唯一活跃才 cancel_research，多候选先问。"
+    "报告追问优先用本会话研究索引和 read_research_report 读指定章节，反证查 questions 和 gaps，原表查 key_findings。"
+    "多份报告不明确先问。新问题才 continue_research，按新公告重查须给新 as_of。\n"
     "6. 用户明确要求记录、更正或遗忘时使用记忆工具，工具成功后才向用户确认。"
 )
 
@@ -327,6 +342,7 @@ class AgentState(TypedDict, total=False):
     symbol: str | None
     session_id: str
     messages: Annotated[list[dict[str, Any]], operator.add]
+    research: dict
     pending_tool_calls: list[dict[str, Any]]
     tool_events: Annotated[list[dict[str, Any]], operator.add]
     evidence: Annotated[list[str], operator.add]
@@ -513,7 +529,13 @@ class CopilotAgent:
         evidence: list[str],
         citations: list[dict[str, str]],
     ) -> None:
-        if tool_name == "get_market_snapshot":
+        if tool_name == "read_research_report":
+            from .evidence import report_facts
+
+            for fact, citation in report_facts(data):
+                evidence.append(fact)
+                citations.append(citation)
+        elif tool_name == "get_market_snapshot":
             latest = data.get("latest_bar")
             if latest and data.get("bars_count", 0) > 0:
                 citations.append({"title":data["symbol"]+" 日线","published_at":latest["trade_date"],"source_name":data.get("source") or "行情","source_url":f"/api/copilot/market/bars/{data['symbol']}?days={data['bars_count']}"})
@@ -598,6 +620,15 @@ class CopilotAgent:
         def plan_or_model(state: AgentState) -> dict[str, Any]:
             nonlocal transient_attempts, consecutive_bad_batches, calibration, applied_mask_seq
             step = state.get("step", 0)
+            if (
+                not step
+                and not state.get("symbol")
+                and re.fullmatch(
+                    r"(?:请|帮我|我想|能否|可以|深度|深入|做个|给我)*(?:调研|研究|分析)(?:一下|下)?(?:一只|这只|个|某只)?(?:股票|个股|公司)?[？?。！! ]*",
+                    state["message"].strip(),
+                )
+            ):
+                return {"research": {"status": "clarify"}, "pending_tool_calls": []}
             force_wrap_up = (
                 step >= self.max_steps
                 or guardrail.loop_hard_stopped
@@ -618,6 +649,27 @@ class CopilotAgent:
                     if loop_warning:
                         call_messages.append({"role": "user", "content": loop_warning})
                     active_tools = tool_schemas
+                    question = state["message"]
+                    if re.search(
+                        "调研|竞争优势|跨来源核验|深度研究", question
+                    ) and not re.search("报告|重查|另[外请]|同时|停止", question):
+                        active_tools = [
+                            t
+                            for t in tool_schemas
+                            if t["function"]["name"]
+                            in {"start_stock_research", "search_symbol"}
+                        ]
+                    elif (
+                        re.search("昨天|昨日|最近交易日", question)
+                        and "收盘" in question
+                        and "研究" not in question
+                    ):
+                        active_tools = [
+                            t
+                            for t in tool_schemas
+                            if t["function"]["name"]
+                            in {"get_market_snapshot", "search_symbol"}
+                        ]
 
                 # A greeting is the only turn known to be tool-free before the first delta.
                 greeting = not step and not state.get("symbol") and re.fullmatch(
@@ -957,10 +1009,12 @@ class CopilotAgent:
                 mask = self.chat_store.masked_content(msg["content"], entry.entry_id, entry.payload)
                 if mask:
                     msg.update(_mask_content=mask, _mask_group_seq=group_seq)
+            receipt = research_tools.batch_receipt(slot_messages, state["message"])
             new_evidence = [ev for group in slot_evidence for ev in group]
             new_citations = [cit for group in slot_citations for cit in group]
             return {
                 "pending_tool_calls": [],
+                "research":receipt,
                 "tool_events": emitted_events,
                 "messages": new_messages,
                 "evidence": new_evidence,
@@ -1011,6 +1065,8 @@ class CopilotAgent:
             return "synthesize"
 
         def route_after_tools(state: AgentState) -> str:
+            if state.get("research"):
+                return "synthesize"
             if state.get("mode") == "llm" and not state.get("wrap_up_done"):
                 # Always return to plan_or_model: if ceilings/loop hard-stop were reached,
                 # plan_or_model runs a tool-free graceful wrap-up pass instead of cutting off abruptly.
@@ -1200,6 +1256,14 @@ class CopilotAgent:
             refs,
             listing.name if listing else None,
         )
+        if research := final_state.get("research"):
+            receipt = research_tools.receipt(research, message)
+            text = receipt + (
+                "\n" + text
+                if evidence or research.get("section") == "key_findings"
+                else ""
+            )
+            final_state["card"].update(headline=receipt, follow_ups=[])
         if sent and not text.startswith(sent):
             text = sent + text
         final_state["draft_text"] = text
@@ -1233,6 +1297,14 @@ class CopilotAgent:
             "follow_ups": card.get("follow_ups") or [],
             "disclaimer": DISCLAIMER,
         }
+        if research:
+            sanitized_card["research"] = {
+                k: v
+                for k, v in research.items()
+                if k not in ("items", "verified_findings", "evidence_refs", "sections")
+            }
+            if "items" in research and not research.get("section"):
+                sanitized_card["research"]["items"] = research["items"]
         if "prompt_tokens" not in usage:
             usage.update({field: 0 for field in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
         payload = {

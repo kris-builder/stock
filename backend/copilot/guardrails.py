@@ -12,6 +12,7 @@ from typing import Any
 
 from backend.market.models import MarketError
 
+from . import research_tools
 from .catalog import canonical_symbol
 
 logger = logging.getLogger(__name__)
@@ -28,11 +29,12 @@ READ_ONLY_TOOLS = frozenset({
     "read_chat_history",
     "memory_search",
     "goal_list",
+    *research_tools.READ,
 })
 MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_update", "memory_forget"})
 MEMORY_TOOLS = MEMORY_WRITE_TOOLS | {"memory_search"}
-WRITE_TOOLS = MEMORY_WRITE_TOOLS | {"goal_create", "goal_update", "task_dispatch"}
-PERSONAL_TOOLS = WRITE_TOOLS | {"memory_search", "goal_list"}
+WRITE_TOOLS = MEMORY_WRITE_TOOLS | research_tools.WRITE.keys() | {"goal_create", "goal_update", "task_dispatch"}
+PERSONAL_TOOLS = WRITE_TOOLS | research_tools.READ.keys() | {"memory_search", "goal_list"}
 HISTORY_TOOLS = frozenset({"read_cached_output", "search_chat_history", "read_chat_history"})
 ALLOWED_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 
@@ -194,6 +196,8 @@ def _validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise TypeError("tool arguments must be a JSON object")
 
+    if tool_name in research_tools.VALIDATORS:
+        return research_tools.arguments(tool_name, args)
     if tool_name == "search_symbol":
         return {
             "query": _validate_non_empty_str(args.get("query"), "query", 120),

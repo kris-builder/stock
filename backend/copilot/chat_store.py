@@ -43,9 +43,13 @@ def _clip_text(text: str, max_chars: int) -> str:
     return compact[: max_chars - 1].rstrip() + "…"
 
 
+def _dialogue(rows):
+    return [r for r in rows if (r.get("payload_json") or {}).get("kind") != "research_callback"]
+
+
 def _summarize_epoch(rows: list[dict], max_chars: int) -> str:
     turns: dict[str, dict[str, str]] = {}
-    for row in rows:
+    for row in _dialogue(rows):
         kind = row["entry_type"]
         if kind == "user_message":
             turns.setdefault(row["turn_id"], {})["user"] = row["content"]
@@ -202,7 +206,21 @@ class ChatEntryStore:
         ).fetchall()
         return handoff, rows
 
+    @staticmethod
+    def recent_research(conn, owner, conversation):
+        return conn.execute(
+            """select r.task_id,r.published_report_id as report_id,r.symbol,t.status,r.as_of
+            from background_task t join research_run r on r.task_id=t.id
+            left join lateral (select max(created_at) ts from chat_entry
+                where conversation_id=%s and entry_type='assistant_final'
+                and payload_json #>> '{card,research,task_id}'=t.id::text) linked on true
+            where t.owner_id=%s and (t.conversation_id=%s or linked.ts is not null)
+            order by greatest(t.created_at,linked.ts) desc limit 3""",
+            (conversation, owner, conversation),
+        ).fetchall()
+
     def _project(self, handoff: dict | None, rows: list[dict], *, track_masks: bool = False) -> list[dict]:
+        rows = _dialogue(rows)
         messages = [{"role": "system", "content": self.system_prompt}]
         if handoff:
             background = {"type": "historical_context", **handoff["payload_json"]}
@@ -390,11 +408,18 @@ class ChatEntryStore:
 
             handoff, rows = self._epoch(conn, conversation_id)
             latest_seq = rows[-1]["seq"] if rows else (handoff["seq"] if handoff else 0)
+            rows = _dialogue(rows)
             epoch_seq = handoff["seq"] if handoff else 0
             now = self.now_fn()
             user_content = f"[{symbol}] {message}" if symbol else message
             timestamp = now.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M")
             model_content = f"[请求时间: {timestamp} Asia/Shanghai]\n{user_content}"
+            if memory:
+                recent = self.recent_research(conn, owner_id, conversation_id)
+                if recent:
+                    model_content += "\n[本会话研究索引，仅用于消歧]" + json.dumps(
+                        recent, default=str
+                    )
             projected_rows, projected_handoff, snapshot = rows, handoff, None
             if memory:
                 revoked_ids, sources, _, forgotten = memory.revoked(conn, owner_id)
@@ -478,6 +503,7 @@ class ChatEntryStore:
         summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 600, minimum=1)
         max_refs = env_int("COPILOT_HANDOFF_MAX_REFS", 10, minimum=0)
 
+        rows = _dialogue(rows)
         source_seq_start = rows[0]["seq"] if rows else source_seq_end
         turn_ids = [row["turn_id"] for row in rows if row["entry_type"] == "user_message"]
         recent = set(turn_ids[-keep:]) if keep else set()
@@ -602,7 +628,7 @@ class ChatEntryStore:
                               (m.created_at AT TIME ZONE 'Asia/Shanghai')::date AS day_date, m.content,
                               strpos(lower(m.content), a.query) AS match_pos
                        FROM chat_entry m CROSS JOIN args a
-                       WHERE m.conversation_id = %s AND m.turn_id <> %s
+                       WHERE m.conversation_id = %s AND m.turn_id <> %s AND m.payload_json->>'kind' IS DISTINCT FROM 'research_callback'
                          AND m.turn_id <> ALL(%s::text[])
                          AND m.entry_type IN ('user_message', 'assistant_final')
                          AND (a.start_date IS NULL OR (m.created_at AT TIME ZONE 'Asia/Shanghai')::date >= a.start_date)
@@ -650,7 +676,7 @@ class ChatEntryStore:
             rows = conn.execute(
                 f"""SELECT seq, turn_id, role, (created_at AT TIME ZONE 'Asia/Shanghai')::date::text AS day_date,
                             content
-                     FROM chat_entry WHERE conversation_id = %s AND turn_id <> %s
+                     FROM chat_entry WHERE conversation_id = %s AND turn_id <> %s AND payload_json->>'kind' IS DISTINCT FROM 'research_callback'
                      AND turn_id <> ALL(%s::text[])
                      AND entry_type IN ('user_message', 'assistant_final')
                      AND (%s::bigint IS NULL OR seq < %s) AND (%s::bigint IS NULL OR seq > %s)
@@ -679,6 +705,22 @@ class ChatEntryStore:
                    ORDER BY seq DESC LIMIT %s""",
                 (conversation_id, before_seq, before_seq, limit + 1),
             ).fetchall()
+            # A plan confirmed from another page must restore as its actual task.
+            for row in rows[:limit]:
+                research = (row["card"] or {}).get("research") or {}
+                if research.get("status") != "needs_confirmation":
+                    continue
+                task = conn.execute(
+                    """select t.id task_id,t.status,t.stage,t.cancel_requested_at,r.symbol,r.as_of,
+                    r.published_report_id report_id,r.stop_reason from research_plan p
+                    join research_receipt x on x.owner_id=p.owner_id and x.key=concat('~plan_start~:',p.id,':',p.version)
+                    join background_task t on t.id::text=x.response->>'task_id' and t.owner_id=p.owner_id
+                    join research_run r on r.task_id=t.id
+                    where p.id=%s and p.spec->>'_origin_conversation_id'=%s""",
+                    (research["plan_id"], conversation_id),
+                ).fetchone()
+                if task:
+                    row["card"]["research"] = task
         items = list(reversed(rows[:limit]))
         has_more = len(rows) > limit
         return {

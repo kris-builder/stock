@@ -34,6 +34,7 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
   }, [current]);
   const [watchlistVisited, setWatchlistVisited] = useState(false);
   const [briefRevision, setBriefRevision] = useState(0);
+  const [chatTasks,setChatTasks] = useState<string[]>([]);
   const monitor = useTaskMonitor(api, target.task || '');
   useEffect(() => {
     const pop = () => setRoute(route());
@@ -71,7 +72,7 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
               后台连接中断，自动重连中 · 立即重试
             </button>
           )}
-          {monitor.notices.map((t) => (
+          {monitor.notices.filter(t => !chatTasks.includes(t.task_id)).map((t) => (
             <div className="sr-notice cp-actions" key={t.task_id}>
               <button
                 onClick={() => {
@@ -90,7 +91,7 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
         </div>
         <h1>{pages.find((p) => p.id === page)?.title}</h1>
         <div hidden={page !== 'research'}>
-          <ResearchPage
+          <ResearchPage monitor={monitor} open={open} setChatTasks={setChatTasks}
             api={api}
             active={page === 'research'}
             briefRevision={briefRevision}
