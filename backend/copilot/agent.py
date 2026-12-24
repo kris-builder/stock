@@ -649,28 +649,6 @@ class CopilotAgent:
                     if loop_warning:
                         call_messages.append({"role": "user", "content": loop_warning})
                     active_tools = tool_schemas
-                    question = state["message"]
-                    if re.search(
-                        "调研|竞争优势|跨来源核验|深度研究", question
-                    ) and not re.search("报告|重查|另[外请]|同时|停止", question):
-                        active_tools = [
-                            t
-                            for t in tool_schemas
-                            if t["function"]["name"]
-                            in {"start_stock_research", "search_symbol"}
-                        ]
-                    elif (
-                        re.search("昨天|昨日|最近交易日", question)
-                        and "收盘" in question
-                        and "研究" not in question
-                    ):
-                        active_tools = [
-                            t
-                            for t in tool_schemas
-                            if t["function"]["name"]
-                            in {"get_market_snapshot", "search_symbol"}
-                        ]
-
                 # A greeting is the only turn known to be tool-free before the first delta.
                 greeting = not step and not state.get("symbol") and re.fullmatch(
                     r"(?:你好|您好|早上好|下午好|晚上好|嗨|hello|hi)[！!。？? ]*",state["message"].strip(),re.IGNORECASE

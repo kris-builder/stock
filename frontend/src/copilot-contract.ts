@@ -134,6 +134,7 @@ export interface ChatRequest {
 }
 
 export interface ResearchCard {
+  source_count?: number;
   task_id?: string; plan_id?: string; report_id?: string; symbol?: string; status?: string;
   stage?: string; section?: string; summary?: string; stop_reason?: string;
   cancel_requested_at?: string; version?: number; questions?: string[]; scope?: string[];

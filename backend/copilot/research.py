@@ -10,6 +10,7 @@ from .goals import digest, missing, uid
 from .research_budget import PRICING, Budget, balance, limits, research_owner_lock
 from .research_graph import execute_graph
 from .research_sources import SH, TOOLS
+from .research_tools import CANCEL_REQUEST
 from .tasks import event, now
 
 
@@ -232,9 +233,8 @@ class Research(Budget):
                         "select name from symbol_catalog where symbol=%s",
                         (data["symbol"],),
                     ).fetchone()
-                    if (
-                        data["symbol"][:6] not in message
-                        and listing["name"] not in message
+                    if data["symbol"][:6] not in message and not (
+                        listing and listing["name"] in message
                     ):
                         return {"status": "clarify"}
                 if (
@@ -310,7 +310,7 @@ class Research(Budget):
             if data:
                 invalid()
             if context:
-                if not re.search("取消|停掉|停止|终止|别跑", message) or re.search(
+                if not CANCEL_REQUEST.search(message) or re.search(
                     "不要停|别停|不要取消|别取消|不用停|暂不|先别|不想停", message
                 ):
                     return {"status": "clarify"}
@@ -408,9 +408,20 @@ class Research(Budget):
                 cut = min(r["as_of"], p["as_of"])
                 if c.execute(
                     """select 1 where exists(select from announcement_directory where symbol=%s and published_at>%s)
+                  or exists(select from announcement_parent where symbol=%s and published_at>%s)
                   or exists(select from financial_metric_revision where symbol=%s and (observed_at>%s or published_at>%s))
                   or exists(select from market_bar_cache where symbol=%s and (trade_date+time '15:00') at time zone 'Asia/Shanghai'>%s)""",
-                    (p["symbol"], cut, p["symbol"], cut, cut, p["symbol"], cut),
+                    (
+                        p["symbol"],
+                        cut,
+                        p["symbol"],
+                        cut,
+                        p["symbol"],
+                        cut,
+                        cut,
+                        p["symbol"],
+                        cut,
+                    ),
                 ).fetchone():
                     continue
             if t["status"] in ("pending", "running"):
@@ -721,11 +732,23 @@ class Research(Budget):
                         c, owner, ctx.conversation_id
                     )
                     choices = [x for x in recent if x["report_id"]]
-                    if len(choices) > 1 and (
-                        data["symbol"][:6] not in source["content"]
-                        or sum(x["symbol"] == data["symbol"] for x in choices) != 1
-                    ):
-                        return {"status": "clarify"}
+                    if len(choices) > 1:
+                        named = c.execute(
+                            """select symbol from symbol_catalog where symbol=any(%s)
+                            and (strpos(%s,name)>0 or strpos(%s,code)>0)""",
+                            (
+                                [x["symbol"] for x in choices],
+                                source["content"],
+                                source["content"],
+                            ),
+                        ).fetchall()
+                        matches = [
+                            x["report_id"]
+                            for x in choices
+                            if {"symbol": x["symbol"]} in named
+                        ]
+                        if matches != [uid(args["report_id"])]:
+                            return {"status": "clarify"}
             return data
         if name == "get_research_status" and "task_id" in args:
             return self.task_card(self.read(owner, "tasks", args["task_id"]))
@@ -808,7 +831,7 @@ class Research(Budget):
                 item = item[:400]
             bounded.append(item)
             selected.update({k: refs[k] for k in ids if k in refs})
-        for fact in body["key_findings"]:
+        for fact in bounded if section == "key_findings" else body["key_findings"]:
             if fact["evidence_id"] in selected and fact["fact_id"] == digest(
                 [fact["evidence_id"], fact["fact"]]
             ):

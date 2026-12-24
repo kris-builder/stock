@@ -71,3 +71,21 @@
 - 新鲜度依赖本地已同步公告、财务修订和日线。外部尚未同步的更新无法证明，复用提示原截止及未核实项。等价判断为结构化比较，问题改写不会做语义合并。超大章节缩至单条，单条仍超限时提示打开原报告。
 - 首轮模型混用普通查询与研究，随后模型曾自行填无时区截止及扩大来源，已调整路由和提示，仍由后端拒绝无效参数。系统 DNS 首轮被地址安全检查拒绝，后续按 05B 显式公共解析，保留逐跳检查。第三轮在主聊自动 Dreaming 启用时出现额外模型调用，零写入断言失败，未单独记录当轮受影响的行类型，最终脚本仅将其触发阈值调至 10 轮以隔离计费，另用定向测试强制整理和翻页验证回调不参与。
 - 真实冒烟覆盖进程内主图与后台 worker，前端以 Vitest/jsdom 验证，未跑浏览器及代理链路。最后一次冒烟后调整了取消目标筛选、历史草案版本映射、章节引用选择代码和前端切页恢复，最终回归覆盖这些文件，未重复付费冒烟。未做独立审查、远程 CI、推送或合并。无新增迁移、表、调度器或 npm 依赖，Vite 默认端口仍为 15173。
+
+## 2026-12-24 首审返修
+
+对应 [首审记录](05D-VERIFICATION.md) 的 4 项阻塞与 5 项 Low。任务卡仅投影必要字段，按服务端状态处理停止和确认启动。回调补拉不插入历史轮，章节卡保留在追问轮。主图保留工具全集，发现调用和可纠正的拦截继续交给模型，统一识别“别跑”。补查公告正文新鲜度、股票名消歧和目录空值，核心发现按当前页核验。
+
+- 先红后绿。后端定向首跑 3 败、5 过，前端首跑 5 败、12 过（退出 1，见 `logs/05d-rework-red.log`、`logs/05d-rework-fe-red.log`）。新增披露、修订和行情失效、并发日预扣、原表引用与拒答、部分及冲突保留、同日重试继承预算与截止测试。
+- Redis 13 独立 schema 运行 `python -u -m scripts.smoke_p5_05d`（退出 0，`logs/05d-rework-smoke.log`）。宁德时代任务 `01a2a838-6f64-75e3-94cf-ddabb4bc4460`、报告 `01a2a838-a920-7865-b6b0-842f2259e600`，可见首字 3695 ms、卡片 3703 ms、任务 14.766 s。主聊 4 次估算 USD 0.0084657，研究 2 次 USD 0.000051。行情缓存已热，PG 行情新增 0，覆盖 12 月 24 日行情和分红公告两条，预算耗尽，海外份额、产能、盈利及竞争仍缺证据。
+- 独立 05B 追问报告 `01a2a838-f83f-758a-8c41-66382ce13dd7`，核对合并现金流量表第 123 页经营现金流净额 2024 年 96,990,345 千元、2023 年 92,826,124 千元。主聊 1 次估算 USD 0.0017739，研究 0 次。
+- 以下命令均退出 0，日志位于 `logs/`。后端使用独立 PG schema 和 Redis DB 11。七文件回归后补强测试断言，另跑 05D，计数不叠加。前端仍有 Vite 大分块提示。待独立复审及 CI。
+
+| 返修验证命令 | 结果 | 日志 |
+| --- | --- | --- |
+| `python -m pytest -q backend/tests/test_copilot_p5_ticket05d.py backend/tests/test_copilot_p5_ticket05a.py backend/tests/test_copilot_p5_ticket05b.py backend/tests/test_copilot_p5_ticket04.py backend/tests/test_copilot_p5_ticket01r.py backend/tests/test_copilot_p5_ticket03b.py backend/tests/test_copilot_p4_wave3.py` | 173 过 | 05d-rework-reg.log |
+| `python -m pytest -q backend/tests/test_copilot_p5_ticket05d.py` | 26 过 | 05d-rework-unit.log |
+| `ruff check backend/copilot backend/tests/test_copilot_p5_ticket05d.py scripts/smoke_p5_05d.py` | 通过 | 05d-rework-lint.log |
+| frontend 下 `npm test -- --run` | 6 文件 86 过 | 05d-rework-fe-test.log |
+| frontend 下 `npm run typecheck` | 通过 | 05d-rework-fe-typecheck.log |
+| frontend 下 `npm run build` | 通过 | 05d-rework-fe-build.log |

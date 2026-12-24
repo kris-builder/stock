@@ -31,6 +31,7 @@ export function ResearchPanel({
   const { run, busy, feedback, say } = useWrite();
   const [stale, setStale] = useState(false);
   const { task_id: task, plan_id: plan, report_id: report } = card;
+  const draft = Boolean(plan && !task);
   async function start() {
     try {
       const result = await api.writeResearch<{ task_id: string }>('plans/' + encodeURIComponent(plan!) + '/start', {
@@ -44,14 +45,23 @@ export function ResearchPanel({
     }
   }
   async function cancel() {
-    await api.writeResearch('tasks/' + encodeURIComponent(task!) + '/cancel', {});
-    update({ ...card, cancel_requested_at: 'requested' });
+    const result = await api.writeResearch<ResearchCard & { result_ref_json?: { report_id?: string } }>(
+      'tasks/' + encodeURIComponent(task!) + '/cancel',
+      {},
+    );
+    update({
+      ...card,
+      status: result.status ?? card.status,
+      stage: result.stage ?? card.stage,
+      report_id: result.report_id ?? result.result_ref_json?.report_id ?? card.report_id,
+      cancel_requested_at: result.cancel_requested_at,
+    });
   }
   return (
     <section className="cp-paper cp-brief" aria-label="个股研究">
       <strong>
         {card.symbol} ·{' '}
-        {plan
+        {draft
           ? '方案待确认'
           : ongoing(card) && card.cancel_requested_at
             ? '正在停止中'
@@ -64,7 +74,7 @@ export function ResearchPanel({
       )}
       {card.as_of && <p className="cp-meta">资料截止 {shanghai(card.as_of)}（上海）</p>}
       {card.summary && <p>{card.summary}</p>}
-      {plan && (
+      {draft && (
         <>
           <p>
             版本 {card.version} · {card.questions?.join('；')}
@@ -79,7 +89,7 @@ export function ResearchPanel({
         </>
       )}
       <div className="cp-actions">
-        {plan && (
+        {draft && (
           <>
             <button className="cp-button" disabled={busy || stale} onClick={() => run(start)}>
               确认并启动

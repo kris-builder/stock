@@ -161,16 +161,15 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   const nextTurn = useRef(0);
   useEffect(() => () => current.current?.abort(), []);
 
-  const [updates,setUpdates] = useState<ResearchCard[]>([]);
-  const [historyError,setHistoryError] = useState(false);
-  const [revision,reload] = useState(0);
-  const {watch,notices} = monitor;
-  useEffect(() => {
-    const ctrl = new AbortController();
-    async function restore(initial: boolean) {
+  const [updates, setUpdates] = useState<ResearchCard[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  const [revision, reload] = useState(0);
+  const { watch, notices } = monitor;
+  const restore = useCallback(
+    async (signal: AbortSignal, initial: boolean) => {
       try {
-        const { items } = await api.messages(sessionId.current ?? 'main', ctrl.signal);
-        if (ctrl.signal.aborted || !Array.isArray(items)) return;
+        const { items } = await api.messages(sessionId.current ?? 'main', signal);
+        if (signal.aborted || !Array.isArray(items)) return;
         setHistoryError(false);
         const records = new Map<string, Turn>();
         const callbacks: ResearchCard[] = [];
@@ -195,34 +194,64 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
           }
           records.set(row.turn_id, turn);
         }
-        if (initial)
-          setTurns((prev) => [
-            ...[...records.values()].filter((r) => !prev.some((p) => p.sessionTurn === r.sessionTurn)),
-            ...prev.map((turn) => {
-              const restored = records.get(turn.sessionTurn ?? '');
-              if (turn.card?.research?.plan_id && restored?.card?.research?.task_id) {
-                return { ...turn, card: restored.card };
-              }
-              return turn;
-            }),
-          ]);
+        const prepend = initial && !current.current;
+        setTurns((prev) => [
+          ...(prepend ? [...records.values()].filter((r) => !prev.some((p) => p.sessionTurn === r.sessionTurn)) : []),
+          ...prev.map((turn) => {
+            const restored = records.get(turn.sessionTurn ?? '');
+            if (turn.card?.research?.plan_id && restored?.card?.research?.task_id) {
+              return { ...turn, card: restored.card };
+            }
+            return turn;
+          }),
+        ]);
         setUpdates((prev) => mergeResearchCards([...prev, ...callbacks]));
       } catch {
-        if (initial && !ctrl.signal.aborted) setHistoryError(true);
+        if (initial && !signal.aborted) setHistoryError(true);
       }
-    }
-    if (active || notices.length) void restore(true);
-    const timers = notices.length
-      ? [1200, 4000, 10000].map((ms) => window.setTimeout(() => void restore(false), ms))
-      : [];
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    if (!active) return;
+    const ctrl = new AbortController();
+    void restore(ctrl.signal, true);
+    return () => ctrl.abort();
+  }, [restore, revision, active]);
+
+  useEffect(() => {
+    if (!notices.length) return;
+    const ctrl = new AbortController();
+    const reconcile = () => void restore(ctrl.signal, false);
+    reconcile();
+    const timers = [1200, 4000, 10000].map((ms) => window.setTimeout(reconcile, ms));
     return () => {
       ctrl.abort();
       timers.forEach(clearTimeout);
     };
-  }, [api, revision, notices, active]);
+  }, [restore, notices]);
+
   const cardsByTurn = turns.map((t) => t.card?.research?.items ?? (t.card?.research ? [t.card.research] : []));
-  const linked = cardsByTurn.flat().concat(updates);
-  const cards = mergeResearchCards([...linked, ...notices.filter((n) => linked.some((c) => c.task_id === n.task_id))]);
+  const localReport = (c: ResearchCard) => Boolean(c.section || (c.report_id && !c.task_id));
+  const linked = cardsByTurn
+    .flat()
+    .filter((c) => !localReport(c))
+    .concat(updates);
+  const terminal = notices
+    .filter((n) => linked.some((c) => c.task_id === n.task_id))
+    .map(({ task_id, symbol, as_of, report_id, status, stage, stop_reason, source_count, cancel_requested_at }) => ({
+      task_id,
+      symbol,
+      as_of,
+      report_id,
+      status,
+      stage,
+      stop_reason,
+      source_count,
+      cancel_requested_at,
+    }));
+  const cards = mergeResearchCards([...linked, ...terminal]);
   const taskIds = cards.flatMap((c) => (c.task_id ? [c.task_id] : [])).join(',');
   const watching = cards
     .filter(ongoing)
@@ -235,31 +264,39 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
     if (watching) watch(watching.split(','));
   }, [watching, watch]);
   function panels(index: number) {
-    return cards
-      .filter(
-        (c) =>
-          cardsByTurn.findIndex((items) =>
-            items.some((x) => (c.task_id ? x.task_id === c.task_id : x.plan_id === c.plan_id)),
-          ) === index,
-      )
-      .map((c) => (
-        <ResearchPanel
-          key={c.task_id ?? c.plan_id}
-          api={api}
-          open={open}
-          card={c}
-          update={(next) => {
-            if (c.plan_id)
-              setTurns((prev) =>
-                prev.map((t) =>
-                  t.card && t.card.research?.plan_id === c.plan_id ? { ...t, card: { ...t.card, research: next } } : t,
-                ),
-              );
-            setUpdates((prev) => mergeResearchCards([...prev, next]));
-            monitor.refresh();
-          }}
-        />
-      ));
+    const lifecycle = cards.filter(
+      (c) =>
+        cardsByTurn.findIndex((items) =>
+          items.some(
+            (x) =>
+              !localReport(x) &&
+              (c.task_id
+                ? x.task_id === c.task_id
+                : c.plan_id
+                  ? x.plan_id === c.plan_id
+                  : Boolean(c.report_id && x.report_id === c.report_id)),
+          ),
+        ) === index,
+    );
+    const reports = cardsByTurn[index]?.filter(localReport) ?? [];
+    return [...lifecycle, ...reports].map((c) => (
+      <ResearchPanel
+        key={localReport(c) ? c.report_id + '/' + c.section : (c.task_id ?? c.plan_id)}
+        api={api}
+        open={open}
+        card={c}
+        update={(next) => {
+          if (c.plan_id)
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.card && t.card.research?.plan_id === c.plan_id ? { ...t, card: { ...t.card, research: next } } : t,
+              ),
+            );
+          setUpdates((prev) => mergeResearchCards([...prev, next]));
+          monitor.refresh();
+        }}
+      />
+    ));
   }
 
   async function send(message: string) {

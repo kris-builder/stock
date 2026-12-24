@@ -331,6 +331,13 @@ def test_order_and_parallel_reads(stack, monkeypatch):
 
     class Model:
         def chat(self, messages, tools):
+            available = {tool["function"]["name"] for tool in tools}
+            assert {
+                "get_research_status",
+                "cancel_research",
+                "continue_research",
+                "get_financial_metrics",
+            } <= available
             return {
                 "finish_reason": "tool_calls",
                 "tool_calls": [
@@ -343,7 +350,7 @@ def test_order_and_parallel_reads(stack, monkeypatch):
     batch = [("list_research_reports", {}), ("get_research_status", {})]
     assert send(c, "查看任务")["card"]["research"]["items"] == []
     batch = [(START, ARGS), ("cancel_research", {"task_id": "id"})]
-    send(c, "研究宁德时代")
+    send(c, "宁德时代海外竞争优势的调研取消掉")
     assert calls[2:] == [START, "cancel_research"]
 
 
@@ -418,3 +425,182 @@ def test_bounded_report_pages(stack, monkeypatch):
     with pytest.raises(MarketError) as ex:
         read()
     assert ex.value.status == 404
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "insert into announcement_directory(symbol,title,source_name,detail_url,published_at,published_precision) values (%s,'披露','test','url',clock_timestamp(),'timestamp')",
+        "insert into announcement_parent(symbol,title,source_url,published_at,source_name,parent_index,content_markdown) values (%s,'新公告','url',clock_timestamp(),'test',1,'正文')",
+        "insert into financial_metric_revision(source_name,symbol,report_period,revision_seq,content_sha256,payload) values ('test',%s,current_date,1,'hash','{}')",
+        "insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close) values (%s,(now() at time zone 'Asia/Shanghai')::date+1,'raw',1,1,1,1)",
+    ],
+    ids=["directory", "parent", "revision", "bar"],
+)
+def test_stale_report(stack, sql):
+    c, s, *_ = stack
+    first = a.start(c, a.plan(c))
+    s.research.execute(s.tasks.claim())
+    assert s.research.read("default", "tasks", first)["report_id"]
+    assert a.start(c, a.plan(c), "reuse") == first
+    with s.database.connect() as db:
+        db.execute(sql, ("300750.SZ",))
+    assert a.start(c, a.plan(c), "changed") != first
+
+
+def test_parallel_daily_reserve(stack, monkeypatch):
+    from threading import Barrier
+
+    from backend.copilot import research_budget as budget
+
+    c, s, *_ = stack
+    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
+    for i in range(2):
+        a.start(c, a.plan(c, objective=str(i)), str(i))
+    tasks = [s.tasks.claim(), s.tasks.claim()]
+    barrier = Barrier(2, timeout=5)
+    original = budget.research_owner_lock
+    locks = []
+
+    def synchronized(db, owner):
+        barrier.wait()
+        original(db, owner)
+        assert db.execute(
+            "select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory' and granted"
+        ).fetchone()
+        locks.append(owner)
+
+    # The daily cap alone can reject execution even with unused per-task allowance.
+    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=7, cost_usd=2)
+    with pytest.raises(budget.Exhausted):
+        s.research.reserve(tasks[0], steps=1)
+    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
+    monkeypatch.setattr(budget, "research_owner_lock", synchronized)
+    with ThreadPoolExecutor(2) as pool:
+        ids = list(
+            pool.map(lambda t: s.research.reserve(t, steps=4, cost_usd=1), tasks)
+        )
+    assert locks == ["default", "default"] and len(set(ids)) == 2
+    monkeypatch.setattr(budget, "research_owner_lock", original)
+    with pytest.raises(budget.Exhausted):
+        s.research.reserve(tasks[0], steps=1)
+    with s.database.connect() as db:
+        assert db.execute(
+            "select sum(steps) steps,sum(cost_usd) cost from research_budget_ledger where status='reserved'"
+        ).fetchone() == {"steps": 8, "cost": 2}
+
+
+def test_retry_inherits_chain(stack):
+    from backend.copilot.research_budget import ResearchAutonomyPolicy
+
+    c, s, *_ = stack
+    s.research.default_policy = ResearchAutonomyPolicy(tasks=2, steps=4, cost_usd=1)
+    first = a.start(c, a.plan(c))
+    task = s.tasks.claim()
+    s.research.settle(s.research.reserve(task, steps=1), "settled")
+    s.tasks.advance(task, error="failed", retryable=False)
+    before = s.research.read("default", "tasks", first)
+    retry = c.post(
+        a.P + "/tasks/" + first + "/retry", headers={"Idempotency-Key": "manual"}
+    ).json()["task_id"]
+    assert retry != first
+    new = s.tasks.claim()
+    with s.database.connect() as db:
+        old = s.research.run(db, first)
+        run = s.research.run(db, new["id"])
+        assert run["budget_id"] == old["budget_id"]
+        assert run["total_deadline_at"] == before["total_deadline_at"] is not None
+    assert s.research.read("default", "tasks", retry)["remaining"]["steps"] == 3
+    s.research.execute(new)
+    assert s.research.read("default", "tasks", retry)["status"] == "succeeded"
+
+
+def test_cell_publication(stack, monkeypatch):
+    from psycopg.types.json import Jsonb
+
+    from backend.copilot.evidence import REFUSAL, publish_text
+    from backend.copilot.goals import digest
+    from backend.copilot.research_tools import receipt
+
+    c, s, *_ = stack
+    ctx = context(s, "宁德时代刚才那份报告的原表呢？")
+    fact = "第123页 经营现金流 2024年度 300千元，2023年度 200千元"
+    cell = {
+        "current": 300,
+        "prior": 200,
+        "row": "经营现金流",
+        "page_number": 123,
+        "unit": "千元",
+    }
+    for i in range(2):
+        tid = a.start(c, a.plan(c, objective=str(i)), str(i))
+        ref = {
+            "evidence_id": "e",
+            "published_at": "2025-03-15T10:00:00+08:00",
+            "published_precision": "timestamp",
+            "title": "年报",
+            "source_url": "https://example.org/report",
+            "report_period": "2024-12-31",
+        }
+        if not i:
+            ref["cell"] = cell
+        body = {
+            "stop_reason": "conflicted",
+            "evidence_refs": [ref],
+            "key_findings": [
+                {"fact_id": digest(["e", f]), "fact": f, "evidence_id": "e"}
+                for f in (fact, "另页事实")
+            ],
+        }
+        with s.database.connect() as db:
+            rid = db.execute(
+                """insert into research_report(owner_id,task_id,run_id,symbol,as_of,delivery_status,content,content_sha256)
+             select owner_id,task_id,id,symbol,as_of,'partial',%s,%s from research_run where task_id=%s returning id""",
+                (Jsonb(body), digest(body), tid),
+            ).fetchone()["id"]
+        # Only the security name in this turn distinguishes two recent reports.
+        choices = [
+            {"symbol": "300750.SZ", "report_id": rid},
+            {"symbol": "600519.SH", "report_id": uuid4()},
+        ]
+        monkeypatch.setattr(
+            s.chat_store, "recent_research", lambda *_args, rows=choices: rows
+        )
+        result = s.toolbox.execute(
+            "read_research_report",
+            {"report_id": str(rid), "section": "key_findings", "page_size": 1},
+            context=ctx,
+        ).data
+        assert len(result["verified_findings"]) == 1
+        assert "部分" in receipt(result, "") and "冲突" in receipt(result, "")
+        facts, refs = [], []
+        s.agent._collect_evidence("read_research_report", result, facts, refs)
+        assert refs[0]["page"] == 1 and refs[0]["report_id"] == str(rid)
+
+        def answer(year, symbol="300750.SZ", facts=facts, refs=refs):
+            return publish_text(
+                year + "年报经营现金流原表在哪一页", "", facts, symbol, refs
+            )[0]
+
+        assert answer("2024") == (REFUSAL if i else fact)
+        assert answer("2022") == answer("2024", "600519.SH") == REFUSAL
+
+
+def test_research_discovery_loop():
+    import json
+
+    from backend.copilot.research_tools import batch_receipt
+
+    def call(name, data, message):
+        return batch_receipt([{"name": name, "content": json.dumps(data)}], message)
+
+    assert not call(
+        "list_research_reports", {"items": [{}]}, "看看最近报告里写了什么风险"
+    )
+    assert not call(
+        "get_research_status", {"items": [{"status": "running"}]}, "宁德时代别跑了"
+    )
+    assert not call(START, {"status": "blocked"}, "调研")
+    assert call(
+        "get_research_status", {"items": []}, "宁德时代海外竞争优势的调研进度到哪了？"
+    )

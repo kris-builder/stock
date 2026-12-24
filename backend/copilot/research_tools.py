@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import Field, validate_call
 
+CANCEL_REQUEST = re.compile("取消|停掉|停止|终止|别跑")
+
 Source = Literal[
     "get_market_snapshot",
     "get_financial_metrics",
@@ -124,29 +126,30 @@ def batch_receipt(slot_messages, message):
         if data.get("code") in {"DAILY_BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED"}:
             receipt = {"status": "budget_exhausted"}
             break
+        if data.get("code") == "AMBIGUOUS_SYMBOL":
+            return {"status": "clarify"}
         if data.get("status") in ("blocked", "error"):
-            receipt = {
-                "status": "clarify"
-                if data.get("code") == "AMBIGUOUS_SYMBOL"
-                else "unavailable"
-            }
-        elif msg["name"] in WRITE or msg["name"] == "read_research_report":
+            continue
+        if msg["name"] in WRITE or msg["name"] == "read_research_report":
             receipt = data
         elif not receipt:
-            if re.search("停止|停掉|取消|终止", message):
+            if CANCEL_REQUEST.search(message):
                 live = [
                     x
                     for x in data.get("items", [data])
                     if x.get("status") in ("pending", "running")
                 ]
-                if len(live) == 1:
-                    continue
+                if len(live) > 1:
+                    receipt = data
+                continue
+            # Discovery is an intermediate step unless the user asks only for a listing or status.
+            if re.search(
+                r"(?:进度|状态|任务列表|报告列表|有哪些报告|有哪些任务|查看任务|列出报告|做完了吗|完成了吗|到哪了|怎么样了)[？?。！! ]*$",
+                message,
+            ) and not re.search(
+                "顺便|同时|然后|再帮|续研|重查|分析|反证|章节", message
+            ):
                 receipt = data
-                continue
-            # Discovery is intermediate for a requested cancellation or report lookup.
-            if re.search("反证|哪一?页|章节|续研|重查|竞争优势|调研", message):
-                continue
-            receipt = data
     return receipt
 
 

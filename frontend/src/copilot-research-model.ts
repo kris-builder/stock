@@ -109,6 +109,7 @@ export interface Plan extends Security {
   parent_report_id?: string;
 }
 export interface Task {
+  as_of?: string;
   task_id: string;
   symbol: string;
   status: string;
