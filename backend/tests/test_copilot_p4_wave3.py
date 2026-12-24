@@ -410,6 +410,7 @@ def test_brief_only_uses_sources_known_before_close(stack, monkeypatch, fallback
         monkeypatch.setattr(service.announcements, "search", lambda *a, **kw: {"items": []})
     text, refs = service.brief._attribute_anomaly("300750.SZ", "宁德时代", date(2026, 4, 16))
     assert [r["title"] for r in refs] == ["盘中新闻"]
+    assert datetime.fromisoformat(refs[0]["published_instant"]) == datetime.fromisoformat("2026-04-16T14:59:00+08:00")
     assert "媒体" in text and "公告" not in text
 
 
@@ -433,7 +434,7 @@ def test_financial_tool_carries_publication_date_and_link(stack):
     facts, citations = [], []
     service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
     assert facts and citations == [{"title": "2026Q3", "source_name": "akshare_financial_abstract",
-                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25"}]
+                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25T00:00:00+08:00","published_precision":"date_only"}]
     data.pop("citation")
     facts, citations = [], []
     service.agent._collect_evidence("get_financial_metrics", data, facts, citations)

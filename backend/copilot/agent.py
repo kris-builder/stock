@@ -24,7 +24,7 @@ from langgraph.types import RetryPolicy
 from backend.market.models import MarketError
 
 from .artifacts import preview_output
-from .brief import DISCLAIMER, _format_published_date
+from .brief import DISCLAIMER
 from .catalog import canonical_symbol
 from .chat_store import (
     ChatEntry,
@@ -552,64 +552,23 @@ class CopilotAgent:
                     return
                 from datetime import datetime
 
-                from .market import SHANGHAI
-                from .research_sources import visible
-                citation=data["citation"]
-                if not all(citation.get(k) for k in ("published_at","source_url","title")):return
-                published=datetime.fromisoformat(citation["published_at"])
-                if not published.tzinfo:published=published.replace(tzinfo=SHANGHAI)
-                if not visible(published,datetime.now(SHANGHAI)):return
                 from .evidence import render_metrics
-                m=data.get("verified_metric")
-                if not m:return
-                if data.get("as_of")!=m["report_period"]:return
-                fact=render_metrics(data["symbol"],m,{**citation,"published_at":published,"published_precision":"date_only"},datetime.now(SHANGHAI))
+                from .market import SHANGHAI
+
+                citation = data["citation"]
+                metric = data.get("verified_metric")
+                if not metric or data.get("as_of") != metric["report_period"]:
+                    return
+                fact = render_metrics(data["symbol"], metric, citation, datetime.now(SHANGHAI))
                 if fact:
                     citations.append(citation)
                     evidence.append(f"{data['symbol']}（{data['name']}）{fact}。")
-        elif tool_name == "get_market_news":
-            items = data.get("items") or []
-            if data.get("status") == "OK" and items:
-                for item in items[:3]:
-                    evidence.append(f"财经快讯《{item['title']}》：{item.get('summary', '')[:100]}")
-                    cit = {
-                        "title": item["title"],
-                        "published_at": _format_published_date(item["published_at"]) if item.get("published_at") else "",
-                        "source_name": item.get("source_name") or "财联社电报",
-                        "source_url": item.get("source_url") or "https://www.cls.cn/telegraph",
-                    }
-                    if cit not in citations:
-                        citations.append(cit)
-        elif tool_name == "search_announcements":
-            items = data.get("items") or []
-            if data.get("status") == "OK" and items:
-                for item in items[:3]:
-                    excerpt = " ".join((item.get("context_excerpt") or item.get("excerpt") or "").split())[:120]
-                    evidence.append(f"{item['source_name']}《{item['title']}》 {excerpt}".strip())
-                    citation = {
-                        "title": item["title"],
-                        "published_at": _format_published_date(item["published_at"]),
-                        "source_name": item["source_name"],
-                        "source_url": item["source_url"],
-                    }
-                    if citation not in citations:
-                        citations.append(citation)
-        elif tool_name == "get_watchlist_brief":
-            items = data.get("items") or []
-            if items:
-                for item in items[:3]:
-                    tags = "、".join(item.get("anomaly_tags") or [])
-                    evidence.append(
-                        f"自选异动 {item['symbol']}（{item['name']}）[{tags}]："
-                        f"涨跌幅 {item.get('pct_chg') or '--'}%，{item.get('attribution', '')}"
-                    )
-                    for cit in item.get("citations") or []:
-                        if cit not in citations:
-                            citations.append(cit)
-            elif data.get("watchlist_count", 0) > 0:
-                evidence.append(
-                    f"截至 {data.get('trade_date') or '最新交易日'}，自选池共 {data['watchlist_count']} 只标的，暂无触发异动阈值的标的。"
-                )
+        elif tool_name in ("get_market_news", "search_announcements", "get_watchlist_brief"):
+            from .evidence import public_facts
+
+            for fact, refs in public_facts(tool_name, data):
+                evidence.append(fact)
+                citations.extend(refs)
         elif tool_name == "search_symbol":
             items = data.get("items") or []
             if items:
@@ -934,7 +893,8 @@ class CopilotAgent:
                 requested=_extract_symbol_from_text(state["message"]) or state.get("symbol")
                 if not requested or res.data.get("symbol",requested)==requested:
                     self._collect_evidence(tool_name, res.data, ev_list, cit_list)
-                    cit_list=[dict(cit,_supports=tuple(ev_list)) for cit in cit_list]
+                    for cit in cit_list:
+                        cit.setdefault("_supports", tuple(ev_list))
                 return idx, msg, ev_list, cit_list, end_event
 
             def emit(result):
@@ -1178,6 +1138,7 @@ class CopilotAgent:
         reducer_keys = ("messages", "tool_events", "evidence", "citations")
         emitted_tool_events_live = False
         sent=""
+        first_visible_ms = None
 
         # LangGraph physical recursion ceiling acts as the outermost safety fuse.
         recursion_limit = max(25, self.max_steps * 2 + 6)
@@ -1191,6 +1152,8 @@ class CopilotAgent:
                     continue
                 kind = payload.get("type")
                 if kind=="checked_sentence":
+                    if first_visible_ms is None:
+                        first_visible_ms = int((time.perf_counter()-started)*1000)
                     sent+=payload["delta"]
                     yield "token",{"delta":payload["delta"]}
                 if kind == "tool_event":
@@ -1214,18 +1177,44 @@ class CopilotAgent:
 
         evidence = final_state.get("evidence") or []
         from .evidence import publish_text
+
         requested = _extract_symbol_from_text(message) or symbol
         if not requested:
-            requested=next((f.split("（")[0] for f in evidence if "（" in f and f.split("（")[1].split("）")[0] in message and re.match(r"^\d{6}\.",f)),None)
-        text,checked = publish_text(message,final_state["draft_text"],evidence,requested)
+            requested = next(
+                (
+                    f.split("（")[0]
+                    for f in evidence
+                    if "（" in f and f.split("（")[1].split("）")[0] in message and re.match(r"^\d{6}\.", f)
+                ),
+                None,
+            )
+        refs = final_state["card"]["citations"]
+        listing = None
+        if requested and any(c.get("_tool") == "get_market_news" and not c.get("_symbol") for c in refs):
+            listing = self.toolbox.service.catalog.get(requested)
+        text, checked = publish_text(
+            message,
+            final_state["draft_text"],
+            evidence,
+            requested,
+            refs,
+            listing.name if listing else None,
+        )
         if sent and not text.startswith(sent):
-            text=sent+text
-        final_state["draft_text"]=text
+            text = sent + text
+        final_state["draft_text"] = text
         if checked is not None:
-            evidence=checked
-            final_state["card"].update(facts=checked,headline=checked[0] if checked else text,
-                citations=[c for c in final_state["card"]["citations"] if set(c.get("_supports",())) & set(checked)])
-            usage["visible_ttft_ms"]=int((time.perf_counter()-started)*1000)
+            evidence = checked
+            final_state["card"].update(
+                facts=checked,
+                headline=checked[0] if checked else text,
+                citations=[
+                    c for c in final_state["card"]["citations"] if set(c.get("_supports", ())) & set(checked)
+                ],
+            )
+        usage["visible_ttft_ms"] = (
+            first_visible_ms if first_visible_ms is not None else int((time.perf_counter() - started) * 1000)
+        )
 
         card = dict(final_state.get("card") or {})
         headline = str(card.get("headline") or "")
@@ -1240,7 +1229,7 @@ class CopilotAgent:
         sanitized_card = {
             "headline": headline or "暂未查到足够公开证据",
             "facts": sanitized_facts,
-            "citations": [{k:v for k,v in c.items() if k!="_supports"} for c in card.get("citations") or []],
+            "citations": [{k:v for k,v in c.items() if not k.startswith("_")} for c in card.get("citations") or []],
             "follow_ups": card.get("follow_ups") or [],
             "disclaimer": DISCLAIMER,
         }

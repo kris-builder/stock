@@ -1,13 +1,13 @@
 """Publish deterministic tool facts. Model text never supplies a financial value."""
 
 import re
-from datetime import time
+from datetime import datetime, time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from .market import SHANGHAI
 
 FINANCIAL = re.compile(
-    r"营收|财务|年报|同比|环比|利润|增长|涨跌|现金流|股价|股票|行情|收盘|毛利|收入|投产|估值|持仓|公告|涨停|下跌|上涨|收益|分红|证券|投资|净值|股东|季度|融资|市值|基金|[万亿千]元|[%％]|\d{6}|ROE|ETF|\bP[EB]\b",
+    r"快讯|自选|简报|异动|营收|财务|年报|同比|环比|利润|增长|涨跌|现金流|股价|股票|行情|收盘|毛利|收入|投产|估值|持仓|公告|涨停|下跌|上涨|收益|分红|证券|投资|净值|股东|季度|融资|市值|基金|[万亿千]元|[%％]|\d{6}|ROE|ETF|\bP[EB]\b",
     re.IGNORECASE,
 )
 UNSAFE = re.compile(
@@ -63,12 +63,82 @@ def period_matches(question, period):
     return True
 
 
-def publish_text(question, draft, facts, symbol):
-    if not (symbol or FINANCIAL.search(question + draft) or FOLLOW.search(question) or UNSAFE.search(draft)):
+def public_facts(tool, data):
+    from .research_sources import stamp, visible
+
+    if data.get("status", "OK") != "OK":
+        return
+    for item in data.get("items", [])[:3]:
+        symbol = item.get("symbol") or data.get("symbol")
+        if item.get("content_kind") in ("directory_placeholder", "legacy_unverified", "snippet_only"):
+            continue
+        if tool == "get_watchlist_brief":
+            if not symbol or "巨潮资讯网法定信息披露" in item.get("attribution", ""):
+                continue
+            tags = "、".join(item.get("anomaly_tags") or [])
+            fact = f"自选异动 {symbol}（{item['name']}）[{tags}]：涨跌幅 {item.get('pct_chg') or '--'}%，{item.get('attribution', '')}"
+            refs = item.get("citations") or []
+        else:
+            if tool == "search_announcements":
+                text = item.get("context_excerpt") or item.get("excerpt") or ""
+                if not symbol or "巨潮资讯网法定信息披露" in text:
+                    continue
+                fact = f"{item['source_name']}《{item['title']}》 {' '.join(text.split())[:120]}"
+            else:
+                fact = f"财经快讯《{item['title']}》：{item.get('summary', '')[:100]}"
+            refs = [item]
+        valid = []
+        for ref in refs:
+            if not all(ref.get(k) for k in ("title", "source_url", "published_at")):
+                continue
+            try:
+                published = stamp(ref.get("published_instant") or ref["published_at"])
+            except (TypeError, ValueError):
+                continue
+            if not published.tzinfo:
+                published = published.replace(tzinfo=SHANGHAI)
+            if not visible(published, datetime.now(SHANGHAI), ref.get("published_precision")):
+                continue
+            valid.append(
+                {
+                    **{k: ref.get(k) for k in ("title", "source_name", "source_url", "published_at")},
+                    "_supports": (fact,),
+                    "_tool": tool,
+                    "_symbol": symbol,
+                }
+            )
+        if valid:
+            yield fact, valid
+
+
+def publish_text(question, draft, facts, symbol, citations=(), listing_name=None):
+    public = {f: c for c in citations if c.get("_tool") for f in c["_supports"]}
+    if not (
+        public
+        or symbol
+        or FINANCIAL.search(question + draft)
+        or FOLLOW.search(question)
+        or UNSAFE.search(draft)
+    ):
         return draft, None
     years = re.findall(r"(?<!\d)20\d{2}(?!\d)", question)
     valid = []
     for fact in facts:
+        if fact in public:
+            ref = public[fact]
+            if symbol and ref["_symbol"] != symbol and (
+                ref["_symbol"] or not (symbol[:6] in fact or (listing_name and listing_name in fact))
+            ):
+                continue
+            if UNSAFE.search(fact) or re.search(
+                "营收|同比|环比|净利润|现金流|毛利率|ROE|原表|页码", question
+            ):
+                continue
+            if years and not all(y in fact for y in years):
+                continue
+            if fact not in valid:
+                valid.append(fact)
+            continue
         if not re.match(r"^\d{6}\.(SZ|SH|BJ)（", fact) or UNSAFE.search(fact):
             continue
         if not symbol or not fact.startswith(symbol + "（"):

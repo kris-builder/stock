@@ -59,5 +59,5 @@
 - **缓存实例** `redis-cache`（`allkeys-lru`）存放行情 `quote:snap:{symbol}`、证券目录刷新标记及报告缓存。日线缺失或过期时默认先用 BaoStock 获取，失败回退 AKShare。
 - **锁实例** `redis-lock`（`noeviction`）存放 `lock:sync:{symbol}` 等短 TTL 单飞锁。行情同步额外持有 PostgreSQL 会话级 `pg_advisory_lock`，覆盖锁过期或 Redis 重启时的并发窗口。
 - **运行互斥** 使用 `lock:chat:{conversation_id}` 和 worker_id、run_id 组合令牌，按令牌续期和释放。PG 加锁依次为用户记忆、目标、会话、目标行、任务行、聊天租约行。租约与硬截止取先到者，宽限期只推迟回收。外部调用在事务外执行。
-- **每日简报缓存**使用 `brief:eod:v2:{trade_date}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
+- **每日简报缓存**使用 `brief:eod:v3:{trade_date}:{version}:{symbols}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
 - **部署档**以本地生产级 Compose 为主，2C2G 为 Phase 6 可选轻量档。

@@ -41,6 +41,7 @@ def report(period, revenue, profit, cost, equity, cash, pe=None, pb=None):
         date.fromisoformat(period), *numbers,
         "akshare_financial_abstract", f"{period} 财报", "https://example.test/financials",
         datetime.fromisoformat("2026-10-25T00:00:00+08:00") if period == "2026-09-30" else None,
+        valuation_date=date(2026, 9, 30) if pe is not None else None,
     )
 
 

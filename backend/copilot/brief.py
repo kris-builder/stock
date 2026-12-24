@@ -164,7 +164,9 @@ class EodBriefService:
         citations = []
         for item in hits:
             citation = {field: item[field] for field in CITATION_FIELDS}
-            citation["published_at"] = _format_published_date(item["published_at"])
+            published = item["published_at"]
+            citation["published_instant"] = published.isoformat() if isinstance(published,datetime) else published
+            citation["published_at"] = _format_published_date(published)
             if citation not in citations:
                 citations.append(citation)
         first = hits[0]

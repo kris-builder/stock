@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from datetime import date
+from datetime import date, datetime, time
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -72,7 +72,7 @@ def record(c, sym, item):
             item.published_at,
             "timestamp"
             if a.get("announcementTime")
-            and item.published_at.hour + item.published_at.minute + item.published_at.second
+            and item.published_at.astimezone(SHANGHAI).time() != time.min
             else "date_only",
             date(int(m[1]), 12, 31) if m else None,
             a.get("announcementId"),
@@ -246,7 +246,7 @@ def original(db, service, sym, q, end, fetch):
                 order by content_version desc limit 1""",
                 (row["id"], end),
             ).fetchone()
-        if prior and end.date() < date.today():
+        if prior and end < datetime.now(SHANGHAI):
             raw, final = bytes(prior["raw_bytes"]), prior["final_url"]
         else:
             raw, final = fetch(lambda: download(url))

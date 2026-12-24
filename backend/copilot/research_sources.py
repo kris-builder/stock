@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from .announcements import Announcements
 from .financial_source import REPORT_TYPES
-from .financials import compute_metric, growth_pct
+from .financials import compute_metric, growth_pct, visible_valuation
 from .market import SHANGHAI as SH
 from .market import quote
 
@@ -119,9 +119,7 @@ def financial(rows, end):
     items = []
     for period, x in sorted(history.items(), reverse=True):
         prior = history.get(period.replace(year=period.year - 1))
-        if not x.get("valuation_date") or x["valuation_date"] > end.date():
-            x = dict(x, pe_ttm=None, pb=None)
-        metric = compute_metric(x, history)
+        metric = compute_metric(visible_valuation(x, end), history)
         metric["divergent"] = divergent(x, prior)
         growth = growth_pct(x["operating_cash_flow"], prior["operating_cash_flow"]) if prior else None
         metric["operating_cashflow_yoy_pct"] = quote(growth)
@@ -206,6 +204,7 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         ][-30:]
         if not bars:
             return []
+        volumes = [Decimal(b["volume"]) for b in bars if b["volume"] is not None]
         return [
             {
                 "title": sym + " 不复权日线",
@@ -214,7 +213,7 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
                 "bars": bars,
                 "high": str(max(Decimal(x["high"]) for x in bars)),
                 "low": str(min(Decimal(x["low"]) for x in bars)),
-                "mean_volume": str(sum(Decimal(x["volume"]) for x in bars) / len(bars)),
+                "mean_volume": str(sum(volumes) / len(volumes)) if volumes else None,
             }
         ]
     if tool == FINANCE:
@@ -224,9 +223,6 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
              from financial_metric_revision where symbol=%s and observed_at<=%s and published_at<=%s order by observed_at,revision_seq""",
                 (sym, end, end),
             ).fetchall()
-        if not rows and (end.date() == datetime.now(SH).date()):
-            # Sync for future cutoffs only. Never backdate the first observation.
-            fetch(lambda: s.financials._reports(sym))
         items = financial(rows, end)
         from .evidence import period_matches
 

@@ -60,3 +60,18 @@
 - 现金流单元格定位覆盖有明确合并表头、单位、年度和同页或下一页行的文本年报，其他口径、扫描件和复杂跨页降级。原始 PDF 完整留存，结构化表格仅提取目标相关页。首次官方原件依赖法定披露与发行人校验，无法证明本地首次抓取以前同 URL 从未替换。
 - 搜索默认关闭。SearXNG 未联真实实例。只识别明确发布日期、发布元数据及已核实的官网模板。去重按规范化摘录，矛盾按方向词和现金流对照，未做语义级事实裁决。没有 OCR 或浏览器。系统同步 DNS 与第三方库阻塞不保证可抢占。
 - 金融回复保守重建，解释和假设无可靠输入则为空。工具未决时不发草稿，明确无工具的短问候可提前发送，其余按最终内容分句。自由文本识别仍可能漏检或误拒。可见首字耗时记录在提交前，未含客户端网络延时。未运行全仓 CI，无推送或合并。
+
+## 一审返修验证记录（2026-12-24）
+
+针对独立只读一审全部 7 项发现（2 High / 4 Medium / 1 Low）完成修复并核验闭合：
+- 主聊工具事实发布与精度：`evidence.py` 新增 `public_facts()`，`publish_text()` 支持来源元数据与公司名匹配，放行合法公告/快讯/简报事实并继续拦截无证据、错标与目录占位声明；`mcp_server.py` / `agent.py` 保留精确 `published_at` 与 `published_precision`，`brief.py` 补 `published_instant`。
+- 盘中估值与冷启动预算：`financials.py` 新增 `visible_valuation()` 并在 `Financials.read()` 与 `research_sources.financial()` 统一按 `Asia/Shanghai` 15:00 口径隔离当日收盘 PE/PB；`research_sources.collect(FINANCE)` 移除历史缺版本时的无效同步预扣。
+- 边界与文档同步：更新 `docs/DATABASE.md:62` 为 `brief:eod:v3:{trade_date}:{version}:{symbols}`；`public_web.py` 补齐缺失 `Location`、大小写不敏感 `Content-Encoding` 与非 ISO 日期降级；`akshare_worker.py` 为 AKShare 回退加独立异常保护；`009_research_sources.sql` 与 `disclosures.py` 修正上海时区零点精度与当日历史截点复用；`deadline.py` 支持 `cap`，`agent.py` 全路径记录 `visible_ttft_ms`，`research_sources.py` 保护 `volume IS NULL`。
+
+| 验证命令 | 退出码与结果 | 日志 |
+| --- | --- | --- |
+| `python -m pytest -q backend/tests/test_copilot_p5_ticket05b.py` | 0，48 passed（21.35s，真实 PG + 双 Redis DB 11） | `logs/05b-only.log` |
+| `python -m pytest -q backend/tests/test_copilot_p5_ticket05b.py ... test_copilot_p5_ticket03b.py`（8 套件全量定向回归） | 0，171 passed（257.19s，真实 PG + 双 Redis DB 11） | `logs/05b-fix-reg.log` |
+| `python -m backend.copilot.research_eval --dataset backend/copilot/evals/golden_05b.json` | 0，40/40（依据率 11/11、引用可定位 11/11、召回 11/11、误拒 0/11、failures=0） | `logs/05b-fix-eval.log` |
+| `ruff check backend/copilot backend/tests/test_copilot_p5_ticket05b.py scripts/smoke_p5_05b.py` | 0，All checks passed | `logs/05b-fix-lint.log` |
+| `node scripts/sync-doc-toc.mjs` | 0，`docs/ORCHESTRATOR.md` 保持未修改 | `logs/05b-fix-docs.log` |

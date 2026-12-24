@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
 from redis import Redis
@@ -11,7 +11,7 @@ from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase
 from .deadline import remaining
 from .financial_source import REPORT_TYPES, FinancialSource
-from .market import quote
+from .market import SHANGHAI, quote
 from .sources import SourceFailure
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,13 @@ def quarter_profit(period: date, history: dict[date, dict]) -> Decimal | None:
     return cumulative - previous if previous is not None else None
 
 
+def visible_valuation(row: dict, end: datetime) -> dict:
+    day = row.get("valuation_date")
+    if day and datetime.combine(day, time(15), SHANGHAI) <= end.astimezone(SHANGHAI):
+        return row
+    return dict(row, pe_ttm=None, pb=None)
+
+
 def compute_metric(row: dict, history: dict[date, dict]) -> dict:
     period = row["report_period"]
     prior = history.get(period.replace(year=period.year - 1), {})
@@ -97,8 +104,9 @@ class Financials:
         listing = self.catalog.get(symbol)
         asset_type = listing.asset_type if listing else infer_asset_type(symbol)
         rows = self._reports(symbol) if asset_type == "stock" else []
+        end = datetime.now(SHANGHAI)
         rows = [
-            row for row in rows
+            visible_valuation(row, end) for row in rows
             if (row["report_period"].month, row["report_period"].day) in REPORT_TYPES
             and any(row[field] is not None for field in ("revenue", "net_profit", "operating_cash_flow"))
         ]
@@ -115,7 +123,7 @@ class Financials:
         }
         if verify and latest:
             from .research_sources import financial
-            verified=financial(rows,datetime.now(UTC))
+            verified = financial(rows, end)
             if verified and verified[0]["report_period"]==latest["report_period"]:
                 response["verified_metric"]=verified[0]["metric"]
         if latest:

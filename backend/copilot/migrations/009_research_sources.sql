@@ -61,7 +61,8 @@ BEGIN
  IF NEW.content_markdown LIKE '%巨潮资讯网法定信息披露%' THEN
  NEW.source_category:='official_disclosure'; NEW.content_kind:='directory_placeholder';
  INSERT INTO announcement_directory(symbol,title,source_name,detail_url,published_at,published_precision)
- VALUES(NEW.symbol,NEW.title,NEW.source_name,NEW.source_url,NEW.published_at,'date_only') ON CONFLICT DO NOTHING;
+ VALUES(NEW.symbol,NEW.title,NEW.source_name,NEW.source_url,NEW.published_at,
+ CASE WHEN (NEW.published_at AT TIME ZONE 'Asia/Shanghai')::time = time '00:00' THEN 'date_only' ELSE 'timestamp' END) ON CONFLICT DO NOTHING;
  ELSIF NEW.source_name='东方财富基金公告' THEN
  NEW.source_category:='fund_disclosure'; NEW.content_kind:='directory_placeholder';
  ELSIF NEW.source_name ~ '东财|财联社|东方财富' OR NEW.source_url ~ '^https?://(finance.eastmoney.com|www.cls.cn)/' THEN

@@ -153,14 +153,17 @@ def announcements(akshare, code, asset_type, limit=15, start_date=None, end_date
             items.extend(cninfo(code,start_str,end_str,limit))
         except Exception:
             logging.getLogger(__name__).exception("provider unavailable")
-            df = akshare.stock_zh_a_disclosure_report_cninfo(
-                symbol=code, market="沪深京", start_date=start_str, end_date=end_str,
-            )
-            if df is not None and len(df):
-                rows = df.to_dict("records")
-                rows.sort(key=lambda r: _day_str(r.get("公告时间")), reverse=True)
-                for row in rows[:limit]:
-                    items.append({"kind": "cninfo_disclosure", "row": row})
+            try:
+                df = akshare.stock_zh_a_disclosure_report_cninfo(
+                    symbol=code, market="沪深京", start_date=start_str, end_date=end_str,
+                )
+                if df is not None and len(df):
+                    rows = df.to_dict("records")
+                    rows.sort(key=lambda r: _day_str(r.get("公告时间")), reverse=True)
+                    for row in rows[:limit]:
+                        items.append({"kind": "cninfo_disclosure", "row": row})
+            except Exception:
+                logging.getLogger(__name__).exception("AKShare disclosure fallback failed")
 
     news_cap = max(0, int(news_limit))
     if news_cap > 0:

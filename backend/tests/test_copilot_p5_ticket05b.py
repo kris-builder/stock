@@ -79,9 +79,17 @@ def test_upgrade_versions(stack):
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','2024年年度报告','https://www.cninfo.com.cn','2025-03-15 00:00+08','来源：巨潮资讯网法定信息披露')""")
+        c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
+          ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
     assert db.migrate() == ["009_research_sources.sql"]
     with db.connect() as c:
-        row = c.execute("select * from announcement_directory").fetchone()
+        assert (
+            c.execute(
+                "select published_precision from announcement_directory where title='临时公告'"
+            ).fetchone()["published_precision"]
+            == "timestamp"
+        )
+        row = c.execute("select * from announcement_directory where title='2024年年度报告'").fetchone()
         assert row["published_precision"] == "date_only"
         assert (
             c.execute("select content_kind from announcement_chunk").fetchone()["content_kind"]
@@ -266,3 +274,293 @@ def test_event_date_not_publication():
         ]
         == "unknown"
     )
+
+
+@pytest.mark.parametrize("tool", ["search_announcements", "get_market_news", "get_watchlist_brief"])
+def test_review_public_facts(tool):
+    from backend.copilot.agent import CopilotAgent
+
+    sym = "300750.SZ"
+    cit = {
+        "title": "宁德时代扩产",
+        "source_url": "https://example.org",
+        "source_name": "巨潮",
+        "published_at": "2025-03-15T09:00:00+08:00",
+    }
+    item = {
+        **cit,
+        "symbol": sym,
+        "name": "宁德时代",
+        "content_kind": "full_text",
+        "excerpt": "拟扩产",
+        "summary": "拟扩产",
+        "pct_chg": "4",
+        "attribution": "同期扩产公告",
+        "citations": [cit],
+    }
+
+    def answer(row):
+        facts, refs = [], []
+        CopilotAgent._collect_evidence(
+            None,
+            tool,
+            {"status": "OK", "symbol": sym, "trade_date": "2025-03-15", "items": [row]},
+            facts,
+            refs,
+        )
+        return publish_text("300750 公告快讯异动", "营收增长37%", facts, sym, refs)[0]
+
+    assert "扩产" in answer(item) and "37%" not in answer(item)
+    assert "扩产" not in answer({**item, "symbol": "600519.SH"})
+    if tool == "search_announcements":
+        assert "扩产" not in answer({**item, "content_kind": "directory_placeholder"})
+
+
+def test_review_finance_precision(stack):
+    _, s, *_ = stack
+    s.ready()
+    with s.database.connect() as c:
+        c.execute("""insert into financial_metric_snapshot(symbol,report_period,revenue,source_title,source_url,published_at)
+        values('300750.SZ','2024-12-31',120,'年报','https://example.org',(date_trunc('day',now() at time zone 'Asia/Shanghai') at time zone 'Asia/Shanghai')+interval '1 second')""")
+    data = s.toolbox.get_financial_metrics("300750.SZ")
+    facts, refs = [], []
+    s.agent._collect_evidence("get_financial_metrics", data, facts, refs)
+    assert facts and refs[0]["published_precision"] == "timestamp" and "00:00:01" in refs[0]["published_at"]
+
+
+@pytest.mark.parametrize(("hour", "allowed"), [(1, False), (14, False), (15, True)])
+def test_review_close(hour, allowed, monkeypatch):
+    from datetime import UTC, date
+    from decimal import Decimal
+
+    from backend.copilot.research_sources import financial
+
+    row = {
+        "report_period": date(2024, 12, 31),
+        "source_url": "url",
+        "source_title": "title",
+        "published_at": END.replace(day=1),
+        "updated_at": END.replace(day=1),
+        "revenue": Decimal(1),
+        "net_profit": None,
+        "operating_cash_flow": None,
+        "equity": None,
+        "operating_cost": None,
+        "valuation_date": END.date(),
+        "pe_ttm": Decimal(10),
+        "pb": Decimal(1),
+    }
+    m = financial([row], END.replace(hour=hour))[0]["metric"]
+    assert (m["pe_ttm"] is not None) == allowed and (m["pb"] is not None) == allowed
+    assert m == financial([row], END.replace(hour=hour).astimezone(UTC))[0]["metric"]
+    from unittest.mock import Mock
+
+    from backend.copilot import financials
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return END.replace(hour=hour).astimezone(tz)
+
+    monkeypatch.setattr(financials, "datetime", Clock)
+    service = Mock()
+    service.catalog.get.return_value = Listing("300750.SZ", "宁德时代", "stock")
+    service._reports.return_value = [dict(row, source_name="年报")]
+    result, latest = financials.Financials.read(service, "300750.SZ", 1, verify=True)
+    for item in (result["metrics"][0], result["verified_metric"], latest):
+        assert (item["pe_ttm"] is not None) == allowed and (item["pb"] is not None) == allowed
+
+
+def test_review_cold(stack, monkeypatch):
+    from backend.copilot.research_sources import FINANCE, SH, collect
+
+    s = stack[1]
+    s.ready()
+    monkeypatch.setattr(s.research, "call", lambda *_a, **_k: pytest.fail("wasted search"))
+    assert not collect(
+        s.research,
+        None,
+        {"as_of": datetime.now(SH), "symbol": "300750.SZ", "spec": {"scope": [FINANCE]}},
+        FINANCE,
+        "营收",
+        "gather",
+    )
+
+
+def test_review_doc():
+    assert (
+        "brief:eod:v3:{trade_date}:{version}:{symbols}"
+        in Path("docs/DATABASE.md").read_text(encoding="utf8").splitlines()[61]
+    )
+
+
+@pytest.mark.parametrize("encoding", [None, "IDENTITY", ""])
+def test_review_http(monkeypatch, encoding):
+    import httpx
+
+    from backend.copilot.public_web import download
+
+    real = httpx.Client
+
+    def handler(request):
+        if encoding is None:
+            return httpx.Response(302)
+        return httpx.Response(200, headers={"content-encoding": encoding}, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    if encoding is None:
+        with pytest.raises(ValueError, match="missing_location"):
+            download("https://8.8.8.8", admin=False)
+    else:
+        assert download("https://example.org", admin=True)[0] == b"ok"
+
+
+def test_review_date():
+    assert (
+        parse_page('<meta name="publishdate" content="2025年3月15日"><article>' + "材料" * 50 + "</article>")[
+            "published_precision"
+        ]
+        == "unknown"
+    )
+
+
+def test_review_double_failure(monkeypatch):
+    from unittest.mock import Mock
+
+    from backend.copilot import disclosures
+    from backend.copilot.akshare_worker import announcements
+
+    monkeypatch.setattr(disclosures, "cninfo", Mock(side_effect=RuntimeError()))
+    ak = Mock()
+    ak.stock_zh_a_disclosure_report_cninfo.side_effect = RuntimeError()
+    assert announcements(ak, "300750", "stock", news_limit=0) == []
+
+
+def test_review_directory(stack):
+    from datetime import UTC
+
+    from backend.copilot.disclosures import record
+    from backend.copilot.market_intel import AnnouncementSyncItem
+
+    db = stack[1].database
+    db.migrate()
+    with db.connect() as c:
+        record(
+            c,
+            "300750.SZ",
+            AnnouncementSyncItem(
+                "年报", END.replace(hour=0).astimezone(UTC), "巨潮", "url", "", {"announcementTime": 1}
+            ),
+        )
+        assert (
+            c.execute("select published_precision from announcement_directory").fetchone()[
+                "published_precision"
+            ]
+            == "date_only"
+        )
+
+
+def test_review_intraday_reuse(stack, monkeypatch):
+    from backend.copilot import disclosures
+    from backend.copilot.research_sources import SH
+
+    s = stack[1]
+    db = s.database
+    db.migrate()
+    url = "https://static.cninfo.com.cn/test.pdf"
+    with db.connect() as c:
+        row = c.execute(
+            """insert into announcement_directory(symbol,title,source_name,detail_url,attachment_url,published_at,published_precision)
+        values('300750.SZ','2024年年度报告','巨潮',%s,%s,'2025-03-15','date_only') returning *""",
+            (url, url),
+        ).fetchone()
+    store(db, row, url, url, b"old", [])
+    monkeypatch.setattr(disclosures, "download", lambda _: pytest.fail("refetched"))
+    monkeypatch.setattr(disclosures, "extract", lambda *_: [])
+    disclosures.original(db, s, row["symbol"], "2024年报现金流", datetime.now(SH), lambda f: f())
+
+
+def test_review_timeout():
+    import httpx
+
+    from backend.copilot.deadline import post_json
+
+    def handler(req):
+        assert req.extensions["timeout"]["read"] <= 0.25
+        return httpx.Response(200, json={"ok": True})
+
+    token = deadline_monotonic.set(monotonic() + 5)
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as c:
+            assert post_json(c, "https://example.org", cap=0.25)["ok"]
+    finally:
+        deadline_monotonic.reset(token)
+
+
+def test_review_greeting(stack):
+    import json
+
+    s = stack[1]
+
+    class Model:
+        def chat_stream(self, *_):
+            yield {"type": "delta", "delta": "你好！"}
+            yield {"type": "done", "content": "你好！", "finish_reason": "stop"}
+
+    s.agent.chat_llm = Model()
+    frames = list(s.agent.stream_chat("你好", conversation_id="hello"))
+    assert json.loads(frames[-1].split("data:")[1])["usage"]["visible_ttft_ms"] >= 0
+
+
+def test_review_volume(stack):
+    from backend.copilot.research_sources import MARKET, collect
+
+    s = stack[1]
+    s.ready()
+    with s.database.connect() as c:
+        c.execute(
+            "insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close) values('300750.SZ','2025-04-15','raw',1,1,1,1)"
+        )
+    assert (
+        collect(
+            s.research,
+            None,
+            {"as_of": END, "symbol": "300750.SZ", "spec": {"scope": [MARKET]}},
+            MARKET,
+            "行情",
+            "gather",
+        )[0]["mean_volume"]
+        is None
+    )
+
+
+def test_review_real_news_shape():
+    from backend.copilot.evidence import public_facts
+
+    item = {
+        "title": "宁德时代拟扩产",
+        "summary": "材料",
+        "source_name": "财联社",
+        "source_url": "https://example.org/news",
+        "published_at": END.isoformat(),
+    }
+    facts, refs = next(public_facts("get_market_news", {"items": [item]}))
+    assert "拟扩产" in publish_text("最新快讯", "草稿", [facts], "300750.SZ", refs, "宁德时代")[0]
+    assert "拟扩产" not in publish_text("最新快讯", "草稿", [facts], "600519.SH", refs, "贵州茅台")[0]
+    assert "草稿" not in publish_text("最新快讯", "草稿", [], None)[0]
+
+
+def test_review_brief_placeholder():
+    from backend.copilot.evidence import public_facts
+
+    row = {
+        "symbol": "300750.SZ",
+        "name": "宁德时代",
+        "pct_chg": "4",
+        "attribution": "来源：巨潮资讯网法定信息披露",
+        "citations": [
+            {"published_at": END.isoformat(), "title": "年报", "source_url": "https://example.org"}
+        ],
+    }
+    result = list(public_facts("get_watchlist_brief", {"items": [row], "trade_date": "2025-04-17"}))
+    assert all("法定信息披露" not in f for f, _ in result)

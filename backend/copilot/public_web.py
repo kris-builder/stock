@@ -61,10 +61,13 @@ def download(url, *, admin=False, limit=None):
                 timeout=remaining(stop - monotonic()),
             ) as r:
                 if r.is_redirect and not admin:
-                    url = urljoin(str(u), r.headers["location"])
+                    location = r.headers.get("location")
+                    if not location:
+                        raise ValueError("missing_location")
+                    url = urljoin(str(u), location)
                     continue
                 r.raise_for_status()
-                if r.headers.get("content-encoding", "identity") != "identity":
+                if r.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
                     raise ValueError("unsupported_encoding")
                 body = bytearray()
                 for chunk in r.iter_raw():
@@ -136,8 +139,11 @@ def parse_page(raw, host=""):
         value = m[1] if m else ""
     ts = None
     if value:
-        ts = datetime.fromisoformat(re.sub("[年月/]", "-", value.replace("日", "")))
-        if not ts.tzinfo:
+        try:
+            ts = datetime.fromisoformat(value)
+        except ValueError:
+            ts = None
+        if ts and not ts.tzinfo:
             ts = ts.replace(tzinfo=SHANGHAI)
     return {
         "title": title,

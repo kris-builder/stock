@@ -65,7 +65,9 @@ def test_multi_turn_protocol_idempotency_and_usage(stack):
     ]
     assert rows[0]["content"] == "first"
     assert rows[0]["payload_json"]["model_content"] == model.prompts[2][1]["content"]
-    assert rows[-1]["usage_json"] == second["done"]["usage"] == {
+    assert rows[-1]["usage_json"] == second["done"]["usage"]
+    assert second["done"]["usage"].pop("visible_ttft_ms") >= 0
+    assert second["done"]["usage"] == {
         "prompt_tokens": 80, "prompt_cache_hit_tokens": 32, "prompt_cache_miss_tokens": 48,
         "completion_tokens": 5, "ttft_ms": 11, "model": "fixture",
     }

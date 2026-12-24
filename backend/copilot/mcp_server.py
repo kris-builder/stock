@@ -99,10 +99,12 @@ class CopilotToolbox:
                 return profile
         result,latest=self.service.financials.read(canon,periods,verify=True)
         if latest and result.get("verified_metric") and latest.get("source_name"):
+            published = latest["published_at"].astimezone(SHANGHAI)
             result["citation"] = {
                 "title": latest["source_title"], "source_name": latest["source_name"],
                 "source_url": latest["source_url"],
-                "published_at": latest["published_at"].astimezone(SHANGHAI).date().isoformat(),
+                "published_at": published.isoformat(),
+                "published_precision": "date_only" if published.time() == time.min else "timestamp",
             }
         return result
 
