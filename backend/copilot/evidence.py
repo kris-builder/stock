@@ -142,6 +142,24 @@ def publish_text(question, draft, facts, symbol, citations=(), listing_name=None
                 ref["_symbol"] or not (symbol[:6] in fact or (listing_name and listing_name in fact))
             ):
                 continue
+            if ref["_tool"] == "read_research_report":
+                period = ref.get("report_period")
+                if UNSAFE.search(fact) or (
+                    years and not all(y in fact or y in (period or "") for y in years)
+                ):
+                    continue
+                if re.search("原表|哪一?页|页码", question) and not ref.get("cell"):
+                    continue
+                if period and not period_matches(question, period):
+                    continue
+                if any(
+                    key in question and key not in fact
+                    for key in ("现金流", "净利润", "营收", "毛利率", "同比")
+                ):
+                    continue
+                if fact not in valid:
+                    valid.append(fact)
+                continue
             if UNSAFE.search(fact) or re.search(
                 "营收|同比|环比|净利润|现金流|毛利率|ROE|原表|页码", question
             ):
@@ -305,3 +323,37 @@ def render_metrics(symbol, metric, citation, end):
         if supported_claim(claim, snapshot, end):
             facts.append(f"{label} {value}{unit}")
     return period + " " + "，".join(facts) if facts else ""
+
+def report_facts(data):
+    from .research_sources import stamp, visible
+
+    refs = {r["evidence_id"]: r for r in data.get("evidence_refs", [])}
+    for finding in data.get("verified_findings", []):
+        ref = refs.get(finding["evidence_id"])
+        if not ref or not ref.get("source_url") or not ref.get("title"):
+            continue
+        if not visible(
+            ref.get("published_at"),
+            stamp(data["as_of"]),
+            ref.get("published_precision"),
+        ):
+            continue
+        fact = finding["fact"]
+        if (cell := ref.get("cell")) and any(
+            str(cell[k]) not in fact
+            for k in ("current", "prior", "row", "page_number", "unit")
+        ):
+            continue
+        yield (
+            fact,
+            {
+                **ref,
+                "_tool": "read_research_report",
+                "_symbol": data["symbol"],
+                "_supports": (fact,),
+                "source_name": "研究报告",
+                "report_id": data["report_id"],
+                "section": data["section"],
+                "page": data["page"],
+            },
+        )

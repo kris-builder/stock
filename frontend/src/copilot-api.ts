@@ -26,6 +26,8 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
 
   const keys = createIdempotencyKeys();
   return {
+    messages: (id: string, signal?: AbortSignal) => json<{items: import('./copilot-contract').HistoryMessage[]}>(
+      '/conversations/' + encodeURIComponent(id) + '/messages', { signal }),
     research: <T>(path: string, signal?: AbortSignal) => json<T>('/research/' + path, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) }),
     async writeResearch<T>(path: string, body: object, method = 'POST') {
       const scope = method + ' ' + path;

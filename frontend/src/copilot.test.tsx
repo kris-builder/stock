@@ -111,7 +111,7 @@ describe('投研搭子工作台', () => {
     expect(host.querySelector('main h1')?.textContent).toBe('投研搭子');
     expect(host.textContent).toContain('加入关注的 A 股或 ETF');
     expect(host.textContent).not.toMatch(/量化模型|因子库|模拟盘|量化风控|量化诊断|行情数仓|策略研发/);
-    expect(transport.mock.calls).toEqual([['/api/copilot/brief/eod', expect.objectContaining({ signal: expect.any(AbortSignal) })]]);
+    expect(transport.mock.calls.map(([url]) => url)).toEqual(['/api/copilot/brief/eod','/api/copilot/conversations/main/messages']);
     await click('添加自选');
     expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('我的自选与持仓');
     expect(host.querySelector('main h1')?.textContent).toBe('我的自选与持仓');
@@ -305,7 +305,7 @@ describe('投研搭子工作台', () => {
       start(controller) { producer = controller; },
     }), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
     const transport = vi.fn(async (path: string, _options?: RequestInit) =>
-      path === '/api/copilot/brief/eod' ? json(brief) : stream());
+      path === '/api/copilot/brief/eod' ? json(brief) : path.endsWith('/messages') ? json({items:[]}) : stream());
     await mount(transport);
 
     const encoder = new TextEncoder();
@@ -318,7 +318,7 @@ describe('投研搭子工作台', () => {
     }
 
     await click(brief.prompt_chips[0]);
-    const request = transport.mock.calls[1];
+    const request = transport.mock.calls.find(([path]) => path.endsWith('/chat/stream'))!;
     expect(request[0]).toBe('/api/copilot/chat/stream');
     expect(request[1]?.method).toBe('POST');
     expect(new Headers(request[1]?.headers).get('Accept')).toBe('text/event-stream');
@@ -374,5 +374,170 @@ describe('投研搭子工作台', () => {
     expect(host.querySelector('.cp-turn:last-child [role="alert"]')?.textContent).toContain('对话事件流在运行结束前断开');
     await type('#copilot-question', '继续提问');
     expect(button('发送').disabled).toBe(false);
+  });
+});
+
+describe('主聊研究回执', () => {
+  const base = { headline: '研究', disclaimer: '', facts: [], citations: [], follow_ups: [] };
+  const pending = { task_id: 'task', symbol: '300750.SZ', status: 'pending' };
+  const terminal = {
+    ...pending,
+    status: 'succeeded',
+    report_id: 'report',
+    plan_id: 'p',
+    plan_version: 2,
+    progress: 100,
+    stage: 'succeeded',
+    supplement_version: 0,
+  };
+  const done = { ...pending, status: 'succeeded', report_id: 'report', summary: '终态摘要' };
+  function history(research: object, callback = false) {
+    return json({
+      items: [
+        { seq: 1, turn_id: 'one', entry_type: 'user_message', content: '研究宁德时代' },
+        { seq: 2, turn_id: 'one', entry_type: 'assistant_final', content: '已收到', card: { ...base, research } },
+        ...(callback
+          ? [
+              {
+                seq: 3,
+                turn_id: 'research_callback:task',
+                entry_type: 'assistant_final',
+                content: '结束',
+                card: { research: done },
+              },
+            ]
+          : []),
+      ],
+    });
+  }
+  it('restores a single terminal card and opens its report', async () => {
+    await mount(async (path) =>
+      path.endsWith('/messages') ? history(pending, true) : path.endsWith('/eod') ? json(brief) : json({ items: [] }),
+    );
+    expect(host.textContent).toContain('研究宁德时代');
+    expect(host.textContent).toContain('终态摘要');
+    expect(host.querySelectorAll('[aria-label="个股研究"]')).toHaveLength(1);
+    expect(host.textContent).not.toContain('停止研究');
+    expect(host.querySelectorAll('.sr-notice')).toHaveLength(0);
+  });
+  it('updates immediately from monitor and reconciles delayed delivery', async () => {
+    vi.useFakeTimers();
+    let delivered = false;
+    await mount(async (path) =>
+      path.endsWith('/messages')
+        ? history(pending, delivered)
+        : path.endsWith('/eod')
+          ? json(brief)
+          : json({ items: [terminal] }),
+    );
+    expect(button('停止研究')).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(button('打开报告')).toBeTruthy();
+    expect(host.textContent).toContain('已完成');
+    expect(host.textContent).not.toMatch(/方案待确认|确认并启动|前往编辑|终态摘要/);
+    delivered = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(host.textContent).toContain('终态摘要');
+    expect(host.querySelectorAll('[aria-label="个股研究"]')).toHaveLength(1);
+    expect(host.querySelectorAll('.sr-notice')).toHaveLength(0);
+  });
+  it.each(['cancelled', 'running', 'succeeded'])('uses server cancellation state %s', async (status) => {
+    await mount(async (path) =>
+      path.endsWith('/messages')
+        ? history(pending)
+        : path.endsWith('/eod')
+          ? json(brief)
+          : path.endsWith('/cancel')
+            ? json({ status, cancel_requested_at: status === 'running' ? 'now' : null })
+            : json({ items: [] }),
+    );
+    await click('停止研究');
+    expect(host.textContent).toContain(
+      status === 'running' ? '正在停止中' : status === 'cancelled' ? '已停止' : '已完成',
+    );
+    if (status !== 'running') expect(host.textContent).not.toContain('正在停止中');
+  });
+  it('starts the confirmed version and monitors its task', async () => {
+    vi.useFakeTimers();
+    const draft = { plan_id: 'p', status: 'needs_confirmation', version: 2, questions: ['海外风险'] };
+    await mount(async (path, init) => {
+      if (path.endsWith('/messages')) return history(draft);
+      if (path.endsWith('/eod')) return json(brief);
+      if (path.endsWith('/plans/p/start')) {
+        expect(JSON.parse(String(init?.body))).toEqual({ expected_version: 2 });
+        return json({ task_id: 'task' });
+      }
+      return json({ items: [terminal] });
+    });
+    await click('确认并启动');
+    expect(button('停止研究')).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    expect(button('打开报告')).toBeTruthy();
+    expect(host.textContent).not.toContain('确认并启动');
+  });
+  it('keeps chapter and report-only links on their own turns', async () => {
+    const items = [done, { ...done, section: 'key_findings' }, { report_id: 'other' }].map((research, i) => ({
+      seq: i + 1,
+      turn_id: String(i),
+      entry_type: 'assistant_final',
+      content: '回答',
+      card: { ...base, research },
+    }));
+    await mount(async (path) => (path.endsWith('/messages') ? json({ items }) : json(brief)));
+    const turns = host.querySelectorAll('.cp-turn');
+    expect(turns[0].textContent).toContain('打开报告');
+    expect(turns[1].textContent).toContain('打开核心发现与已核实事实');
+    expect(turns[2].textContent).toContain('打开报告');
+  });
+  it('does not restore an in-flight user message before agent_start', async () => {
+    vi.useFakeTimers();
+    let sending = false;
+    await mount(async (path) => {
+      if (path.endsWith('/messages')) {
+        const data = await history(pending).json();
+        if (sending)
+          data.items.push({ seq: 3, entry_type: 'user_message', turn_id: 'new', content: brief.prompt_chips[0] });
+        return json(data);
+      }
+      if (path.endsWith('/eod')) return json(brief);
+      if (path.endsWith('/stream')) {
+        sending = true;
+        return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return json({ items: [terminal] });
+    });
+    await click(brief.prompt_chips[0]);
+    expect(sending).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6700);
+    });
+    expect(button('打开报告')).toBeTruthy();
+    expect(host.querySelectorAll('.cp-turn')).toHaveLength(2);
+  });
+  it('requires new confirmation after an edit', async () => {
+    const draft = {
+      plan_id: 'p',
+      status: 'needs_confirmation',
+      version: 1,
+      questions: ['海外风险'],
+      scope: ['get_market_snapshot'],
+      effective_budget: { max_steps: 4 },
+    };
+    await mount(async (path) =>
+      path.endsWith('/messages')
+        ? history(draft)
+        : path.endsWith('/eod')
+          ? json(brief)
+          : json({ code: 'VERSION_CONFLICT' }, 409),
+    );
+    await click('确认并启动');
+    expect(host.textContent).toContain('重新确认');
+    expect(button('确认并启动').disabled).toBe(true);
   });
 });

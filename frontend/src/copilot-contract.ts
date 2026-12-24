@@ -133,7 +133,18 @@ export interface ChatRequest {
   session_id?: string;
 }
 
+export interface ResearchCard {
+  source_count?: number;
+  task_id?: string; plan_id?: string; report_id?: string; symbol?: string; status?: string;
+  stage?: string; section?: string; summary?: string; stop_reason?: string;
+  cancel_requested_at?: string; version?: number; questions?: string[]; scope?: string[];
+  as_of?: string; effective_budget?: Record<string,number>; items?: ResearchCard[];
+}
+export interface HistoryMessage {
+  seq: number; turn_id: string; entry_type: string; content: string; card?: ChatCard;
+}
 export interface ChatCard {
+  research?: ResearchCard;
   headline: string;
   facts: unknown[]; // The contract specifies an array without an element schema.
   citations: Citation[];

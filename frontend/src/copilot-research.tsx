@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { CopilotApi } from './copilot-api';
-import type { ChatEvent, EodBrief } from './copilot-contract';
+import type { Monitor } from './copilot-research-monitor';
+import type { Target } from './copilot-research-common';
+import { mergeResearchCards, ongoing, ResearchPanel } from './copilot-research-card';
+import type { ChatEvent, EodBrief, ResearchCard, HistoryMessage } from './copilot-contract';
 import { Change, Citations, errorMessage, MarketTime, RESEARCH_DISCLAIMER, sourceLabel, useCopilotLoad } from './copilot-ui';
 import { formatPrice, formatRatio } from './format';
 
@@ -13,6 +16,8 @@ type Completion = Extract<ChatEvent, { event: 'done' }>['data'];
 
 interface Turn {
   id: number;
+  restored?: boolean;
+  sessionTurn?: string;
   question: string;
   text: string;
   replaced: boolean;
@@ -25,7 +30,7 @@ interface Turn {
 function applyEvent(turn: Turn, event: ChatEvent): Turn {
   switch (event.event) {
     case 'agent_start':
-      return turn;
+      return {...turn,sessionTurn:event.data.run_id};
     case 'tool_start': {
       const { tool_call_id: key, label }: ToolStart = event.data;
       return { ...turn, tools: { ...turn.tools, [key]: { ...turn.tools[key], label } } };
@@ -94,9 +99,9 @@ function cleanStepLabel(label?: string): string {
   return label.replace(/^正在/, '').replace(/[.…]+$/, '').trim() || '查阅公开资料';
 }
 
-function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text: string) => void }) {
+function TurnCard({ turn, busy, send, children }: { children?: React.ReactNode; turn: Turn; busy: boolean; send: (text: string) => void }) {
   const { card, done, error, question, text, tools } = turn;
-  const waiting = !done && !error;
+  const waiting = !turn.restored && !done && !error;
   const active = Object.values(tools).filter((tool) => !tool.result && tool.label);
   const completed = Object.entries(tools).filter(([, tool]) => tool.result);
   return <li className="cp-turn">
@@ -119,9 +124,10 @@ function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text
       {text && <div className="cp-stream-text cp-markdown">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
       </div>}
+      {children}
       {card && <>
-        {card.citations.length > 0 && <Citations items={card.citations} />}
-        {card.follow_ups.length > 0 && <div className="cp-actions" aria-label="继续追问">
+        {card.citations?.length > 0 && <Citations items={card.citations} />}
+        {card.follow_ups?.length > 0 && <div className="cp-actions" aria-label="继续追问">
           {card.follow_ups.map((prompt, i) => <button key={i} className="cp-chip" disabled={busy} onClick={() => send(prompt)}>
             {prompt}
           </button>)}
@@ -139,7 +145,8 @@ function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text
   </li>;
 }
 
-export function ResearchPage({ api, active, briefRevision, openWatchlist, openStock }: {
+export function ResearchPage({ api, active, briefRevision, openWatchlist, openStock, monitor, open, setChatTasks }: {
+  monitor: Monitor; open: (target?: Target) => void; setChatTasks: (ids: string[]) => void;
   api: CopilotApi; active: boolean; briefRevision: number; openWatchlist: () => void; openStock: () => void;
 }) {
   const [retry, setRetry] = useState(0);
@@ -154,6 +161,144 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   const nextTurn = useRef(0);
   useEffect(() => () => current.current?.abort(), []);
 
+  const [updates, setUpdates] = useState<ResearchCard[]>([]);
+  const [historyError, setHistoryError] = useState(false);
+  const [revision, reload] = useState(0);
+  const { watch, notices } = monitor;
+  const restore = useCallback(
+    async (signal: AbortSignal, initial: boolean) => {
+      try {
+        const { items } = await api.messages(sessionId.current ?? 'main', signal);
+        if (signal.aborted || !Array.isArray(items)) return;
+        setHistoryError(false);
+        const records = new Map<string, Turn>();
+        const callbacks: ResearchCard[] = [];
+        for (const row of items as HistoryMessage[]) {
+          if (row.turn_id.startsWith('research_callback:') && row.card?.research) {
+            callbacks.push(row.card.research);
+            continue;
+          }
+          const turn = records.get(row.turn_id) ?? {
+            id: -row.seq,
+            restored: true,
+            sessionTurn: row.turn_id,
+            question: '',
+            text: '',
+            tools: {},
+            replaced: false,
+          };
+          if (row.entry_type === 'user_message') turn.question = row.content;
+          else {
+            turn.text = row.content;
+            turn.card = row.card;
+          }
+          records.set(row.turn_id, turn);
+        }
+        const prepend = initial && !current.current;
+        setTurns((prev) => [
+          ...(prepend ? [...records.values()].filter((r) => !prev.some((p) => p.sessionTurn === r.sessionTurn)) : []),
+          ...prev.map((turn) => {
+            const restored = records.get(turn.sessionTurn ?? '');
+            if (turn.card?.research?.plan_id && restored?.card?.research?.task_id) {
+              return { ...turn, card: restored.card };
+            }
+            return turn;
+          }),
+        ]);
+        setUpdates((prev) => mergeResearchCards([...prev, ...callbacks]));
+      } catch {
+        if (initial && !signal.aborted) setHistoryError(true);
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    if (!active) return;
+    const ctrl = new AbortController();
+    void restore(ctrl.signal, true);
+    return () => ctrl.abort();
+  }, [restore, revision, active]);
+
+  useEffect(() => {
+    if (!notices.length) return;
+    const ctrl = new AbortController();
+    const reconcile = () => void restore(ctrl.signal, false);
+    reconcile();
+    const timers = [1200, 4000, 10000].map((ms) => window.setTimeout(reconcile, ms));
+    return () => {
+      ctrl.abort();
+      timers.forEach(clearTimeout);
+    };
+  }, [restore, notices]);
+
+  const cardsByTurn = turns.map((t) => t.card?.research?.items ?? (t.card?.research ? [t.card.research] : []));
+  const localReport = (c: ResearchCard) => Boolean(c.section || (c.report_id && !c.task_id));
+  const linked = cardsByTurn
+    .flat()
+    .filter((c) => !localReport(c))
+    .concat(updates);
+  const terminal = notices
+    .filter((n) => linked.some((c) => c.task_id === n.task_id))
+    .map(({ task_id, symbol, as_of, report_id, status, stage, stop_reason, source_count, cancel_requested_at }) => ({
+      task_id,
+      symbol,
+      as_of,
+      report_id,
+      status,
+      stage,
+      stop_reason,
+      source_count,
+      cancel_requested_at,
+    }));
+  const cards = mergeResearchCards([...linked, ...terminal]);
+  const taskIds = cards.flatMap((c) => (c.task_id ? [c.task_id] : [])).join(',');
+  const watching = cards
+    .filter(ongoing)
+    .map((c) => c.task_id)
+    .join(',');
+  useEffect(() => {
+    setChatTasks(taskIds ? taskIds.split(',') : []);
+  }, [taskIds, setChatTasks]);
+  useEffect(() => {
+    if (watching) watch(watching.split(','));
+  }, [watching, watch]);
+  function panels(index: number) {
+    const lifecycle = cards.filter(
+      (c) =>
+        cardsByTurn.findIndex((items) =>
+          items.some(
+            (x) =>
+              !localReport(x) &&
+              (c.task_id
+                ? x.task_id === c.task_id
+                : c.plan_id
+                  ? x.plan_id === c.plan_id
+                  : Boolean(c.report_id && x.report_id === c.report_id)),
+          ),
+        ) === index,
+    );
+    const reports = cardsByTurn[index]?.filter(localReport) ?? [];
+    return [...lifecycle, ...reports].map((c) => (
+      <ResearchPanel
+        key={localReport(c) ? c.report_id + '/' + c.section : (c.task_id ?? c.plan_id)}
+        api={api}
+        open={open}
+        card={c}
+        update={(next) => {
+          if (c.plan_id)
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.card && t.card.research?.plan_id === c.plan_id ? { ...t, card: { ...t.card, research: next } } : t,
+              ),
+            );
+          setUpdates((prev) => mergeResearchCards([...prev, next]));
+          monitor.refresh();
+        }}
+      />
+    ));
+  }
+
   async function send(message: string) {
     const question = message.trim();
     if (!question || current.current) return;
@@ -164,13 +309,17 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
     setDraft('');
     setBusy(true);
     const update = (change: (turn: Turn) => Turn) => {
-      if (!controller.signal.aborted) setTurns((items) => items.map((turn) => turn.id === id ? change(turn) : turn));
+      if (!controller.signal.aborted) setTurns((items) => items.map((turn) => (turn.id === id ? change(turn) : turn)));
     };
     try {
-      await api.chat({ message: question, symbol: null, session_id: sessionId.current }, (event) => {
-        if (event.event === 'agent_start') sessionId.current = event.data.session_id;
-        update((turn) => applyEvent(turn, event));
-      }, controller.signal);
+      await api.chat(
+        { message: question, symbol: null, session_id: sessionId.current },
+        (event) => {
+          if (event.event === 'agent_start') sessionId.current = event.data.session_id;
+          update((turn) => applyEvent(turn, event));
+        },
+        controller.signal,
+      );
     } catch (error) {
       update((turn) => ({ ...turn, error: errorMessage(error) }));
     } finally {
@@ -179,23 +328,67 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
     }
   }
 
-  const chips = [...new Set((result?.data?.prompt_chips ?? []).map((prompt) => prompt.trim()).filter(Boolean))].slice(0, 5);
-  return <div className="cp-stack">
-    <EodCard brief={result?.data} failed={!!result?.error} retry={() => setRetry((n) => n + 1)} openWatchlist={openWatchlist} openStock={openStock} />
-    <section className="cp-paper cp-conversation" aria-labelledby="conversation-title">
-      <header className="cp-section-head"><h2 id="conversation-title">投研对话</h2></header>
-      {chips.length > 0 && <div className="cp-actions cp-prompts" aria-label="快捷提问">
-        {chips.map((prompt) => <button className="cp-chip" key={prompt} disabled={busy} onClick={() => void send(prompt)}>{prompt}</button>)}
-      </div>}
-      {turns.length > 0 && <ol className="cp-turns" aria-label="对话记录">
-        {turns.map((turn) => <TurnCard key={turn.id} turn={turn} busy={busy} send={send} />)}
-      </ol>}
-      <form className="cp-composer" onSubmit={(event) => { event.preventDefault(); void send(draft); }}>
-        <label htmlFor="copilot-question">向搭子提问</label>
-        <textarea id="copilot-question" rows={2} value={draft} onChange={(event) => setDraft(event.target.value)}
-          placeholder="例如：这家公司的最新财报有哪些值得关注的变化？" />
-        <button className="cp-button cp-primary" disabled={busy || !draft.trim()}>{busy ? '回答中…' : '发送'}</button>
-      </form>
-    </section>
-  </div>;
+  const chips = [...new Set((result?.data?.prompt_chips ?? []).map((prompt) => prompt.trim()).filter(Boolean))].slice(
+    0,
+    5,
+  );
+  return (
+    <div className="cp-stack">
+      <EodCard
+        brief={result?.data}
+        failed={!!result?.error}
+        retry={() => setRetry((n) => n + 1)}
+        openWatchlist={openWatchlist}
+        openStock={openStock}
+      />
+      <section className="cp-paper cp-conversation" aria-labelledby="conversation-title">
+        <header className="cp-section-head">
+          <h2 id="conversation-title">投研对话</h2>
+        </header>
+        {chips.length > 0 && (
+          <div className="cp-actions cp-prompts" aria-label="快捷提问">
+            {chips.map((prompt) => (
+              <button className="cp-chip" key={prompt} disabled={busy} onClick={() => void send(prompt)}>
+                {prompt}
+              </button>
+            ))}
+          </div>
+        )}
+        {historyError && (
+          <button className="cp-button" onClick={() => reload((n) => n + 1)}>
+            重新读取历史
+          </button>
+        )}
+        {panels(-1)}
+        {turns.length > 0 && (
+          <ol className="cp-turns" aria-label="对话记录">
+            {turns.map((turn, index) => (
+              <TurnCard key={turn.id} turn={turn} busy={busy} send={send}>
+                {panels(index)}
+              </TurnCard>
+            ))}
+          </ol>
+        )}
+        <form
+          className="cp-composer"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void send(draft);
+          }}
+        >
+          <label htmlFor="copilot-question">向搭子提问</label>
+          <textarea
+            id="copilot-question"
+            rows={2}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            placeholder="例如：这家公司的最新财报有哪些值得关注的变化？"
+          />
+          <button className="cp-button cp-primary" disabled={busy || !draft.trim()}>
+            {busy ? '回答中…' : '发送'}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
 }

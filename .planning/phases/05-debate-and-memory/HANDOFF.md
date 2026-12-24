@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-01R、02、03 已完成，不重开。保持单一主聊天、追加式 chat_entry、无状态主图和冻结记忆快照。04 已合入，03b 已合入 PR #28。[05A](05A-SUMMARY.md) 已由 PR #29 合入 main，[05B](05B-SUMMARY.md) 已由 PR #30 合入 main。[05C](05C-SUMMARY.md) 独立工作台已通过本地前端验证、桌面与 390px 实测及独立只读审查（见 [05C-VERIFICATION](05C-VERIFICATION.md)），待远程 CI 与 PR 合入。各开发窗口读取 AGENTS、STATE 与对应票据。规划状态和依赖见 [路线图](../../ROADMAP.md)，接口见 [Spec 0006](../../../docs/specs/0006-agent-runtime-resilience.md)。
+01R、02、03 已完成，不重开。保持单一主聊天、追加式 chat_entry、无状态主图和冻结记忆快照。04 已合入，03b 已合入 PR #28。[05A](05A-SUMMARY.md) 已由 PR #29 合入 main，[05B](05B-SUMMARY.md) 已由 PR #30 合入 main。[05C](05C-SUMMARY.md) 独立工作台已由 PR #31 合入 main。[05D](05D-SUMMARY.md) 主聊委派、跨入口复用与报告回读已完成返修并通过独立只读复审（见 [05D-VERIFICATION](05D-VERIFICATION.md)），待远程 CI 与 PR 合入。各开发窗口读取 AGENTS、STATE 与对应票据。规划状态和依赖见 [路线图](../../ROADMAP.md)，接口见 [Spec 0006](../../../docs/specs/0006-agent-runtime-resilience.md)。
 
 ## 依赖顺序与演示
 
@@ -12,7 +12,7 @@
 | [05A 个股研究计划、执行与报告](tickets/05A-stock-research-engine.md) | 仅凭代码发起，编辑并确认研究计划，返回可重读的报告。 |
 | [05B 公告全文、公开搜索与金融证据核验](tickets/05B-research-evidence.md) | 原文可定位，历史研究剔除未来资料，主窗与报告阻止无证据数字。 |
 | [05C 独立研究入口、进度与报告阅读](tickets/05C-stock-research-workbench.md) | 无需聊天即可调研，离开后恢复进度，章节追加新版本。 |
-| [05D 主 Agent 自主委派与报告复用](tickets/05D-main-agent-research-tools.md) | 复杂问题可自主委派，简单问题不发长任务，两入口复用在途任务。 |
+| [05D 主 Agent 自主委派与报告复用](tickets/05D-main-agent-research-tools.md) | 默认关闭自主委派，服务端显式启用后默认 quick，不默认授权公网。两入口共用按上海日核算的额度与版本回执，回调卡不进入日常上下文或记忆。未新增迁移或调度器。 |
 | [06 从研究报告到持续跟踪与完整工作台](tickets/06-proactive-service-and-workbench-ui.md) | 用户确认观察指标后，事件触发新证据与原假设对照。 |
 
 ## 验收样例

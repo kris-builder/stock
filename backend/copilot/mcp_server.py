@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from . import research_tools
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
@@ -207,7 +208,13 @@ class CopilotToolbox:
             if context is None:
                 raise ValueError("A server-bound conversation is required")
             args = _validate_tool_args(tool_name, args)
-            if tool_name == "goal_list":
+            if tool_name in research_tools.VALIDATORS:
+                from fastapi.encoders import jsonable_encoder
+
+                data = jsonable_encoder(
+                    self.service.research.tool(context, tool_name, args)
+                )
+            elif tool_name == "goal_list":
                 data = self.service.goals.read(context.owner_id)
             elif tool_name in {"goal_create", "goal_update"}:
                 goal_id = args.pop("goal_id", None)
@@ -428,4 +435,5 @@ def create_mcp_server(
         """Dispatch an approved end-of-day brief."""
         return toolbox.execute("task_dispatch", {"goal_id":goal_id,"task_type":task_type,"payload":payload}, context=context).text
 
+    research_tools.register(mcp,toolbox,context)
     return mcp

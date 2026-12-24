@@ -180,17 +180,33 @@ class Tasks:
             ).fetchone()["d"]
             if latest:
                 p["trade_date"] = latest.isoformat()
+        return self._insert(c, owner, kind, p, gid, key, channel, fingerprint, context)
+
+    def _insert(
+        self,
+        c,
+        owner,
+        kind,
+        p,
+        gid,
+        key,
+        channel,
+        fingerprint,
+        context=None,
+        conversation=None,
+        created_at=None,
+    ):
         trigger = {"scheduler": "scheduled", "event": "event"}.get(channel, "once")
         t = c.execute(
             """INSERT INTO background_task(owner_id,source_channel,trigger_type,goal_id,conversation_id,turn_id,
-         task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries)
-         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+         task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries,created_at)
+         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now())) RETURNING *""",
             (
                 owner,
                 channel,
                 trigger,
                 gid,
-                context and context.conversation_id,
+                context.conversation_id if context else conversation,
                 context and context.turn_id,
                 kind,
                 key,
@@ -198,6 +214,7 @@ class Tasks:
                 Jsonb(p),
                 json.dumps(p),
                 cfg("DEFAULT_MAX_RETRIES", 3),
+                created_at,
             ),
         ).fetchone()
         event(c, t, "pending")
@@ -469,6 +486,12 @@ class Tasks:
             (row["consumer_name"], row["task_id"]),
         ).fetchone():
             t = c.execute("SELECT * FROM background_task WHERE id=%s", (row["task_id"],)).fetchone()
+            if (
+                t["task_type"] == "stock_research"
+                and t["conversation_id"]
+                and row["consumer_name"] == "local_history"
+            ):
+                self.service.research.callback(c, t)
             event(c, t, "callback_processed")
 
     def deliver(self):

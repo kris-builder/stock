@@ -217,6 +217,12 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "goal_update",
         "goal_list",
         "task_dispatch",
+        "start_stock_research",
+        "continue_research",
+        "cancel_research",
+        "get_research_status",
+        "list_research_reports",
+        "read_research_report",
     }
 
     async def _call_all():
@@ -744,8 +750,8 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             events = _parse_sse(resp.text)
             tokens = "".join(data["delta"] for ev, data in events if ev == "token")
             assert len(step_llm.calls) == 3
-            assert step_llm.calls[0]["tools_len"] == 17
-            assert step_llm.calls[1]["tools_len"] == 17
+            assert step_llm.calls[0]["tools_len"] == 23
+            assert step_llm.calls[1]["tools_len"] == 23
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
             assert "暂未查到" in tokens and "优雅总结" not in tokens
