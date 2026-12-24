@@ -1,0 +1,133 @@
+.sr {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.sr :is(fieldset, article, .cp-stack, .sr-pair > *) {
+  min-width: 0;
+}
+.sr :is(button, summary),
+.sr-notice button {
+  color: var(--cp-accent);
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+.sr button {
+  border: 1px solid #b9cfc3;
+  padding: 0.4rem 0.8rem;
+  border-radius: 0.55rem;
+  min-height: 2.45rem;
+}
+.sr button:hover:enabled {
+  box-shadow: 0 0 0 1px var(--cp-accent);
+}
+.sr button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sr :is(button[aria-pressed='true'], button.cp-primary, [aria-current='step']) {
+  background: var(--cp-accent);
+  color: white;
+}
+.sr :is(input:not([type='checkbox']), textarea, select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid #b9cfc3;
+  border-radius: 0.55rem;
+  padding: 0.55rem 0.7rem;
+  background: white;
+  color: var(--cp-ink);
+}
+.sr :is(input, textarea) {
+  accent-color: var(--cp-accent);
+}
+.sr .cp-actions > :is(input, select, label) {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+.sr form {
+  align-items: end;
+}
+.sr small {
+  color: var(--cp-muted);
+}
+.sr .cp-section-head {
+  margin: 0;
+}
+.sr-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+.sr-question {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
+  align-items: center;
+}
+.sr h3,
+.sr p,
+.sr summary {
+  margin-block: 0.4rem;
+}
+.sr article {
+  padding-block: 1rem;
+  border-top: 1px solid var(--cp-line);
+  margin-top: 0.75rem;
+}
+.sr article button {
+  margin: 0.3rem 0.35rem 0.3rem 0;
+}
+.sr a {
+  text-decoration: underline;
+  color: var(--cp-accent);
+}
+.sr ul {
+  list-style: disc;
+  padding-left: 1.3rem;
+}
+.sr blockquote {
+  color: var(--cp-muted);
+  padding-left: 0.8rem;
+  border-left: 3px solid var(--cp-line);
+}
+.sr-alert,
+.sr-note,
+.sr-notice {
+  background: var(--cp-tint);
+  padding: 0.85rem 1rem;
+  border-radius: 0.65rem;
+}
+.sr-notice {
+  justify-content: space-between;
+  margin-bottom: 0.8rem;
+}
+.sr .sr-alert {
+  background: #fff3dc;
+  color: #844105;
+  padding: 0.85rem 1rem;
+}
+@media (max-width: 650px) {
+  .sr-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cp-shell .cp-nav {
+    gap: 0.3rem;
+    justify-content: space-between;
+  }
+  .cp-shell .cp-nav button {
+    font-size: clamp(0.75rem, 3.6vw, 0.9rem);
+  }
+  .sr .cp-actions {
+    gap: 0.4rem;
+  }
+  .sr button {
+    font-size: 0.83rem;
+    padding: 0.4rem 0.55rem;
+  }
+}

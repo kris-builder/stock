@@ -45,8 +45,8 @@ function applyEvent(turn: Turn, event: ChatEvent): Turn {
   }
 }
 
-function EodCard({ brief, failed, retry, openWatchlist }: {
-  brief?: EodBrief; failed: boolean; retry: () => void; openWatchlist: () => void;
+function EodCard({ brief, failed, retry, openWatchlist, openStock }: {
+  brief?: EodBrief; failed: boolean; retry: () => void; openWatchlist: () => void; openStock: () => void;
 }) {
   return <section className="cp-paper cp-brief" aria-labelledby="brief-title">
     <header className="cp-section-head">
@@ -67,6 +67,7 @@ function EodCard({ brief, failed, retry, openWatchlist }: {
       : brief.watchlist_count === 0 ? <div className="cp-empty">
         <p>加入关注的 A 股或 ETF，盘后在这里查看自选异动。</p>
         <button className="cp-button" onClick={openWatchlist}>添加自选</button>
+        <button className="cp-button" onClick={openStock}>直接研究个股</button>
       </div> : brief.items.length === 0 ? <div className="cp-empty">
         {brief.trade_date ? '最近交易日暂无符合条件的自选异动。' : '自选行情暂未就绪，稍后可再查看简报。'}
       </div> : <ul className="cp-brief-list">{brief.items.map((item) =>
@@ -138,8 +139,8 @@ function TurnCard({ turn, busy, send }: { turn: Turn; busy: boolean; send: (text
   </li>;
 }
 
-export function ResearchPage({ api, active, briefRevision, openWatchlist }: {
-  api: CopilotApi; active: boolean; briefRevision: number; openWatchlist: () => void;
+export function ResearchPage({ api, active, briefRevision, openWatchlist, openStock }: {
+  api: CopilotApi; active: boolean; briefRevision: number; openWatchlist: () => void; openStock: () => void;
 }) {
   const [retry, setRetry] = useState(0);
   const requestKey = briefRevision + ':' + retry;
@@ -180,7 +181,7 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist }: {
 
   const chips = [...new Set((result?.data?.prompt_chips ?? []).map((prompt) => prompt.trim()).filter(Boolean))].slice(0, 5);
   return <div className="cp-stack">
-    <EodCard brief={result?.data} failed={!!result?.error} retry={() => setRetry((n) => n + 1)} openWatchlist={openWatchlist} />
+    <EodCard brief={result?.data} failed={!!result?.error} retry={() => setRetry((n) => n + 1)} openWatchlist={openWatchlist} openStock={openStock} />
     <section className="cp-paper cp-conversation" aria-labelledby="conversation-title">
       <header className="cp-section-head"><h2 id="conversation-title">投研对话</h2></header>
       {chips.length > 0 && <div className="cp-actions cp-prompts" aria-label="快捷提问">

@@ -16,6 +16,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly requestId: string | null,
     readonly body: ErrorBody,
+    readonly details: Record<string, unknown> = {},
   ) {
     super(body.message);
   }
