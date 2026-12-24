@@ -3,7 +3,7 @@
 - **审查模型**：`antigravity / gemini-4-neon`（`thought_level=high`，独立只读审查）
 - **审查对象**：工作树 `E:\stockagent\stock-p5-05B`，分支 `feat/p5-05b-research-evidence`
 - **一审结论**（基线提交 `3fc4cb4`）：`BLOCKING`（2 High / 4 Medium / 1 Low）
-- **二审独立复核结论**（全新只读线程，HEAD `64ffc3a`）：**`APPROVED`**（0 High / 0 Medium / 1 可选非阻塞 Low）
+- **二审独立复核结论**（全新只读线程，HEAD `64ffc3a` → `d657d5b` 定向复核）：**`APPROVED`**（0 High / 0 Medium / 1 可选非阻塞 Low；全量 365 项后端回归暴露的 `public_facts()` 非 dict 条目回归经 `d657d5b` 修复并通过 65 项实库回归与定向复核，0 新增缺陷）
 
 ## 一审发现与二审闭环
 
