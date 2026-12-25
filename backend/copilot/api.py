@@ -188,6 +188,10 @@ def create_copilot_router() -> APIRouter:
             limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1), from_date: date | None = None, to_date: date | None = None):
         return service.research.list(owner, "reports", limit, page, symbol, from_date=from_date, to_date=to_date)
 
+    @router.post("/research/reports/{id}/watch", status_code=201)
+    def watch(id: str, payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.proactive.watch(owner, id, payload, idempotency_key(key))
+
     @router.get("/research/reports/{id}")
     def research_reports_detail(id: str, service: Service, owner: Owner, section: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
         return service.research.read(owner, "reports", id, section, page, page_size)
@@ -354,6 +358,43 @@ def create_copilot_router() -> APIRouter:
     @router.post("/goals", status_code=201)
     def create_goal(payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
         return service.goals.write(owner, payload, key=idempotency_key(key))
+
+    @router.get("/notifications")
+    def notifications(
+        service: Service, owner: Owner, status: str = "delivered", limit: int = Query(20, ge=1, le=100)
+    ):
+        with service.database.connect() as c:
+            items = c.execute(
+                """select * from proactive_notification where owner_id=%s and status='delivered'
+            and dismissed_at is null and (%s='delivered' or (%s='unread' and read_at is null))
+            order by delivered_at desc limit %s""",
+                (owner, status, status, limit),
+            ).fetchall()
+            unread = c.execute(
+                """select count(*) n from proactive_notification where owner_id=%s and status='delivered'
+            and dismissed_at is null and read_at is null""",
+                (owner,),
+            ).fetchone()["n"]
+            return {"items": items, "unread_count": unread}
+
+    @router.post("/notifications/{nid}/{op}")
+    def notification_action(nid: str, op: str, service: Service, owner: Owner):
+        from .notifications import action
+
+        return action(service, owner, nid, op)
+
+    @router.get("/artifacts")
+    def artifacts(service: Service, owner: Owner, limit: int = Query(20, ge=1, le=100)):
+        with service.database.connect() as c:
+            return {
+                "items": c.execute(
+                    """select id as report_id,task_id,symbol,created_at,content->>'summary' summary,null artifact_id
+             from research_report where owner_id=%s union all
+             select null,id,null,created_at,task_type,result_ref_json->>'artifact_id' from background_task
+             where owner_id=%s and status='succeeded' and result_ref_json ? 'artifact_id' order by created_at desc limit %s""",
+                    (owner, owner, limit),
+                ).fetchall()
+            }
 
     @router.get("/goals")
     def goals(service: Service, owner: Owner):

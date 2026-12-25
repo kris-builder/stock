@@ -212,7 +212,12 @@ class Budget:
         ):
             raise Lost()
 
-    def lock_run(self, c, token):
+    def lock_run(self, c, token, *, guarded=False):
+        if not guarded and token.get("goal_id"):
+            from .proactive import guard
+
+            if not guard(c, token):
+                raise Lost()
         t = c.execute(
             "select * from background_task where id=%s for update", (token["id"],)
         ).fetchone()
@@ -222,7 +227,8 @@ class Budget:
 
     def reserve(self, t, **usage):
         with self.db.connect() as c:
-            research_owner_lock(c, t["owner_id"])
+            if not t.get("goal_id"):
+                research_owner_lock(c, t["owner_id"])
             r = self.lock_run(c, t)
             instant = self.check_daily(c, t["owner_id"])
             left = balance(c, r)["remaining"]

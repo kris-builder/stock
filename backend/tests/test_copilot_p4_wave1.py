@@ -122,7 +122,7 @@ def test_postgres_migration_is_incremental_and_idempotent(stack):
         "005_copilot_p5_runtime.sql",
         "006_personal_memory.sql",
         "007_goals_and_tasks.sql",
-        "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql",
+        "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql",
     ]) == 1
     assert applied.count([]) == 2
     with service.database.connect() as conn:

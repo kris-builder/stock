@@ -44,7 +44,7 @@ export function useTaskMonitor(api: CopilotApi, focus: string) {
       next.delete(id);
       return next;
     });
-    if (t && !seen.current.has(id + ':' + t.status)) {
+    if (t && !['event','scheduler'].includes(t.source_channel || '') && !seen.current.has(id + ':' + t.status)) {
       seen.current.add(id + ':' + t.status);
       setNotices((prev) => [...prev, t]);
     }

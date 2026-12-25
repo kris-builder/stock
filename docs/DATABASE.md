@@ -6,8 +6,8 @@
 
 - 通用建表与精度约定：L12–L17
 - 迁移文件与版本控制：L18–L24
-- 核心表目录：L25–L56
-- Redis 缓存键与并发边界：L57–L64
+- 核心表目录：L25–L59
+- Redis 缓存键与并发边界：L60–L67
 
 ## 通用建表与精度约定
 
@@ -52,12 +52,15 @@
 | `research_run` / `research_run_step` | 首领总截止、补充和取证进度。先锁任务再锁运行，手动重试沿用预算账户 | 初次启动部分唯一 (plan_id,plan_version)，步骤唯一 (run_id,step_key) | `copilot_agent` |
 | `research_budget_ledger` | 规划和执行分别预扣，未决与未知费用均占额，按 reservation_id 条件结算 | 唯一 reservation_id，索引 (scope_type,scope_id) | `copilot_agent` |
 | `research_report` / `research_report_section` / `research_evidence_snapshot` | 永久只追加，指纹、分支与披露精度可追溯。报告、成功终态与回调同事务 | 唯一 task_id、branch_id 和 (report_id,section) | `copilot_agent` |
+| `copilot_goal` / `background_task` | 010_proactive_notifications.sql 为显式订阅保存 origin_report_id、latest_report_id、baseline_established_at、last_checked_at、last_sync_at、covered_through、sync_error、next_sync_retry_at、pending_visible_json 与 observed_json。监控水位不变更 version，watch_version 只在执行授权变化时推进。任务通过 goal_version、event_log_id 绑定授权与事件 | 报告、事件外键，沿用 task_goal 和 goal_due | `copilot_agent` |
+| `proactive_event_log` | 记录 owner、目标授权版本、标的、事件类型、业务键与指纹、可见与首次观察时间、状态、原因、尝试次数、冻结资料及任务和报告。公告按来源与内容版本，收盘按交易日，到期按计划时间 | UUIDv7，唯一 (owner_id,goal_id,event_key)，队列索引 (goal_id,status,first_observed_at) | `copilot_agent` |
+| `proactive_notification` | 站内主动提醒绑定目标、版本、事件、任务、父子报告和自主等级，保留价值原因、摘要及新证据和假设更新。deliver_after 控制延迟，delivered_at、read_at、dismissed_at 独立，上海自然日按实际送达计数 | UUIDv7，非空 event_log_id 部分唯一，索引 (owner_id,status,deliver_after)、(owner_id,goal_id,event_fingerprint,delivered_at DESC)、(owner_id,delivered_at DESC) | `copilot_agent` |
 | `operation_receipt` | 异步同步、持仓更新与日报推送幂等回执 | `UNIQUE(actor_scope, idempotency_key)` | `core` |
 
 ## Redis 缓存键与并发边界
 
+- **每日简报缓存**使用 `brief:eod:v3:{trade_date}:{version}:{symbols}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
 - **缓存实例** `redis-cache`（`allkeys-lru`）存放行情 `quote:snap:{symbol}`、证券目录刷新标记及报告缓存。日线缺失或过期时默认先用 BaoStock 获取，失败回退 AKShare。
 - **锁实例** `redis-lock`（`noeviction`）存放 `lock:sync:{symbol}` 等短 TTL 单飞锁。行情同步额外持有 PostgreSQL 会话级 `pg_advisory_lock`，覆盖锁过期或 Redis 重启时的并发窗口。
 - **运行互斥** 使用 `lock:chat:{conversation_id}` 和 worker_id、run_id 组合令牌，按令牌续期和释放。PG 加锁依次为用户记忆、目标、会话、目标行、任务行、聊天租约行。租约与硬截止取先到者，宽限期只推迟回收。外部调用在事务外执行。
-- **每日简报缓存**使用 `brief:eod:v3:{trade_date}:{version}:{symbols}`，五分钟失效。新版本隔离旧归因结果，自选或资料变更通过 `brief:eod:*` 失效。通知幂等由后续任务独立保证。
 - **部署档**以本地生产级 Compose 为主，2C2G 为 Phase 6 可选轻量档。

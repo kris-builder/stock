@@ -223,7 +223,7 @@ class Tasks:
     def schedule(self):
         with self.db.connect() as c:
             due = c.execute(
-                "SELECT owner_id,id FROM copilot_goal WHERE status='active' AND next_run_at<=now()"
+                "SELECT owner_id,id FROM copilot_goal WHERE task_type='eod_brief' AND status='active' AND next_run_at<=now()"
             ).fetchall()
         for row in due:
             try:
@@ -259,6 +259,16 @@ class Tasks:
                         "SELECT * FROM background_task WHERE owner_id=%s ORDER BY created_at DESC", (owner,)
                     ).fetchall()
                 }
+            if action == "cancel":
+                from .proactive import guard
+
+                candidate = (
+                    c.execute(
+                        "select * from background_task where owner_id=%s and id=%s", (owner, uid(tid))
+                    ).fetchone()
+                    or missing()
+                )
+                guard(c, candidate)
             t = (
                 c.execute(
                     "SELECT * FROM background_task WHERE owner_id=%s AND id=%s FOR UPDATE", (owner, uid(tid))
@@ -321,34 +331,42 @@ class Tasks:
 
     def claim(self):
         with self.db.connect() as c:
-            # Acquire the goal before its task. Skip a goal being edited and recheck
-            # the current row after locking, even if our candidate query saw older data.
-            candidates = c.execute("""SELECT t.id,t.goal_id,t.owner_id,t.task_type,t.payload_json
-             FROM background_task t LEFT JOIN copilot_goal g ON g.id=t.goal_id
-             WHERE t.status='pending' AND (t.next_retry_at IS NULL OR t.next_retry_at<=now())
-             AND (t.goal_id IS NULL OR g.status='active') ORDER BY t.created_at""")
-            for candidate in candidates:
-                if candidate["goal_id"]:
+            rows = c.execute("""select * from background_task where status='pending'
+                 and (next_retry_at is null or next_retry_at<=now()) order by created_at""").fetchall()
+        for row in rows:
+            if result := self._claim(row):
+                return result
+
+    def _claim(self, candidate):
+        with self.db.connect() as c:
+            valid = True
+            if candidate["goal_id"]:
+                if candidate["task_type"] == "stock_research":
+                    from .proactive import guard
+
+                    valid = guard(c, candidate)
+                else:
                     g = c.execute(
-                        """SELECT * FROM copilot_goal WHERE id=%s AND owner_id=%s
-                        FOR SHARE SKIP LOCKED""",
+                        "select * from copilot_goal where id=%s and owner_id=%s for share skip locked",
                         (candidate["goal_id"], candidate["owner_id"]),
                     ).fetchone()
                     if not g or not authorized(g) or g["task_type"] != candidate["task_type"]:
-                        continue
+                        return
                     if (
-                        candidate["task_type"] != "eod_brief" or g["task_payload_json"].get("trade_date")
-                    ) and g["task_payload_json"] != candidate["payload_json"]:
-                        continue
-                t = c.execute(
-                    """SELECT id FROM background_task WHERE id=%s AND status='pending'
-                    AND (next_retry_at IS NULL OR next_retry_at<=now()) FOR UPDATE SKIP LOCKED""",
-                    (candidate["id"],),
-                ).fetchone()
-                if t:
-                    break
-            else:
-                return None
+                        g["task_payload_json"].get("trade_date")
+                        and g["task_payload_json"] != candidate["payload_json"]
+                    ):
+                        return
+            t = c.execute(
+                """select * from background_task where id=%s and status='pending'
+                 and (next_retry_at is null or next_retry_at<=now()) for update skip locked""",
+                (candidate["id"],),
+            ).fetchone()
+            if not t:
+                return
+            if not valid:
+                terminal(c, t, "cancelled")
+                return
             deadline = now(c) + timedelta(seconds=cfg("EXECUTION_TIMEOUT_SECONDS", 300))
             if candidate["task_type"] == "stock_research":
                 deadline = self.service.research.deadline(c, t["id"])
@@ -381,6 +399,9 @@ class Tasks:
         self, token, stage=None, progress=0, *, result=None, error=None, retryable=True, publish_fn=None
     ):
         with self.db.connect() as c:
+            from .proactive import guard
+
+            valid = guard(c, token)
             t = c.execute("SELECT * FROM background_task WHERE id=%s FOR UPDATE", (token["id"],)).fetchone()
             if (
                 t["status"] != "running"
@@ -389,13 +410,13 @@ class Tasks:
                 or min(t["lease_expires_at"], t["execution_deadline_at"]) <= now(c)
             ):
                 return False
-            if t["cancel_requested_at"]:
+            if not valid or t["cancel_requested_at"]:
                 terminal(c, t, "cancelled")
                 return False
             if result and t["task_type"] == "stock_research":
                 raise ValueError("Research requires atomic publication")
             if publish_fn:
-                run = self.service.research.lock_run(c, t)
+                run = self.service.research.lock_run(c, t, guarded=True)
                 if token["handled_supplement_version"] != run["supplement_version"]:
                     return "supplement"
                 if error is None:
@@ -423,12 +444,27 @@ class Tasks:
 
     def recover(self):
         with self.db.connect() as c:
-            for t in c.execute(
-                """SELECT * FROM background_task WHERE status='running' AND
-             least(lease_expires_at,execution_deadline_at)+%s<=now() FOR UPDATE SKIP LOCKED""",
-                (timedelta(seconds=cfg("LEASE_GRACE_SECONDS", 10)),),
-            ).fetchall():
-                retry(c, t, "TIMEOUT")
+            grace = timedelta(seconds=cfg("LEASE_GRACE_SECONDS", 10))
+            candidates = c.execute(
+                """select * from background_task where status='running'
+                and least(lease_expires_at,execution_deadline_at)+%s<=now()""",
+                (grace,),
+            ).fetchall()
+        from .proactive import guard
+
+        for candidate in candidates:
+            with self.db.connect() as c:
+                valid = guard(c, candidate)
+                t = c.execute(
+                    """select * from background_task where id=%s and status='running'
+                    and least(lease_expires_at,execution_deadline_at)+%s<=now() for update skip locked""",
+                    (candidate["id"], grace),
+                ).fetchone()
+                if t:
+                    if valid:
+                        retry(c, t, "TIMEOUT")
+                    else:
+                        terminal(c, t, "cancelled")
 
     def brief(self, t):
         if not self.advance(t, "collect", 10):
@@ -542,6 +578,7 @@ class Tasks:
             try:
                 self.recover()
                 self.schedule()
+                self.service.proactive.tick()
                 while not self.stop.is_set() and self.launch():
                     pass
                 while not self.stop.is_set() and self.deliver():

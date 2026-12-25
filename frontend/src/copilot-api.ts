@@ -26,8 +26,16 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
 
   const keys = createIdempotencyKeys();
   return {
-    messages: (id: string, signal?: AbortSignal) => json<{items: import('./copilot-contract').HistoryMessage[]}>(
-      '/conversations/' + encodeURIComponent(id) + '/messages', { signal }),
+    messages: (id: string, options: {limit?:number;before_seq?:number}={}, signal?: AbortSignal) => json<{items: import('./copilot-contract').HistoryMessage[];next_before_seq?:number}>(
+      '/conversations/' + encodeURIComponent(id) + '/messages' + (Object.keys(options).length ? '?' + new URLSearchParams(Object.entries(options).map(([k,v])=>[k,String(v)])) : ''), { signal }),
+    cancelChat: (id:string)=>json('/chat/cancel/'+encodeURIComponent(id),{method:'POST'}),
+    personal: async <T>(path:string,body?:object,method='POST')=>{
+      if(!body)return json<T>('/'+path)
+      const scope=method+' '+path
+      const response=await json<T>('/'+path,{method,headers:{'Content-Type':'application/json','Idempotency-Key':keys.for(scope,body)},body:JSON.stringify(body)})
+      keys.complete(scope,body)
+      return response
+    },
     research: <T>(path: string, signal?: AbortSignal) => json<T>('/research/' + path, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) }),
     async writeResearch<T>(path: string, body: object, method = 'POST') {
       const scope = method + ' ' + path;

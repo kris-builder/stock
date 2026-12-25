@@ -144,7 +144,7 @@ def store(db, row, url, final, raw, pages, error=None):
                 num,
                 1,
                 doc["content_version"],
-                Jsonb(p["tables"]),
+                Jsonb({"tables": p["tables"], "cell": p["cell"]} if p.get("cell") else p["tables"]),
                 "official_disclosure",
                 "full_text",
                 row["published_precision"],

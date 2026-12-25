@@ -18,7 +18,7 @@ Source = Literal[
     "public_web_search",
 ]
 Depth = Literal["quick", "deep", "custom"]
-Section = Literal["summary", "key_findings", "questions", "gaps", "evidence_refs"]
+Section = Literal["summary", "key_findings", "questions", "gaps", "evidence_refs", "hypothesis_updates"]
 Page = Annotated[int, Field(ge=1, le=100000)]
 Size = Annotated[int, Field(ge=1, le=20)]
 
@@ -80,7 +80,7 @@ def list_research_reports(
 def read_research_report(
     report_id: str, section: Section | None = None, page: Page = 1, page_size: Size = 5
 ) -> dict:
-    """回读本人报告。原表和页码用 key_findings，反证用 questions 和 gaps。"""
+    """回读本人报告。原表和页码用 key_findings，反证用 questions 和 gaps，跟踪假设变化用 hypothesis_updates。"""
     return locals()
 
 
@@ -172,6 +172,16 @@ def receipt(data, message):
             text += "，存在冲突"
         if "反证" in message and data["stop_reason"] != "conflicted":
             text += "，当前章节未单独证实反证"
+        if data.get("section") == "hypothesis_updates":
+            for item in data.get("items", []):
+                if item["evidence_ids"]:
+                    text += (
+                        "，"
+                        + {"supported": "获支持", "weakened": "被削弱", "uncertain": "仍存疑"}[item["status"]]
+                        + "（"
+                        + item["reason"]
+                        + "）"
+                    )
         if data.get("section") == "gaps":
             text += f"，共 {data['total_items']} 项缺口"
         if data.get("truncated"):

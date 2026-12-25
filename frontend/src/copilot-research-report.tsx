@@ -1,3 +1,4 @@
+import { WatchPanel, Updates } from './copilot-personal';
 import { useEffect, useState } from 'react';
 import { RESEARCH_DISCLAIMER } from './copilot-ui';
 import { researchUrl, useRequest, useWrite, type Props } from './copilot-research-common';
@@ -152,7 +153,8 @@ export function Reader({
   );
   const [copied, setCopied] = useState<{ key: string; message: string }>();
   useEffect(() => {
-    if (r && section && Object.hasOwn(sections, section)) document.getElementById(section)?.scrollIntoView?.();
+    if (r && section && Object.hasOwn(sections, section))
+      document.getElementById(section)?.scrollIntoView?.();
   }, [r, section]);
   if (!r) return feedback;
   const all = facts(r);
@@ -188,7 +190,8 @@ export function Reader({
           <button
             onClick={() => {
               const q = key === 'gaps' ? r!.questions.find((q) => q.status !== 'answered') : r!.questions[0];
-              const ref = key === 'questions' || key === 'gaps' ? undefined : r!.evidence_refs.find((e) => e.cell);
+              const ref =
+                key === 'questions' || key === 'gaps' ? undefined : r!.evidence_refs.find((e) => e.cell);
               start(key, ref?.title ?? q?.question ?? sections[key], ref, q?.question);
             }}
           >
@@ -216,19 +219,35 @@ export function Reader({
           {r.symbol} · {label(r.delivery_status)}
         </h2>
         <Stamp report={r} />
+        <WatchPanel api={api} report={r} />
         <p>结束原因 · {label(r.stop_reason)}</p>
         <div className="cp-actions">
-          {Object.entries(sections).map(([key, title]) => (
-            <button key={key} aria-pressed={key === section} onClick={() => open({ report: id, section: key })}>
-              {title}
-            </button>
-          ))}
+          {Object.entries(sections)
+            .filter(([key]) => key !== 'hypothesis_updates' || r.hypothesis_updates?.length)
+            .map(([key, title]) => (
+              <button
+                key={key}
+                aria-pressed={key === section}
+                onClick={() => open({ report: id, section: key })}
+              >
+                {title}
+              </button>
+            ))}
         </div>
       </section>
       <section className="cp-paper" id="summary">
         {head('summary')}
         <p>{r.summary}</p>
       </section>
+      {!!r.hypothesis_updates?.length && (
+        <section className="cp-paper" id="hypothesis_updates">
+          {head('hypothesis_updates')}
+          <Updates items={r.hypothesis_updates} />
+          {[...new Set(r.hypothesis_updates.flatMap((u) => u.evidence_ids ?? []))].map((eid) => (
+            <div key={eid}>{anchor(eid)}</div>
+          ))}
+        </section>
+      )}
       <section className="cp-paper" id="key_findings">
         {head('key_findings')}
         {all.map((f, i) => (
@@ -292,14 +311,19 @@ export function Reader({
             </p>
             {q.evidence_ids?.map(anchor)}
             {q.status !== 'answered' && (
-              <button onClick={() => start('questions', q.question, undefined, q.question)}>追查此问题</button>
+              <button onClick={() => start('questions', q.question, undefined, q.question)}>
+                追查此问题
+              </button>
             )}
           </article>
         ))}
       </section>
       <section className="cp-paper" id="gaps">
         {head('gaps')}
-        <Lines items={[...(r.gaps ?? []), ...(r.unavailable_sources ?? [])].map(gapText)} empty="未列出缺口" />
+        <Lines
+          items={[...(r.gaps ?? []), ...(r.unavailable_sources ?? [])].map(gapText)}
+          empty="未列出缺口"
+        />
       </section>
       <section className="cp-paper" id="evidence_refs">
         {head('evidence_refs')}

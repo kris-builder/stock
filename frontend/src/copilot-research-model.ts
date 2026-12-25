@@ -21,6 +21,7 @@ export const presets: Record<string, string[]> = {
 };
 export const sections: Record<string, string> = {
   summary: '摘要',
+  hypothesis_updates: '假设更新',
   key_findings: '核心发现与已核实事实',
   questions: '逐问题核查',
   gaps: '缺口与受限来源',
@@ -109,6 +110,7 @@ export interface Plan extends Security {
   parent_report_id?: string;
 }
 export interface Task {
+  source_channel?: string;
   as_of?: string;
   task_id: string;
   symbol: string;
@@ -166,6 +168,8 @@ export type Fact = {
   inputs?: { period: string; observed_at: string; valuation_date?: string; values: Record<string, string> }[];
 };
 export type Report = {
+  open_questions?: string[];
+  hypothesis_updates?: import('./copilot-personal').Update[];
   id: string;
   symbol: string;
   as_of: string;
