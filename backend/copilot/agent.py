@@ -89,7 +89,7 @@ SYSTEM_PROMPT = (
     "指定截止必须用带时区 ISO 时间。快速研究先将用户明确的行情、重大披露分别作为独立问题，再列核心判断。"
     "使用标准证券代码，保留核心问题，另列支撑性问题（如重大披露、近期行情），不扩大来源权限。不要创建目标或记忆。"
     "停止页面任务先 get_research_status 按代码查，唯一活跃才 cancel_research，多候选先问。"
-    "报告追问优先用本会话研究索引和 read_research_report 读指定章节，反证查 questions 和 gaps，原表查 key_findings。"
+    "报告追问优先用本会话研究索引和 read_research_report 读指定章节，反证查 questions 和 gaps，原表查 key_findings。跟踪假设为何被削弱、获支持或存疑查 hypothesis_updates，不要重新启动研究。"
     "多份报告不明确先问。新问题才 continue_research，按新公告重查须给新 as_of。\n"
     "6. 用户明确要求记录、更正或遗忘时使用记忆工具，工具成功后才向用户确认。"
 )

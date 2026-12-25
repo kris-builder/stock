@@ -165,15 +165,26 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   const [historyError, setHistoryError] = useState(false);
   const [revision, reload] = useState(0);
   const { watch, notices } = monitor;
+  const [cursor,setCursor]=useState<number>()
+  const [loading,setLoading]=useState(false)
+  const [stopError,setStopError]=useState(false)
+  const pages=useRef(new Map<number,HistoryMessage>())
   const restore = useCallback(
-    async (signal: AbortSignal, initial: boolean) => {
+    async (signal: AbortSignal, initial: boolean,before?:number) => {
       try {
-        const { items } = await api.messages(sessionId.current ?? 'main', signal);
+        const { items,next_before_seq } = await api.messages(sessionId.current ?? 'main',before?{limit:50,before_seq:before}:{}, signal);
         if (signal.aborted || !Array.isArray(items)) return;
         setHistoryError(false);
         const records = new Map<string, Turn>();
         const callbacks: ResearchCard[] = [];
-        for (const row of items as HistoryMessage[]) {
+        const height=document.documentElement.scrollHeight
+        if(before || !pages.current.size)setCursor(next_before_seq)
+        for (const row of items) pages.current.set(row.seq,row)
+        if(before)requestAnimationFrame(()=>{
+          const diff=document.documentElement.scrollHeight-height
+          if(diff)window.scrollBy(0,diff)
+        })
+        for (const row of [...pages.current.values()].sort((a,b)=>a.seq-b.seq)) {
           if (row.turn_id.startsWith('research_callback:') && row.card?.research) {
             callbacks.push(row.card.research);
             continue;
@@ -194,17 +205,29 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
           }
           records.set(row.turn_id, turn);
         }
-        const prepend = initial && !current.current;
-        setTurns((prev) => [
-          ...(prepend ? [...records.values()].filter((r) => !prev.some((p) => p.sessionTurn === r.sessionTurn)) : []),
-          ...prev.map((turn) => {
+        const activeId = current.current ? nextTurn.current : undefined;
+        const settled = new Set(items.filter(row => row.entry_type === 'assistant_final').map(row => row.turn_id));
+        setTurns((prev) => {
+          const existing = new Set(prev.map(turn => turn.sessionTurn));
+          const additions = initial ? [...records.values()].filter(turn =>
+            !existing.has(turn.sessionTurn) &&
+            (before || !activeId || settled.has(turn.sessionTurn!))
+          ) : [];
+          const merged = prev.map(turn => {
             const restored = records.get(turn.sessionTurn ?? '');
             if (turn.card?.research?.plan_id && restored?.card?.research?.task_id) {
               return { ...turn, card: restored.card };
             }
+            if (turn.restored && restored) {
+              return { ...restored, id: turn.id, card: turn.card ?? restored.card };
+            }
             return turn;
-          }),
-        ]);
+          });
+          if (before) return [...additions, ...merged];
+          const activeIndex = merged.findIndex(turn => turn.id === activeId);
+          merged.splice(activeIndex < 0 ? merged.length : activeIndex, 0, ...additions);
+          return merged;
+        });
         setUpdates((prev) => mergeResearchCards([...prev, ...callbacks]));
       } catch {
         if (initial && !signal.aborted) setHistoryError(true);
@@ -307,6 +330,7 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
     const id = ++nextTurn.current;
     setTurns((items) => [...items, { id, question, text: '', replaced: false, tools: {} }]);
     setDraft('');
+    setStopError(false);
     setBusy(true);
     const update = (change: (turn: Turn) => Turn) => {
       if (!controller.signal.aborted) setTurns((items) => items.map((turn) => (turn.id === id ? change(turn) : turn)));
@@ -359,6 +383,10 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
             重新读取历史
           </button>
         )}
+        {cursor && <button className="cp-button" disabled={loading} onClick={()=>{
+          setLoading(true)
+          void restore(new AbortController().signal,true,cursor).finally(()=>setLoading(false))
+        }}>加载更早对话</button>}
         {panels(-1)}
         {turns.length > 0 && (
           <ol className="cp-turns" aria-label="对话记录">
@@ -387,6 +415,12 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
           <button className="cp-button cp-primary" disabled={busy || !draft.trim()}>
             {busy ? '回答中…' : '发送'}
           </button>
+          {busy && <button className="cp-button" type="button" disabled={!turns.at(-1)?.sessionTurn} onClick={()=>{
+            setStopError(false);
+            const id=turns.at(-1)?.sessionTurn
+            if(id)void api.cancelChat(id).catch(()=>setStopError(true))
+          }}>停止生成</button>}
+          {busy && stopError && <span role="alert">停止失败，请重试</span>}
         </form>
       </section>
     </div>

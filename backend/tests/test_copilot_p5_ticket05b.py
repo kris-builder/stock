@@ -74,14 +74,14 @@ def test_upgrade_versions(stack):
     paths = sorted(Path("backend/copilot/migrations").glob("*.sql"))
     with db.connect() as c:
         c.execute("create table copilot_schema_migration(version text primary key)")
-        for p in paths[:-1]:
+        for p in paths[:-2]:
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','2024年年度报告','https://www.cninfo.com.cn','2025-03-15 00:00+08','来源：巨潮资讯网法定信息披露')""")
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
-    assert db.migrate() == ["009_research_sources.sql"]
+    assert db.migrate() == ["009_research_sources.sql", "010_proactive_notifications.sql"]
     with db.connect() as c:
         assert (
             c.execute(
