@@ -205,18 +205,29 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
           }
           records.set(row.turn_id, turn);
         }
-        const prepend = initial && (!!before || !current.current);
-        setTurns((prev) => [
-          ...(prepend ? [...records.values()].filter((r) => !prev.some((p) => p.sessionTurn === r.sessionTurn)) : []),
-          ...prev.map((turn) => {
+        const activeId = current.current ? nextTurn.current : undefined;
+        const settled = new Set(items.filter(row => row.entry_type === 'assistant_final').map(row => row.turn_id));
+        setTurns((prev) => {
+          const existing = new Set(prev.map(turn => turn.sessionTurn));
+          const additions = initial ? [...records.values()].filter(turn =>
+            !existing.has(turn.sessionTurn) &&
+            (before || !activeId || settled.has(turn.sessionTurn!))
+          ) : [];
+          const merged = prev.map(turn => {
             const restored = records.get(turn.sessionTurn ?? '');
-            if(before && turn.restored && restored)return {...restored,card:turn.card??restored.card}
             if (turn.card?.research?.plan_id && restored?.card?.research?.task_id) {
               return { ...turn, card: restored.card };
             }
+            if (turn.restored && restored) {
+              return { ...restored, id: turn.id, card: turn.card ?? restored.card };
+            }
             return turn;
-          }),
-        ]);
+          });
+          if (before) return [...additions, ...merged];
+          const activeIndex = merged.findIndex(turn => turn.id === activeId);
+          merged.splice(activeIndex < 0 ? merged.length : activeIndex, 0, ...additions);
+          return merged;
+        });
         setUpdates((prev) => mergeResearchCards([...prev, ...callbacks]));
       } catch {
         if (initial && !signal.aborted) setHistoryError(true);
@@ -405,6 +416,7 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
             {busy ? '回答中…' : '发送'}
           </button>
           {busy && <button className="cp-button" type="button" disabled={!turns.at(-1)?.sessionTurn} onClick={()=>{
+            setStopError(false);
             const id=turns.at(-1)?.sessionTurn
             if(id)void api.cancelChat(id).catch(()=>setStopError(true))
           }}>停止生成</button>}

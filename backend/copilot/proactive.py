@@ -185,6 +185,7 @@ def snapshot(c, p, ts):
             cell = page and page["cell"]
         items["ann:" + external] = {
             "key": key,
+            "visible_at": stamp,
             "at": max(stamp, d["parsed_at"] or stamp),
             "kind": "announcement",
             "evidence": dict(
@@ -319,7 +320,7 @@ class Proactive:
     def active(self):
         with self.db.connect() as c:
             return c.execute("""select * from copilot_goal where task_type='stock_research' and status='active'
-            and auth_scope_json->>'authorized'='true'""").fetchall()
+            and auth_scope_json->>'authorized'='true' and auth_scope_json->>'level' in ('3','4')""").fetchall()
 
     def scan(self, instant=None):
         for row in self.active():
@@ -332,7 +333,7 @@ class Proactive:
                 p = g["task_payload_json"]
                 items, pending = snapshot(c, p, ts)
                 due = g["next_run_at"]
-                scheduled = due and due <= ts
+                scheduled = due and due <= ts and not g["sync_error"]
                 seen = g["observed_json"]
                 scheduled_event = False
                 for name, item in items.items():
@@ -459,8 +460,7 @@ class Proactive:
                             history = {
                                 name: item["key"]
                                 for name, item in entries.items()
-                                if item["at"] <= current["baseline_established_at"]
-                                and name not in current["observed_json"]
+                                if item.get("visible_at", item["at"]) <= current["baseline_established_at"]
                             }
                             if history:
                                 c.execute(
@@ -486,6 +486,7 @@ class Proactive:
 
     def fetch(self, sym, goals):
         from .disclosures import record
+        from .pdf_worker import VERSION
 
         kinds = {k for g in goals for k in g["task_payload_json"]["event_types"]}
         if kinds - {"announcement"}:
@@ -499,7 +500,7 @@ class Proactive:
             )
             if self.s.cache_redis.exists(f"quote:retry:{sym}:raw"):
                 raise RuntimeError("stale quote")
-        if kinds - {"price_anomaly"}:
+        if kinds - {"price_anomaly"} and self.s.announcements.sync_source:
             with self.s.lock_redis.lock("lock:watch:ann:" + sym, timeout=120, blocking_timeout=1):
                 end = datetime.now(SH).date()
                 entries = self.s.announcements.sync_source.fetch(
@@ -516,11 +517,12 @@ class Proactive:
                     docs = c.execute(
                         """select d.* from announcement_directory d where d.symbol=%s and d.attachment_url is not null
                         and d.source_category='official_disclosure' and d.published_at>=%s
-                        order by not exists(select from announcement_document a where a.directory_id=d.id and a.parse_status='parsed') desc,
-                        d.published_at desc limit %s""",
+                        and not exists(select 1 from announcement_document a where a.directory_id=d.id and a.parser_version=%s)
+                        order by d.published_at desc limit %s""",
                         (
                             sym,
                             min(g["baseline_established_at"] for g in goals),
+                            VERSION,
                             cfg("WATCH_PDFS", 2),
                         ),
                     ).fetchall()
@@ -535,15 +537,21 @@ def refresh_document(db, row):
     from .disclosures import download, extract, store
 
     url = row["attachment_url"]
-    if urlsplit(url).hostname != "static.cninfo.com.cn" or not url.startswith("https://"):
-        raise ValueError("unverified attachment")
-    raw, final = download(url)
-    if urlsplit(final).hostname != "static.cninfo.com.cn" or not final.startswith("https://"):
-        raise ValueError("unverified redirect")
-    pages = extract(raw, row["report_period"] and row["report_period"].year)
-    if not re.search(
-        r"(?:股票|证券)代码[：:\s]*" + row["symbol"][:6] + r"(?!\d)",
-        "".join(x["text"] for x in pages[:20]),
-    ):
-        raise ValueError("issuer mismatch")
+    raw, final = b"", url
+    try:
+        if urlsplit(url).hostname != "static.cninfo.com.cn" or not url.startswith("https://"):
+            raise ValueError("unverified_attachment")
+        raw, final = download(url)
+        if urlsplit(final).hostname != "static.cninfo.com.cn" or not final.startswith("https://"):
+            raise ValueError("unverified_attachment")
+        pages = extract(raw, row["report_period"] and row["report_period"].year)
+        if not re.search(
+            r"(?:股票|证券)代码[：:\s]*" + row["symbol"][:6] + r"(?!\d)",
+            "".join(x["text"] for x in pages[:20]),
+        ):
+            raise ValueError("issuer_mismatch")
+    except ValueError as exc:
+        # Persist a per-parser outcome. Transport errors and timeouts still retry.
+        store(db, row, url, final, raw, [], error=str(exc) or "invalid_pdf")
+        return
     store(db, row, url, final, raw, pages)

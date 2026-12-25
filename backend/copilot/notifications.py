@@ -115,7 +115,7 @@ def decide(c, g, n, ts):
             observations, _ = snapshot(c, g["task_payload_json"], ts)
             current = current and any(v["key"] == event["key"] for v in observations.values())
     status = "suppressed"
-    reason = "授权或证据已失效"
+    reason = "授权或证据已失效" if n["payload_json"].get("important", True) else "无重要变化"
     if (
         current
         and allowed(g)

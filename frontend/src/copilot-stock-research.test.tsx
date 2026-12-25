@@ -542,3 +542,24 @@ it('假设更新章节可直达并核对原观点和原因',async()=>{
   await click('假设更新')
   expect(location.search).toContain('section=hypothesis_updates')
 })
+it('展开提醒先等已读写入，再跳转并刷新角标', async () => {
+  let acknowledge!: () => void;
+  let unread = 1;
+  const pending = new Promise<void>((resolve) => { acknowledge = resolve; });
+  await mount('?hub=notifications', async (path) => {
+    if (path === '/notifications/n/read') {
+      await pending;
+      unread = 0;
+      return {};
+    }
+    if (path === '/notifications') return {
+      unread_count: unread,
+      items: [{ id: 'n', report_id: 'r', parent_report_id: 'p', payload_json: {} }],
+    };
+  });
+  await click('展开报告');
+  expect(location.search).toContain('hub=notifications');
+  await act(async () => acknowledge());
+  expect(location.search).toContain('report=r');
+  expect(host.querySelector('[aria-label="主动提醒 0"]')).toBeTruthy();
+});

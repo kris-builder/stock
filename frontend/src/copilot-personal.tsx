@@ -325,7 +325,7 @@ function MemoryRow({
     </article>
   );
 }
-type Write = (path: string, body: object, method?: string) => void;
+type Write = (path: string, body: object, method?: string) => Promise<boolean>;
 
 export function Personal({
   api,
@@ -391,8 +391,10 @@ export function Personal({
       setNotice(path.endsWith('pause-goal') ? '已暂停跟踪' : '已保存');
       reload((r) => r + 1);
       if (path === 'memory') setDraft('');
+      return true;
     } catch (e) {
       fail(feedback(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -668,8 +670,8 @@ export function Personal({
                 ))}
                 <div className="cp-actions">
                   <button
-                    onClick={() => {
-                      write(path + 'read', {});
+                    onClick={async () => {
+                      if (!n.read_at && !(await write(path + 'read', {}))) return;
                       open({ report: n.report_id });
                     }}
                   >

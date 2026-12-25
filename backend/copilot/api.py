@@ -363,12 +363,13 @@ def create_copilot_router() -> APIRouter:
     def notifications(
         service: Service, owner: Owner, status: str = "delivered", limit: int = Query(20, ge=1, le=100)
     ):
+        effective = status or "delivered"
         with service.database.connect() as c:
             items = c.execute(
                 """select * from proactive_notification where owner_id=%s and status='delivered'
             and dismissed_at is null and (%s='delivered' or (%s='unread' and read_at is null))
             order by delivered_at desc limit %s""",
-                (owner, status, status, limit),
+                (owner, effective, effective, limit),
             ).fetchall()
             unread = c.execute(
                 """select count(*) n from proactive_notification where owner_id=%s and status='delivered'

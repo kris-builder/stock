@@ -4,11 +4,11 @@ ALTER TABLE copilot_goal
  ADD last_checked_at timestamptz, ADD last_sync_at timestamptz,
  ADD covered_through timestamptz, ADD sync_error text, ADD next_sync_retry_at timestamptz,
  ADD baseline_established_at timestamptz, ADD pending_visible_json jsonb NOT NULL DEFAULT '[]',
- ADD observed_json jsonb NOT NULL DEFAULT '{}', ADD watch_version integer NOT NULL DEFAULT 1;
+ ADD observed_json jsonb NOT NULL DEFAULT '{}', ADD watch_version bigint NOT NULL DEFAULT 1;
 
 CREATE TABLE proactive_event_log (
  id UUID PRIMARY KEY DEFAULT copilot_uuidv7(), owner_id text NOT NULL,
- goal_id uuid NOT NULL REFERENCES copilot_goal, goal_version integer NOT NULL, symbol text NOT NULL,
+ goal_id uuid NOT NULL REFERENCES copilot_goal, goal_version bigint NOT NULL, symbol text NOT NULL,
  event_type text NOT NULL CHECK(event_type IN ('announcement','price_anomaly','schedule')),
  event_key text NOT NULL CHECK(event_key<>''), event_fingerprint text NOT NULL,
  event_time timestamptz NOT NULL, first_observed_at timestamptz NOT NULL,
@@ -19,11 +19,11 @@ CREATE TABLE proactive_event_log (
  UNIQUE(owner_id,goal_id,event_key)
 );
 CREATE INDEX proactive_queue ON proactive_event_log(goal_id,status,first_observed_at);
-ALTER TABLE background_task ADD goal_version integer, ADD event_log_id uuid REFERENCES proactive_event_log;
+ALTER TABLE background_task ADD goal_version bigint, ADD event_log_id uuid REFERENCES proactive_event_log;
 
 CREATE TABLE proactive_notification (
  id UUID PRIMARY KEY DEFAULT copilot_uuidv7(), owner_id text NOT NULL,
- goal_id uuid NOT NULL REFERENCES copilot_goal, goal_version integer NOT NULL, symbol text NOT NULL,
+ goal_id uuid NOT NULL REFERENCES copilot_goal, goal_version bigint NOT NULL, symbol text NOT NULL,
  event_log_id uuid REFERENCES proactive_event_log, task_id uuid REFERENCES background_task,
  report_id uuid REFERENCES research_report, parent_report_id uuid REFERENCES research_report,
  event_fingerprint text NOT NULL, autonomy_level integer NOT NULL CHECK(autonomy_level BETWEEN 1 AND 4),

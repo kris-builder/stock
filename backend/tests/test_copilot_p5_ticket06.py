@@ -62,6 +62,8 @@ def test_dispatch(stack):
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda _: s.proactive.scan(), range(2)))
     t = s.tasks.claim()
+    res = c.post(P + "/tasks/" + str(t["id"]) + "/supplements", json={"question": "授权外问题"})
+    assert res.status_code == 409 and res.json()["error"]["code"] == "WATCH_SCOPE_LOCKED"
     assert str(t["goal_id"]) == g["id"] and not t["conversation_id"]
     assert not s.tasks.claim()
     assert c.patch(BASE + "/goals/" + g["id"], json={"expected_version": 1, "status": "paused"}).is_success
@@ -75,6 +77,7 @@ def test_l4(stack):
 
 def test_l2(stack):
     watch(stack, 2)
+    assert not stack[1].proactive.active()
     disclose(stack[1])
     stack[1].proactive.scan()
     assert not stack[1].tasks.claim()
@@ -101,6 +104,7 @@ def test_delivery(stack, monkeypatch):
     assert c.get(BASE + "/notifications").json()["items"] == []
     s.proactive.release_deferred(now=night + timedelta(hours=9))
     result = c.get(BASE + "/notifications").json()
+    assert c.get(BASE + "/notifications?status=").json() == result
     assert result["unread_count"] == 1
     url = BASE + "/notifications/" + result["items"][0]["id"]
     for action in ("read", "dismiss", "pause-goal"):
@@ -122,8 +126,14 @@ def test_quiet():
 def test_failed_refresh(stack, monkeypatch):
     c, s, *_ = stack
     g = watch(stack)
+    with s.database.connect() as db:
+        due = db.execute(
+            "update copilot_goal set next_run_at=now()-interval '1 hour' returning next_run_at"
+        ).fetchone()
     monkeypatch.setattr(s.proactive, "fetch", lambda *_: 1 / 0)
     s.proactive.refresh()
+    with s.database.connect() as db:
+        assert db.execute("select next_run_at from copilot_goal").fetchone() == due
     assert "数据未更新" in c.get(BASE + "/goals/" + g["id"]).json()["sync_error"]
 
 
@@ -145,6 +155,9 @@ def test_revoke_deferred_and_owner(stack, monkeypatch):
         n = db.execute("select * from proactive_notification").fetchone()
         assert n["status"] == "deferred"
     assert c.patch(BASE + "/goals/" + g["id"], json={"expected_version": 1, "status": "paused"}).is_success
+    assert c.patch(BASE + "/goals/" + g["id"], json={"expected_version": 2, "status": "active"}).is_success
+    with s.database.connect() as db:
+        assert db.execute("select status from proactive_notification").fetchone()["status"] == "suppressed"
     s.proactive.release_deferred(now=night + timedelta(hours=9))
     assert c.get(BASE + "/notifications").json()["items"] == []
     c.app.dependency_overrides[get_owner_id] = lambda: "other"
@@ -399,3 +412,83 @@ def test_data_retry_and_chained_parent(stack, monkeypatch):
         run = s.research.run(db, t2["id"])
         assert run["parent_report_id"] == parent["id"] and run["as_of"] > parent["as_of"]
         assert str(parent["parent_report_id"]) == g["origin_report_id"]
+
+
+def test_pdf_failure_is_local(stack, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.copilot import disclosures
+
+    _, s, *_ = stack
+    watch(stack)
+    s.proactive.scan()
+    monkeypatch.setattr(s.announcements, "sync_source", SimpleNamespace(fetch=lambda *a, **kw: []))
+    monkeypatch.setattr(s.market, "bars", lambda *_: None)
+    calls = []
+
+    def download(url):
+        calls.append(url)
+        return url.encode(), url
+
+    def extract(raw, year):
+        if raw.endswith(b"bad"):
+            raise ValueError("empty_or_scanned")
+        return [{"text": "股票代码：300750", "tables": []}]
+
+    monkeypatch.setattr(disclosures, "download", download)
+    monkeypatch.setattr(disclosures, "extract", extract)
+    disclose(s, identity="good")
+    disclose(s, identity="bad")
+    with s.database.connect() as db:
+        db.execute("update copilot_goal set baseline_established_at=now()-interval '7 days'")
+        db.execute(
+            "update announcement_directory set attachment_url='https://static.cninfo.com.cn/'||external_id"
+        )
+        db.execute("""insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close,volume,pct_chg)
+            select '300750.SZ',(now() at time zone 'Asia/Shanghai')::date-i,'raw',1,1,1,1,100,3 from generate_series(1,6) i
+            on conflict(symbol,trade_date,adjust) do update set volume=100,pct_chg=3""")
+    s.proactive.refresh()
+    with s.database.connect() as db:
+        assert not db.execute("select sync_error from copilot_goal").fetchone()["sync_error"]
+        assert {d["parse_status"] for d in db.execute("select parse_status from announcement_document")} == {
+            "empty_or_scanned",
+            "parsed",
+        }
+        db.execute("update copilot_goal set next_sync_retry_at=null")
+    s.proactive.refresh()
+    assert len(calls) == 2
+    for _ in range(3):
+        t = s.tasks.claim()
+        assert t
+        s.research.execute(t)
+        s.proactive.scan()
+    with s.database.connect() as db:
+        assert {
+            x["event_type"]
+            for x in db.execute("select event_type from proactive_event_log where status='completed'")
+        } == {"announcement", "price_anomaly"}
+
+
+def test_shared_symbol_baseline(stack, monkeypatch):
+    from backend.copilot.disclosures import store
+
+    _, s, *_ = stack
+    old = watch(stack)
+    with s.database.connect() as db:
+        db.execute("update copilot_goal set baseline_established_at=now()-interval '10 days'")
+    s.proactive.watch("default", old["origin_report_id"], {"authorized": True}, "next")
+
+    def fetch(*_):
+        disclose(s)
+        with s.database.connect() as db:
+            row = db.execute(
+                "update announcement_directory set published_at=now()-interval '5 days' returning *"
+            ).fetchone()
+        store(s.database, row, "url", "url", b"pdf", [])
+
+    monkeypatch.setattr(s.proactive, "fetch", fetch)
+    s.proactive.refresh()
+    with s.database.connect() as db:
+        assert [str(r["goal_id"]) for r in db.execute("select goal_id from proactive_event_log")] == [
+            old["id"]
+        ]

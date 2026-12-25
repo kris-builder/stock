@@ -75,3 +75,12 @@
 - 只对已确认的目标执行。通知上限默认每用户每日 3 条，目标可收紧。定量方向仅支持同单位收盘价、涨跌幅、量比及合并经营现金流判据，定性信息保留存疑。收盘数据不代表盘中监控。
 - 公告刷新取 30 日重叠窗口，每批最多 120 条，默认每标的每次处理 2 份原件。未在真实交易所等待新更正或跨夜投递，未测大规模积压、长时间断网、扫描件 OCR、真实多主机故障或生产并发负载。浏览器未直接连接真实模型。
 - 本地自检不替代异构独立审查。未推送、未跑远程 CI、未合并。
+
+## 2026-12-25 独立审查返修验证
+
+- 按 06-VERIFICATION.md 修复 3 项阻塞和 4 组建议。按解析器版本跳过已处理原件，永久解析失败单独留痕，网络异常保留重试，无目录源时跳过。空状态仅返回已投递通知。主聊区分向上翻页和重新激活，保留组件身份，重试停止时清除旧错误。
+- 共享标的按披露可见时间建立基线，L1、L2 跳过刷新，同步异常保留到期时间。区分无变化和授权或证据失效，已读成功再跳转。010 的版本列改为 bigint，已应用旧版 010 的开发库需另行扩列。补测暂停恢复后旧提醒继续受抑制及越界补研返回 409 WATCH_SCOPE_LOCKED。
+- 红测退出 1，后端 4 失败、16 通过，前端 3 失败、18 通过，见 logs/06-rework-red.log 和 logs/06-rework-fe-red.log。
+- 以下验证均退出 0，日志在 logs/06-rework-*.log。隔离 PostgreSQL 和 Redis DB 11 下，python -m pytest -q backend/tests/test_copilot_p5_ticket06.py 通过 20 项（unit），同命令追加 05d、05b、05a、04 对应测试文件共通过 140 项（reg，206.62 秒，含上述 20 项）。ruff check backend/copilot backend/tests/test_copilot_p5_ticket06.py scripts/smoke_p5_06.py 通过（lint）。
+- frontend 下 npm test -- --run 通过 6 文件 100 项（fe-test），npm run typecheck 和 npm run build 通过（fe-typecheck、fe-build），保留 Vite 分块体积警告。
+- python logs/06-rework-live.py（live，隔离库、Redis DB 13）实测 300750.SZ 订阅首次刷新 10.08 秒，行情 120 条、公告目录 15 条，最新日期均为 2026-12-24，无同步错误或事件。坏 PDF 和跨目标补解析由测试模拟。本轮未重跑全量后端或模型链路，待独立复核与远程 CI。
