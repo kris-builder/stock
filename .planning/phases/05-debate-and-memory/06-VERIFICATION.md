@@ -1,9 +1,9 @@
 # Ticket 06 独立只读审查报告（06-VERIFICATION）
 
-- **审查对象**：`E:\stockagent\stock-p5-06`，分支 `feat/p5-06-proactive-service-and-workbench-ui`（`main..HEAD`，提交 `4b95312`）
+- **审查对象**：`E:\stockagent\stock-p5-06`，分支 `feat/p5-06-proactive-service-and-workbench-ui`（Round 1：`main..4b95312`；Round 2 复核：`4b95312..fba78cc`，当前 HEAD `fba78cc`）
 - **基准文档**：`AGENTS.md`、`.planning/STATE.md`、`tickets/06-proactive-service-and-workbench-ui.md`、`06-BRIEF.md`、`06-SUMMARY.md`、`docs/specs/0006-agent-runtime-resilience.md`（L59–69）
-- **审查方式**：严格只读核对 `git diff main..HEAD` 全量变更、相关后端/前端源码、SQL 迁移与文档同步（未修改任何代码、迁移、配置或状态文档，未读取 `docs/ORCHESTRATOR.md`）
-- **最终结论**：**`BLOCKING`**（阻塞项 **3** 个：High 1、Medium 2；非阻塞建议项 **4** 个）
+- **审查方式**：严格只读核对 `git diff main..HEAD` 与 `4b95312..fba78cc` 全量变更、相关后端/前端源码、SQL 迁移与文档同步（未修改任何代码、迁移、配置或状态文档，未读取 `docs/ORCHESTRATOR.md`）
+- **最终结论**：**`PASS WITH MERGE CHECKLIST`**（Round 1 的 3 项阻塞与 4 组非阻塞建议已全部验证闭环；剩余阻塞 **0** 个、剩余非阻塞 **0** 个）
 
 ---
 
@@ -49,3 +49,35 @@
 - **锁序与并发**：经逐函数核查，`Goals.write`、`Proactive.scan/dispatch/refresh`、`Notifications.release`、`Tasks._claim/advance/recover/read`、`Research.write/change/reserve/lock_run` 均严格遵守 `owner_goal_lock -> research_owner_lock -> copilot_goal -> proactive_event_log -> background_task -> research_run -> research_plan -> proactive_notification`，无反向锁环。
 - **防静默泄露与越权**：事件/定时任务固定 `conversation_id = NULL` 且被 `Research.candidate()` 排除，杜绝写入 `chat_entry` 回调卡；`useTaskMonitor` 过滤 `event`/`scheduler` 阻止 05C 顶栏绕过静默期；`notifications`/`goals`/`artifacts`/`watch` 均按 `owner_id` 隔离并返回同构 404。
 - **前端与文档**：零新增 npm 依赖，`vite.config.ts` 默认端口 `15173` 未改动；`STATE.md`（36 行）、`HANDOFF.md`、`06-SUMMARY.md` 均已更新且未触碰 `docs/ORCHESTRATOR.md`。
+
+---
+
+## 五、Round 2 返修定向复核（`4b95312..fba78cc`）
+
+### 1. Round 1 阻塞项闭环核验（3/3 已解决）
+
+| 原编号与严重度 | 核验文件与行号 | 复核结论 |
+| --- | --- | --- |
+| **B1 · High**（坏 PDF 永久污染 `sync_error` + 每 5 分钟重下已解析 PDF + `sync_source` 判空） | `backend/copilot/proactive.py:486-557`、`backend/tests/test_copilot_p5_ticket06.py:417-469` | **RESOLVED**。`fetch()` 新增 `self.s.announcements.sync_source` 判空；`docs` SQL 在 `WHERE` 中以 `NOT EXISTS (SELECT 1 FROM announcement_document a WHERE a.directory_id=d.id AND a.parser_version=%s)` 跳过当前 `VERSION` 已处理原件；`refresh_document()` 捕获永久文档校验/解析 `ValueError`（`unverified_attachment` / `empty_or_scanned` / `issuer_mismatch`）并经 `store(..., error=...)` 落盘留痕（满足 `009` 的 `sha256(raw_bytes)` 校验），仅让瞬时传输/超时异常上抛重试。`test_pdf_failure_is_local` 实证坏 PDF 不污染 `sync_error`、二次刷新 0 次重复下载且同标的公告与收盘异动均正常完成。 |
+| **B2 · Medium**（`GET /notifications?status=` 传空串返回空数组） | `backend/copilot/api.py:363-373`、`backend/tests/test_copilot_p5_ticket06.py:107` | **RESOLVED**。新增 `effective = status or "delivered"` 并绑定 SQL，空串与缺省均返回已送达未忽略列表，仍严格隔离 `deferred` 与 `suppressed`；`test_delivery` 已加断言。 |
+| **B3 · Medium**（主聊 `restore()` 切回倒序、跨页换 `key` 与停止重试未清错） | `frontend/src/copilot-research.tsx:208-230, 419`、`frontend/src/copilot.test.tsx:557-602` | **RESOLVED**。`restore()` 严格区分 `before` 向上前插与重新激活按 `activeIndex` 顺次插入（并用 `settled` 过滤未闭合的在途流式轮次防止重复）；合并跨页已恢复轮次时保留原 `turn.id` 稳定组件身份（单测核验 DOM 节点引用不变）；「停止生成」点击开头调用 `setStopError(false)`，三项前端新单测均覆盖。 |
+
+### 2. Round 1 非阻塞建议核验（4/4 已采纳）
+
+| 建议项 | 核验文件与行号 | 复核结论 |
+| --- | --- | --- |
+| 多目标共享标的旧公告基线 | `backend/copilot/proactive.py:188, 463`、`backend/tests/test_copilot_p5_ticket06.py:472-494` | **RESOLVED**。`snapshot()` 记录原始披露可见时间 `visible_at`，首次同步回填按 `item.get("visible_at", item["at"]) <= current["baseline_established_at"]` 覆盖更新 `observed_json`，`test_shared_symbol_baseline` 实证新目标不误报老公告。 |
+| L1–L2 避免空转外部刷新 | `backend/copilot/proactive.py:323`、`backend/tests/test_copilot_p5_ticket06.py:80` | **RESOLVED**。`active()` 过滤 `auth_scope_json->>'level' in ('3','4')`，`test_l2` 断言 `active()` 为空。 |
+| 细节与竞态打磨 | `backend/copilot/proactive.py:336`、`backend/copilot/notifications.py:118`、`backend/copilot/migrations/010_proactive_notifications.sql:7,11,22,26`、`frontend/src/copilot-personal.tsx:328,394-397,673-675` | **RESOLVED**。`sync_error` 期间保留 `next_run_at`；无重要变化抑制改标 `"无重要变化"`；`010` 中 `watch_version`/`goal_version` 统一为 `bigint`；「展开报告」先 `await` 已读写入再跳转并刷新角标（已补前端单测）。 |
+| 定向边界测试补齐 | `backend/tests/test_copilot_p5_ticket06.py:65-66, 158-160, 417-494` | **RESOLVED**。已补暂停→恢复旧 `deferred` 通知不复活、跟踪任务越界 `supplements` 返回 `409 WATCH_SCOPE_LOCKED`、单 PDF 失败隔离与共享标的基线测试。 |
+
+### 3. 回归、锁序与禁碰边界复查
+
+- **锁序与并发**：`4b95312..fba78cc` 未引入任何新的写锁路径或锁序变更；`refresh_document()` 仍运行在 Goal/Task DB 锁外，`store()` 仅短锁 `announcement_directory`，全局单调锁序无环。
+- **禁碰文件与文档**：`001`–`009` 迁移、`frontend/package.json`、`frontend/package-lock.json`、`frontend/vite.config.ts`、`docs/ORCHESTRATOR.md` 均零改动；`.planning/STATE.md` 仍为 36 行（`<= 100`）；`06-SUMMARY.md` 已诚实记录本轮返修验证日志、覆盖范围与 `010` 扩列提示。
+
+### 4. Merge Checklist（合并前确认）
+
+1. 推送 `feat/p5-06-proactive-service-and-workbench-ui` 并创建 `--base main` PR，确保远程 CI 全量后端 `pytest`、前端 `typecheck / test / build` 与文档检查全绿（本轮返修后仅本地跑了 140 项关联后端回归与 100 项前端全量测试，需由远程 CI 覆盖全量后端套件）。
+2. 如任何本地/测试库曾提前执行过旧版 `010_proactive_notifications.sql`（`integer` 版本列），合入前重建 schema 或手工 `ALTER COLUMN ... TYPE bigint`（新库与 `009→010` 升级无影响）。
+3. 合并前获得人类明确批准。

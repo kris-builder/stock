@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-01R、02、03 已完成，不重开。保持单一主聊天、追加式 chat_entry、无状态主图和冻结记忆快照。04 已合入，03b 已合入 PR #28。[05A](05A-SUMMARY.md) 已由 PR #29 合入 main，[05B](05B-SUMMARY.md) 已由 PR #30 合入 main。[05C](05C-SUMMARY.md) 独立工作台已由 PR #31 合入 main。[05D](05D-SUMMARY.md) 主聊委派、跨入口复用与报告回读已完成返修并通过独立只读复审（见 [05D-VERIFICATION](05D-VERIFICATION.md)），已由 PR #32 合入 main。06 在独立分支完成实现，待异构复核和 CI。各开发窗口读取 AGENTS、STATE 与对应票据。规划状态和依赖见 [路线图](../../ROADMAP.md)，接口见 [Spec 0006](../../../docs/specs/0006-agent-runtime-resilience.md)。
+01R、02、03 已完成，不重开。保持单一主聊天、追加式 chat_entry、无状态主图和冻结记忆快照。04 已合入，03b 已合入 PR #28。[05A](05A-SUMMARY.md) 已由 PR #29 合入 main，[05B](05B-SUMMARY.md) 已由 PR #30 合入 main。[05C](05C-SUMMARY.md) 独立工作台已由 PR #31 合入 main。[05D](05D-SUMMARY.md) 主聊委派、跨入口复用与报告回读已由 PR #32 合入 main。[06](06-SUMMARY.md) 持续跟踪与完整个人工作台已完成返修并通过独立只读复审（见 [06-VERIFICATION](06-VERIFICATION.md)），待远程 CI 与 PR 合入。各开发窗口读取 AGENTS、STATE 与对应票据。规划状态和依赖见 [路线图](../../ROADMAP.md)，接口见 [Spec 0006](../../../docs/specs/0006-agent-runtime-resilience.md)。
 
 ## 依赖顺序与演示
 
