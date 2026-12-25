@@ -63,6 +63,7 @@ let host: HTMLDivElement;
 const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 
 beforeEach(() => {
+  window.history.replaceState(null,'','/');
   actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement('div');
   document.body.append(host);
@@ -111,7 +112,7 @@ describe('投研搭子工作台', () => {
     expect(host.querySelector('main h1')?.textContent).toBe('投研搭子');
     expect(host.textContent).toContain('加入关注的 A 股或 ETF');
     expect(host.textContent).not.toMatch(/量化模型|因子库|模拟盘|量化风控|量化诊断|行情数仓|策略研发/);
-    expect(transport.mock.calls.map(([url]) => url)).toEqual(['/api/copilot/brief/eod','/api/copilot/conversations/main/messages']);
+    expect(transport.mock.calls.map(([url]) => url)).toEqual(['/api/copilot/brief/eod','/api/copilot/conversations/main/messages','/api/copilot/notifications']);
     await click('添加自选');
     expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('我的自选与持仓');
     expect(host.querySelector('main h1')?.textContent).toBe('我的自选与持仓');
@@ -305,7 +306,7 @@ describe('投研搭子工作台', () => {
       start(controller) { producer = controller; },
     }), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
     const transport = vi.fn(async (path: string, _options?: RequestInit) =>
-      path === '/api/copilot/brief/eod' ? json(brief) : path.endsWith('/messages') ? json({items:[]}) : stream());
+      path === '/api/copilot/brief/eod' ? json(brief) : path.endsWith('/stream') ? stream() : json({items:[]}));
     await mount(transport);
 
     const encoder = new TextEncoder();
@@ -541,3 +542,61 @@ describe('主聊研究回执', () => {
     expect(button('确认并启动').disabled).toBe(true);
   });
 });
+
+it('向上合并跨页轮次并只取消当前主聊',async()=>{
+ const requests:string[]=[]
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ await mount(async path=>{
+   requests.push(path)
+   if(path.endsWith('/eod'))return json(brief)
+   if(path.includes('before_seq=2'))return json({items:[{seq:1,turn_id:'a',entry_type:'user_message',content:'更早的问题'}]})
+   if(path.endsWith('/messages'))return json({next_before_seq:2,items:[{seq:2,turn_id:'a',entry_type:'assistant_final',content:'此前的回答'}]})
+   if(path.endsWith('/stream'))return new Response(new ReadableStream({start(c){stream=c}}),{headers:{'Content-Type':'text/event-stream'}})
+   return json({})
+ })
+ const original=host.querySelector('.cp-turn')
+ await click('加载更早对话')
+ expect(host.querySelector('.cp-turn')).toBe(original)
+ expect(host.querySelectorAll('.cp-turn')).toHaveLength(1)
+ expect(host.textContent).toContain('更早的问题')
+ await click(brief.prompt_chips[0])
+ await act(async()=>stream.enqueue(new TextEncoder().encode('event: agent_start\ndata: {"run_id":"abc","session_id":"main"}\n\n')))
+ await click('停止生成')
+ expect(requests).toContain('/api/copilot/chat/cancel/abc')
+ await act(async()=>stream.close())
+})
+
+it('切回主聊时将新轮次放在历史之后',async()=>{
+ let latest=false
+ await mount(async path=>{
+   if(path.endsWith('/eod'))return json(brief)
+   if(!path.endsWith('/messages'))return json({items:[]})
+   return json({items:(latest?['旧回答','新回答']:['旧回答']).map((content,i)=>({
+     seq:i+1,turn_id:String(i),entry_type:'assistant_final',content
+   }))})
+ })
+ await click('个人中心')
+ latest=true
+ await click('投研搭子')
+ const turns=host.querySelectorAll('.cp-turn')
+ expect(turns[0].textContent).toContain('旧回答')
+ expect(turns[1].textContent).toContain('新回答')
+})
+
+it('停止生成重试立即清除旧错误',async()=>{
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ let tries=0
+ await mount(async path=>{
+   if(path.endsWith('/eod'))return json(brief)
+   if(path.endsWith('/stream'))return new Response(new ReadableStream({start(c){stream=c}}),{headers:{'Content-Type':'text/event-stream'}})
+   if(path.includes('/cancel/') && ++tries===1)return new Response('',{status:503})
+   return json({items:[]})
+ })
+ await click(brief.prompt_chips[0])
+ await act(async()=>stream.enqueue(new TextEncoder().encode('event: agent_start\ndata: {"run_id":"abc","session_id":"main"}\n\n')))
+ await click('停止生成')
+ expect(host.textContent).toContain('停止失败')
+ await click('停止生成')
+ expect(host.textContent).not.toContain('停止失败')
+ await act(async()=>stream.close())
+})

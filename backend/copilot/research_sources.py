@@ -165,6 +165,9 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         charge, steps = steps, 0
         return engine.call(t, fn, steps=charge, searches=1)
 
+    watch = r["spec"].get("_watch")
+    if watch and q == watch["question"]:
+        return [watch["detail"]["evidence"]]
     if tool == WEB:
         from .public_web import web_items
 

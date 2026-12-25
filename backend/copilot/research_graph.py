@@ -261,6 +261,7 @@ def assemble(state, rows, errors):
                     for k in (
                         "document_id",
                         "content_version",
+                        "metric_basis",
                         "content_sha256",
                         "page_number",
                         "paragraph_index",
@@ -323,7 +324,12 @@ def assemble(state, rows, errors):
         if gaps or errors
         else "sufficient_evidence"
     )
+    from .notifications import changes
+
+    updates, fresh = changes(r["spec"].get("_watch"), rows, list(refs.values()), conflict)
     return {
+        "hypothesis_updates": updates,
+        "new_evidence": fresh,
         "summary": "；".join(x["fact"] for x in findings[:3]),
         "facts": findings,
         "interpretations": [],
@@ -351,6 +357,7 @@ def publish(c, r, body):
     linked = {x["evidence_id"] for x in body["key_findings"]} | {
         eid for x in body["questions"] for eid in x["evidence_ids"]
     }
+    linked.update(eid for update in body.get("hypothesis_updates", []) for eid in update["evidence_ids"])
     if not citations or not linked <= citations <= valid.keys():
         raise PermissionError("invalid citation")
     for ref in body["evidence_refs"]:
@@ -369,6 +376,8 @@ def publish(c, r, body):
         list(valid.values()),
         [],
     )
+    if r["spec"].get("_watch") and not canonical.get("new_evidence"):
+        raise PermissionError("missing event evidence")
     if not canonical or any(
         body.get(k) != canonical[k]
         for k in (
@@ -379,6 +388,8 @@ def publish(c, r, body):
             "evidence_refs",
             "interpretations",
             "hypotheses",
+            "hypothesis_updates",
+            "new_evidence",
         )
     ):
         raise PermissionError("claim mismatch")
@@ -397,7 +408,14 @@ def publish(c, r, body):
             digest(body),
         ),
     ).fetchone()["id"]
-    for section in ("summary", "key_findings", "questions", "gaps", "evidence_refs"):
+    for section in (
+        "summary",
+        "key_findings",
+        "questions",
+        "gaps",
+        "evidence_refs",
+        *(["hypothesis_updates"] if body["hypothesis_updates"] else []),
+    ):
         value = body[section]
         c.execute(
             "insert into research_report_section(report_id,section,content,content_sha256) values(%s,%s,%s,%s)",
@@ -407,6 +425,10 @@ def publish(c, r, body):
         "update research_run set published_report_id=%s,stop_reason=%s where id=%s",
         (rid, body["stop_reason"], r["id"]),
     )
+    if r["spec"].get("_watch"):
+        from .notifications import complete
+
+        complete(c, r, rid, body)
     return {"report_id": str(rid)}, {
         "task_id": str(r["task_id"]),
         "report_id": str(rid),

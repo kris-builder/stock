@@ -459,3 +459,107 @@ it('文字事实不猜测配对，口径差异单独提示', () => {
   });
   expect(diff).toMatchObject({ different: true, changes: [], left: ['原表现金流'], right: ['另一段原文'] });
 });
+
+it('390px 报告跟踪只在明确确认后提交',async()=>{
+  vi.stubGlobal('innerWidth',390)
+  await mount('?report=r')
+  await click('持续跟踪')
+  expect(writes).toHaveLength(0)
+  await click('确认开启跟踪')
+  expect(writes[0]).toMatchObject({path:'/research/reports/r/watch',body:{level:3,authorized:true}})
+  vi.unstubAllGlobals()
+})
+
+it('提醒可忽略、暂停和打开原报告',async()=>{
+  await mount('?hub=notifications',path=>path==='/notifications'?{items:[{id:'n',report_id:'r',parent_report_id:'p',payload_json:{}}]}:undefined)
+  await click('暂停跟踪')
+  await click('忽略')
+  await click('展开报告')
+  expect(location.search).toContain('report=r')
+  expect(paths).toContain('/notifications/n/dismiss')
+  expect(paths).toContain('/notifications/n/pause-goal')
+})
+
+it('画像合并确认同时带两个版本',async()=>{
+  await mount('?hub=memory',p=>p.includes('merge-preview')?{content:'合并后',expected_version:3,base_version:2}:p.startsWith('/memory?')?{items:[{id:'m',kind:'profile',status:'candidate',version:3,content:'提案'}]}:undefined)
+  await click('合并预览')
+  await click('确认候选')
+  expect(writes[0].body).toMatchObject({expected_version:3,expected_base_version:2,final_content:'合并后'})
+})
+
+it('目标暂停和任务恢复',async()=>{
+  await mount('?hub=goals',p=>p==='/goals'?{items:[{id:'g',version:2,status:'active',title:'现金流'}]}:p==='/tasks'?{items:[{id:'a',task_type:'stock_research'}]}:undefined)
+  await click('暂停')
+  expect(writes[0].body).toEqual({expected_version:2,status:'paused'})
+  await click('任务详情')
+  expect(location.search).toContain('task=a')
+})
+
+
+it('记忆新建、编辑、拒绝、遗忘均提交当前版本',async()=>{
+  await mount('?hub=memory',p=>p.startsWith('/memory?')?{items:[
+    {id:'m',kind:'profile',status:'confirmed',version:7,content:'原文'},
+    {id:'c',kind:'profile',status:'candidate',version:2,content:'提议'},
+  ]}:undefined)
+  await input('新记忆','新的内容')
+  await click('新建记忆')
+  await input('记忆内容','改后')
+  await click('保存修改')
+  await click('拒绝')
+  await click('遗忘')
+  expect(writes.map(w=>[w.path,w.body])).toEqual([
+    ['/memory',{kind:'profile',content:'新的内容'}],
+    ['/memory/m',{expected_version:7,content:'改后'}],
+    ['/memory/c/reject',{expected_version:2}],
+    ['/memory/m/forget',{expected_version:7}],
+  ])
+})
+it('暂停目标能恢复或取消，静默偏好单独更新',async()=>{
+  await mount('?hub=goals',p=>p==='/goals'?{items:[{id:'g',version:4,status:'paused',title:'现金流',task_payload:{symbol:stock.symbol}}]}:undefined)
+  await click('恢复')
+  await click('取消跟踪')
+  await click('保存通知偏好')
+  expect(writes.map(w=>w.body.status)).toEqual(['active','cancelled',undefined])
+  expect(writes[2].body).toMatchObject({expected_version:4,notification_prefs:{quiet_start:'22:00',quiet_end:'08:00'}})
+})
+it('产物和主动提醒都使用研究页同一个报告',async()=>{
+  await mount('?hub=artifacts',p=>p==='/artifacts'?{items:[{task_id:'a',report_id:'r',summary:'核实结果'}]}:undefined)
+  await click('展开报告')
+  expect(location.search).toContain('report=r')
+  expect(host.textContent).toContain('摘要内容')
+})
+it.each(['event','scheduler'])('静默期的 %s 任务不会弹出完成条',async source_channel=>{
+  await mount('?task=a',p=>p==='/research/tasks/a'?{...task,source_channel,status:'succeeded',report_id:'r'}:undefined)
+  expect(host.querySelector('.sr-notice')).toBeNull()
+})
+
+it('假设更新章节可直达并核对原观点和原因',async()=>{
+  await mount('?report=r&section=hypothesis_updates',p=>p==='/research/reports/r'?{...report,
+    hypothesis_updates:[{hypothesis:'现金流改善',prior_view:'原始判断',status:'weakened',reason:'低于授权观察线',new_evidence_summary:'本期原表',next_checks:['下一次披露']}]}:undefined)
+  const updates=host.querySelector('#hypothesis_updates')
+  expect(updates?.textContent).toContain('原始判断')
+  expect(updates?.textContent).toContain('低于授权观察线')
+  await click('假设更新')
+  expect(location.search).toContain('section=hypothesis_updates')
+})
+it('展开提醒先等已读写入，再跳转并刷新角标', async () => {
+  let acknowledge!: () => void;
+  let unread = 1;
+  const pending = new Promise<void>((resolve) => { acknowledge = resolve; });
+  await mount('?hub=notifications', async (path) => {
+    if (path === '/notifications/n/read') {
+      await pending;
+      unread = 0;
+      return {};
+    }
+    if (path === '/notifications') return {
+      unread_count: unread,
+      items: [{ id: 'n', report_id: 'r', parent_report_id: 'p', payload_json: {} }],
+    };
+  });
+  await click('展开报告');
+  expect(location.search).toContain('hub=notifications');
+  await act(async () => acknowledge());
+  expect(location.search).toContain('report=r');
+  expect(host.querySelector('[aria-label="主动提醒 0"]')).toBeTruthy();
+});

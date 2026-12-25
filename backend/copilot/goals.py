@@ -77,7 +77,7 @@ class Scope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     authorized: StrictBool = False
     level: int = Field(default=0, ge=0, le=4, strict=True)
-    allowed_task_types: list[Literal["eod_brief"]] = []
+    allowed_task_types: list[Literal["eod_brief", "stock_research"]] = []
     min_interval_seconds: int = Field(default=0, ge=0, strict=True)
 
 
@@ -86,7 +86,7 @@ class Goal(BaseModel):
     title: str = Field(min_length=1)
     objective: str = Field(min_length=1)
     status: Literal["active", "paused", "completed", "cancelled"] = "active"
-    task_type: Literal["eod_brief"] | None = None
+    task_type: Literal["eod_brief", "stock_research"] | None = None
     task_payload: dict = {}
     schedule_type: Literal["none", "once", "interval", "cron"] = "none"
     schedule_spec: dict = {}
@@ -96,7 +96,9 @@ class Goal(BaseModel):
 
 
 def public(row):
-    return jsonable_encoder({k.removesuffix("_json"): v for k, v in row.items() if k != "owner_id"})
+    return jsonable_encoder(
+        {k.removesuffix("_json"): v for k, v in row.items() if k not in ("owner_id", "observed_json")}
+    )
 
 
 def get_goal(c, owner, gid, write=False):
@@ -127,7 +129,7 @@ class Goals:
                 ]
             }
 
-    def write(self, owner, data, gid=None, key=None, context=None):
+    def write(self, owner, data, gid=None, key=None, context=None, *, report=None):
         actor = "agent" if context else "user"
         if context:
             owner = context.owner_id
@@ -147,6 +149,9 @@ class Goals:
                     if receipt["request_hash"] != fingerprint:
                         raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Request changed")
                     return receipt["response_body"]
+            from .research_budget import research_owner_lock
+
+            research_owner_lock(c, owner)
             old = get_goal(c, owner, gid, True) if gid is not None else None
 
             base = {}
@@ -175,7 +180,21 @@ class Goals:
                 raise MarketError(400, "INVALID_REQUEST", "Invalid goal") from e
             if not old and g.status in ("completed", "cancelled"):
                 raise MarketError(409, "INVALID_GOAL_STATE", "Invalid initial state")
-            p = payload(g.task_payload)
+            tracking = g.task_type == "stock_research"
+            invalidate = bool(old and set(data) - {"notification_prefs"})
+            if tracking or (old and old["task_type"] == "stock_research"):
+                from .proactive import validate_watch
+
+                if (
+                    context
+                    or not tracking
+                    or (not old and not report)
+                    or (old and not old["origin_report_id"])
+                ):
+                    raise MarketError(403, "FORBIDDEN", "Confirm report tracking")
+                p = validate_watch(g, old or report)
+            else:
+                p = payload(g.task_payload)
             due = next_time(g.schedule_type, g.schedule_spec, g.timezone, datetime.now(UTC))
             if old and not set(data) & {"schedule_type", "schedule_spec", "timezone"}:
                 due = old["next_run_at"]
@@ -199,7 +218,20 @@ class Goals:
                  version=version+1,updated_at=clock_timestamp() WHERE id=%s RETURNING *""",
                     (*args, old["id"]),
                 ).fetchone()
-                if g.status == "cancelled":
+                if tracking and invalidate:
+                    row = c.execute(
+                        "update copilot_goal set watch_version=version where id=%s returning *", (old["id"],)
+                    ).fetchone()
+                    c.execute(
+                        "update proactive_event_log set status='suppressed',decision='revoked' where goal_id=%s and status in ('pending','waiting_data','waiting_budget','dispatched')",
+                        (old["id"],),
+                    )
+                    self.service.tasks.cancel_goal(c, old["id"])
+                    c.execute(
+                        "update proactive_notification set status='suppressed' where goal_id=%s and status in ('pending','deferred')",
+                        (old["id"],),
+                    )
+                elif g.status == "cancelled":
                     self.service.tasks.cancel_goal(c, old["id"])
             else:
                 conv = context.conversation_id if context else None
@@ -209,6 +241,8 @@ class Goals:
                  VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,(SELECT id FROM chat_entry WHERE conversation_id=%s AND turn_id=%s AND entry_type='user_message' LIMIT 1)) RETURNING *""",
                     (*args, owner, actor, conv, conv, context.turn_id if context else None),
                 ).fetchone()
+                if report:
+                    row = self.service.proactive.baseline(c, row, report)
             seq = c.execute(
                 """INSERT INTO owner_goal_seq(owner_id,last_revision_seq) VALUES(%s,1)
              ON CONFLICT(owner_id) DO UPDATE SET last_revision_seq=owner_goal_seq.last_revision_seq+1 RETURNING last_revision_seq""",
