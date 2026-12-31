@@ -32,7 +32,7 @@
 ### 清单 1：早期死代码与遗留模块（直接删除）
 - **后端遗留 4 目录（~3,900 行 + 11 个旧测试 + 10 份 DuckDB/SQLite 迁移）**：`backend/paper/`、`backend/quant/`、`backend/agent/`、`backend/market/`、`backend/migrations/`，以及 `backend/app.py` 中对应的全部初始化与路由挂载。
   - **清理前仅需抽入 `copilot` 的 3 个最小件**：`MarketError`/`Adjustment`/`Bar` 基础模型、`BaostockSource`、`OpenAICompatibleProvider`（或直接统一改用官方 `openai` SDK）。
-- **无用重依赖（`pyproject.toml`）**：移除 `duckdb`、`lightgbm`、`scikit-learn`、`langgraph-checkpoint-sqlite`、`pypdf`（与 `pymupdf` 重复）、`mcp`、`redis`。
+- **无用重依赖（`pyproject.toml`）**：移除 `duckdb`、`lightgbm`、`scikit-learn`、`langgraph-checkpoint-sqlite`（Wave 1A 已删）、`redis`（Wave 1B）、`mcp`（Wave 2）；**保留 `pypdf`**（核实 `pdf_worker.py` 在 PyMuPDF 异常时实际回退调用）。
 - **前端 9 个零引用死文件（~2,400 行 + 旧工作台测试）**：`demo.ts`、`contract.ts`、`ml.tsx`、`paper.tsx`、`diagnostics.tsx`、`risk.tsx`、`research.tsx`、`market.tsx`、`universe.ts`、`workbench.test.tsx`。
 - **Copilot 内部一次性/假文件**：`memory_recovery.py`、`research_eval.py` + `evals/golden_05b.json`（1457 行假评测集），并将 5 个阶段性冒烟脚本 `scripts/smoke_p5_*.py` 收敛为 1 个真数据冒烟入口。
 
