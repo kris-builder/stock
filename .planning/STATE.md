@@ -25,8 +25,9 @@
 
 ## 当前瘦身待办（Wave 1–4 实施序列）
 
-- **Wave 1A（已完成，待随 Wave 1 合入）**：抽出 3 个共享小件入 `backend/copilot/`，彻底删除 `backend/{paper,quant,agent,market,migrations}`、12 个旧后端测试、前端 10 个死文件与 4 个无用重依赖（`duckdb`/`lightgbm`/`scikit-learn`/`langgraph-checkpoint-sqlite`）；**确认保留 `pypdf`**（`pdf_worker.py` 在 PyMuPDF 异常时实际回退使用）。
-- **Wave 1B（进行中 · 0 Redis）**：砍掉 `redis` 与 `redis-lock` 双容器、Lua 锁与 `redis` 依赖，改为进程内 `Lock` + `TTLCache`（按需辅以 PG 轻表 `kv_cache`），同步清理 `docker-compose.yml` 与 `.github/workflows/ci.yml`。
+- **Wave 1（已完成，待合入 `main`）**：
+  - **1A**：抽出 3 个共享小件入 `backend/copilot/`，删 `backend/{paper,quant,agent,market,migrations}`、12 个旧后端测试、前端 10 个死文件与 4 个无用重依赖；**确认保留 `pypdf`**（`pdf_worker.py` 回退使用）。
+  - **1B**：彻底 0 Redis，改进程内 `LocalCache` + `LocalLockManager`，清理双 Redis 容器、Lua 锁、`redis` 依赖及前端 `local_cache` 映射。
 - **Wave 2（工具统一 + 3 层极简落库）**：Pydantic 工具注册表替掉 FastMCP + 重复校验；PDF 迁出 DB、停公告默认向量化、删财报修订表并修冷启动财报 Bug、改接独立 AI 搜索 API、统一 3 档超时、删假评测集。
 - **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**：主聊改静态编译 `async` 2 节点真流式（删 `evidence.py` 禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 极简进程内异步任务。
 - **Wave 4（记忆/轻提醒/前端瘦身）**：1 张备忘录记忆表、极简关注清单 + LLM 轻提醒；前端一键直跑、方案 B 高熵减研报、单通道状态同步、拆包懒加载与精简测试。

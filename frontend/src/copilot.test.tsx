@@ -206,7 +206,7 @@ describe('投研搭子工作台', () => {
       if (path === '/api/copilot/brief/eod') return json(brief);
       if (path === '/api/copilot/watchlist') return json({ items: [watchItem(stock)], as_of: brief.generated_at });
       if (path.includes('/market/bars/')) return json({
-        symbol: stock.symbol, name: stock.name, asset_type: 'stock', adjust: 'qfq', source: 'redis_cache', as_of: '2026-12-12',
+        symbol: stock.symbol, name: stock.name, asset_type: 'stock', adjust: 'qfq', source: 'local_cache', as_of: '2026-12-12',
         bars: [{ trade_date: '2026-12-12', open: '11.0', high: '11.25', low: '10.9', close: '11.23', volume: 42, amount: '461.94', pct_chg: '2.09' }],
       });
       return json(breakdown);
