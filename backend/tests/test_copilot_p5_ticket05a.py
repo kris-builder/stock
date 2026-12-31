@@ -335,8 +335,8 @@ def test_deny_and_cutoff(stack):
         }
 
     rows = [row(2025, end), row(2024, end + timedelta(days=1))]
-    assert financial(rows, end)[0]["metric"]["net_profit_yoy_pct"] is None
-    rows[1]["updated_at"] = end
+    future_pub = [{**rows[0]}, {**rows[1], "published_at": end + timedelta(days=1)}]
+    assert financial(future_pub, end)[0]["metric"]["net_profit_yoy_pct"] is None
     assert financial(rows, end)[0]["metric"]["divergent"]
 
     odd = {**rows[0], "report_period": date(2025, 3, 30)}
