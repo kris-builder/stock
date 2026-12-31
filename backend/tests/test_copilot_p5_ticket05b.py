@@ -9,7 +9,6 @@ from backend.copilot.deadline import deadline_monotonic, remaining
 from backend.copilot.disclosures import store
 from backend.copilot.evidence import decimal_match, publish_text, session_window
 from backend.copilot.pdf_worker import cash_cells, parse_pdf
-from backend.copilot.public_web import parse_page, public_ip, search, web_items
 from backend.copilot.research_sources import ANN, topic, visible
 from backend.copilot.sources import Listing
 
@@ -25,19 +24,7 @@ def test_original():
     assert not decimal_match("37.005", "37.02", "元", "元")
 
 
-@pytest.mark.parametrize(
-    "ip", ["100.100.100.200", "127.0.0.1", "::ffff:192.168.0.1", "::1", "169.254.169.254", "224.0.0.1"]
-)
-def test_private(ip):
-    assert not public_ip(ip)
-
-
-def test_gaps(monkeypatch):
-    monkeypatch.delenv("COPILOT_WEB_SEARCH_PROVIDER", raising=False)
-    with pytest.raises(ValueError, match="unconfigured"):
-        search("300750.SZ", "宁德时代")
-    with pytest.raises(ValueError, match="dynamic_shell"):
-        parse_page("<html><script>go()</script></html>")
+def test_empty_pdf():
     with pytest.raises(ValueError, match="empty_or_scanned"):
         parse_pdf(b"")
 
@@ -122,31 +109,6 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
         assert [Path(d["file_path"]).read_bytes() for d in docs] == [b"first", b"second"]
 
 
-def test_repost_and_conflict(monkeypatch):
-    from uuid import UUID
-
-    from backend.copilot import public_web as web
-
-    monkeypatch.setattr(web, "search", lambda *_: ["later", "first", "different"])
-
-    def get(url):
-        return {
-            "title": "宁德时代",
-            "excerpt": "下降" if url == "different" else "增长",
-            "requested_url": url,
-            "published_at": END.replace(hour=10 if url == "first" else 12),
-            "published_precision": "timestamp",
-            "fetch_status": "parsed",
-            "escalation_signals": [],
-        }
-
-    monkeypatch.setattr(web, "fetch_page", get)
-    items = web_items(None, Listing("300750.SZ", "宁德时代", "stock"), lambda f: f(), END)
-    assert {r["requested_url"] for r in items} == {"first", "different"}
-    ids = {UUID(r["document_id"]) for r in items}
-    assert len(ids) == 2 and all(i.version == 4 for i in ids)
-
-
 def test_chat_tool_draft_and_wrong_issuer(stack):
     client, s, *_ = stack
 
@@ -178,11 +140,6 @@ def test_chat_tool_draft_and_wrong_issuer(stack):
         assert len(rows) == 2 and rows[0]["content"] == "" and "37%" not in rows[-1]["content"]
 
 
-def test_publication_time_not_report_period():
-    raw = "<title>年报</title><article>报告期截至2024-12-31。" + "业绩" * 30 + "</article>"
-    assert parse_page(raw)["published_precision"] == "unknown"
-
-
 def test_verified_inputs():
     from backend.copilot.evidence import render_metrics
 
@@ -211,24 +168,6 @@ def test_verified_inputs():
     assert "12.00元" in render_metrics("300750.SZ", data, citation, END)
 
 
-def test_redirect_revalidates(monkeypatch):
-    import httpx
-
-    from backend.copilot import public_web as web
-
-    real = httpx.Client
-
-    def handle(request):
-        assert request.url.host == "8.8.8.8" and request.headers["host"] == "example.org"
-        assert request.extensions["sni_hostname"] == "example.org"
-        return httpx.Response(302, headers={"location": "http://127.0.0.1/"})
-
-    monkeypatch.setattr(web, "resolve", lambda host, _: ["8.8.8.8" if host == "example.org" else host])
-    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handle), **kw))
-    with pytest.raises(ValueError, match="unsafe_address"):
-        web.download("https://example.org/")
-
-
 @pytest.mark.parametrize(
     "question",
     [
@@ -244,22 +183,6 @@ def test_basis_and_period(question):
     fact = "300750.SZ（宁德时代）2025-09-30 营收 12元，归母净利润 5元，归母净利润同比 1%"
     assert publish_text(question, "草稿", [fact], "300750.SZ")[1] == []
     assert publish_text("2025年三季报营收", "草稿", [fact], "300750.SZ")[1] == [fact]
-
-
-def test_event_date_not_publication():
-    html = (
-        '<title>公司会议</title><article>活动日期<time datetime="2024-12-31">年底</time>'
-        + "会议纪要" * 20
-        + "</article>"
-    )
-    assert parse_page(html)["published_precision"] == "unknown"
-
-    assert (
-        parse_page("<title>论坛</title><article>论坛 2025-03-15 " + "学术活动" * 20 + "</article>")[
-            "published_precision"
-        ]
-        == "unknown"
-    )
 
 
 @pytest.mark.parametrize("tool", ["search_announcements", "get_market_news", "get_watchlist_brief"])
@@ -386,36 +309,6 @@ def test_review_cold(stack, monkeypatch):
         c.execute("update financial_metric_snapshot set updated_at=now()-interval '2 days'")
     assert collect(s.research, None, run, FINANCE, "营收", "gather")
     assert source.reports.call_count == call.call_count == 2
-
-
-@pytest.mark.parametrize("encoding", [None, "IDENTITY", ""])
-def test_review_http(monkeypatch, encoding):
-    import httpx
-
-    from backend.copilot.public_web import download
-
-    real = httpx.Client
-
-    def handler(request):
-        if encoding is None:
-            return httpx.Response(302)
-        return httpx.Response(200, headers={"content-encoding": encoding}, stream=httpx.ByteStream(b"ok"))
-
-    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-    if encoding is None:
-        with pytest.raises(ValueError, match="missing_location"):
-            download("https://8.8.8.8", admin=False)
-    else:
-        assert download("https://example.org", admin=True)[0] == b"ok"
-
-
-def test_review_date():
-    assert (
-        parse_page('<meta name="publishdate" content="2025年3月15日"><article>' + "材料" * 50 + "</article>")[
-            "published_precision"
-        ]
-        == "unknown"
-    )
 
 
 def test_review_double_failure(monkeypatch):

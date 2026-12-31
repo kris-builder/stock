@@ -19,6 +19,7 @@ EXAMPLES = {
     "search_announcements": {"symbol": "000001", "query": "年报"},
     "get_watchlist_brief": {},
     "get_market_news": {},
+    "web_search": {"query": "宁德时代海外产能"},
     "read_cached_output": {"entry_id": "entry"},
     "search_chat_history": {"start_date": "2024-02-29"},
     "read_chat_history": {},

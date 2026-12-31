@@ -144,6 +144,20 @@ class CopilotToolbox:
             return {"status": "NO_EVIDENCE", "source": "cailianpress_wire", "as_of": None, "items": []}
         return self.service.market_news.read(query=query, limit=limit)
 
+    def web_search(self, query: str, limit: int = 5) -> dict[str, Any]:
+        from .public_web import search_web
+
+        try:
+            result = search_web(query, limit=limit)
+        except ValueError as exc:
+            if str(exc) != "public_web_search_unconfigured":
+                raise
+            return {
+                "status": "NO_EVIDENCE", "query": query, "provider": None, "as_of": None, "items": [],
+                "message": "尚未配置联网搜索，请配置 Tavily 或博查的 API 密钥。",
+            }
+        return {**result, "source": result["provider"]}
+
     def read_cached_output(
         self, context: ToolExecutionContext, *, artifact_id=None, entry_id=None,
         offset_bytes=0, limit_bytes=8192, section=None,
@@ -196,6 +210,8 @@ class CopilotToolbox:
             data = self.get_watchlist_brief(args.get("trade_date"))
         elif tool_name == "get_market_news":
             data = self.get_market_news(args.get("query"), args.get("limit", 10))
+        elif tool_name == "web_search":
+            data = self.web_search(**_validate_tool_args(tool_name, args))
         elif tool_name in PERSONAL_TOOLS:
             if context is None:
                 raise ValueError("A server-bound conversation is required")

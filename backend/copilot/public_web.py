@@ -1,207 +1,115 @@
-"""Search endpoints are operator-controlled. Every result hop is untrusted."""
+"""Search provider summaries only. Result URLs are citations, never fetch targets."""
 
-import hashlib
-import ipaddress
 import os
-import re
-import socket
 from datetime import datetime
-from time import monotonic
-from urllib.parse import urljoin, urlsplit
+from typing import Any
 from uuid import uuid4
 
 import httpx
-from bs4 import BeautifulSoup
 
-from .deadline import remaining
+from .deadline import deadline_scope, post_json, remaining, timeout_for
 from .market import SHANGHAI
 
-
-def public_ip(value):
-    ip = ipaddress.ip_address(value)
-    ip = getattr(ip, "ipv4_mapped", None) or ip
-    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
+ENDPOINTS = {"tavily": "https://api.tavily.com/search", "bocha": "https://api.bochaai.com/v1/web-search"}
+OFFICIAL = ("cninfo.com.cn", "szse.cn", "sse.com.cn", "csrc.gov.cn", "bse.cn")
 
 
-def resolve(host, timeout):
-    if os.getenv("COPILOT_PUBLIC_DNS") == "google":
+def _published(value):
+    try:
+        ts = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None, "unknown"
+    if not ts.tzinfo:
+        ts = ts.replace(tzinfo=SHANGHAI)
+    return ts.isoformat(), "date_only" if len(value) <= 10 else "timestamp"
+
+
+def _items(rows, provider, now, limit):
+    candidates = []
+    company = os.getenv("COPILOT_COMPANY_DOMAINS", "").lower().split(",")
+    domains = tuple("." + d.strip() for d in (*OFFICIAL, *company) if d.strip())
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title") or row.get("name")
+        parts = (row.get("content"), row.get("summary"), row.get("snippet"))
+        text = next((v for v in parts if isinstance(v, str) and v.strip()), None)
+        url = row.get("url")
+        if not all(isinstance(v, str) and v.strip() for v in (title, text, url)):
+            continue
         try:
-            return [str(ipaddress.ip_address(host))]
-        except ValueError:
-            pass
-        resp = httpx.get(
-            "https://dns.google/resolve", params={"name": host, "type": "A"}, timeout=timeout, trust_env=False
+            link = httpx.URL(url.strip())
+        except httpx.InvalidURL:
+            continue
+        if link.scheme not in ("https", "http") or not link.host or link.userinfo:
+            continue
+        ts, precision = _published(row.get("published_date") or row.get("datePublished"))
+        url = str(link)
+        candidates.append({
+            "document_id": str(uuid4()), "provider": provider, "title": title.strip(),
+            "requested_url": url, "final_url": url, "source_url": url,
+            "source_domain": link.host, "source_name": link.host, "excerpt": text.strip()[:4000],
+            "published_at": ts, "published_precision": precision, "retrieved_at": now,
+            "source_category": "public_web", "content_kind": "web_page",
+        })
+    candidates.sort(key=lambda x: not ("." + x["source_domain"]).endswith(domains))
+    urls, texts, items = set(), set(), []
+    for item in candidates:
+        url = item["source_url"].partition("#")[0]
+        text = "".join(item["excerpt"].split())
+        if url not in urls and text not in texts:
+            urls.add(url)
+            texts.add(text)
+            items.append(item)
+            if len(items) == limit:
+                break
+    return items
+
+
+def search_web(query: str, *, limit: int = 5, provider: str | None = None) -> dict[str, Any]:
+    mode = (provider or os.getenv("COPILOT_SEARCH_PROVIDER", "auto")).strip().lower()
+    if mode not in ("auto", *ENDPOINTS):
+        raise ValueError("invalid_search_provider")
+    result = None
+    providers = ("tavily", "bocha") if mode == "auto" else (mode,)
+    for name in providers:
+        key = os.getenv(f"{name.upper()}_API_KEY", "").strip()
+        if not key:
+            continue
+        url = os.getenv(f"{name.upper()}_API_URL") or ENDPOINTS[name]
+        body = (
+            {"api_key": key, "query": query, "max_results": limit, "search_depth": "basic",
+             "include_raw_content": False, "include_published_date": True}
+            if name == "tavily" else {"query": query, "summary": True, "count": limit}
         )
-        return [x["data"] for x in resp.json().get("Answer", []) if x["type"] == 1]
-    return [i[4][0] for i in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
-
-
-def download(url, *, admin=False, limit=None):
-    limit = limit or int(os.getenv("COPILOT_WEB_MAX_BYTES", "32000000"))
-    stop = monotonic() + float(os.getenv("COPILOT_WEB_TIMEOUT", "20"))
-    with httpx.Client(trust_env=False, follow_redirects=False) as client:
-        for _ in range(int(os.getenv("COPILOT_WEB_REDIRECTS", "4")) + 1):
-            u = httpx.URL(url)
-            if u.scheme not in ("https", "http") or not u.host or u.userinfo or "%" in u.host:
-                raise ValueError("unsafe_url")
-            headers = {"Accept-Encoding": "identity", "User-Agent": "Mozilla/5.0 (compatible; Research/1.0)"}
-            target = u
-            if not admin:
-                addresses = resolve(u.host, remaining(stop - monotonic()))
-                if not addresses or not all(map(public_ip, addresses)):
-                    raise ValueError("unsafe_address")
-                target = u.copy_with(host=addresses[0])
-                headers["Host"] = u.netloc.decode()
-                headers["Connection"] = "close"
-            with client.stream(
-                "GET",
-                target,
-                headers=headers,
-                extensions={"sni_hostname": u.raw_host.decode()},
-                timeout=remaining(stop - monotonic()),
-            ) as r:
-                if r.is_redirect and not admin:
-                    location = r.headers.get("location")
-                    if not location:
-                        raise ValueError("missing_location")
-                    url = urljoin(str(u), location)
-                    continue
-                r.raise_for_status()
-                if r.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
-                    raise ValueError("unsupported_encoding")
-                body = bytearray()
-                for chunk in r.iter_raw():
-                    remaining(stop - monotonic())
-                    if len(body) + len(chunk) > limit:
-                        raise ValueError("too_large")
-                    body.extend(chunk)
-                return bytes(body), str(u)
-    raise ValueError("redirect_limit")
-
-
-def rank(url):
-    host = urlsplit(url).hostname or ""
-    for i, domains in enumerate(
-        [
-            ("cninfo.com.cn", "szse.cn", "sse.com.cn", "csrc.gov.cn", "bse.cn"),
-            tuple(os.getenv("COPILOT_COMPANY_DOMAINS", "").split(",")),
-            ("eastmoney.com", "cls.cn", "cs.com.cn"),
-        ]
-    ):
-        if any(d and (host == d or host.endswith("." + d)) for d in domains):
-            return i
-    return 3
-
-
-def search(symbol, name):
-    import json
-
-    provider = os.getenv("COPILOT_WEB_SEARCH_PROVIDER")
-    q = f"{symbol[:6]} {name} 年报"
-    if provider == "searxng" and os.getenv("COPILOT_SEARXNG_URL"):
-        endpoint = os.environ["COPILOT_SEARXNG_URL"].rstrip("/") + "/search"
-        raw, _ = download(
-            str(httpx.URL(endpoint, params={"q": q, "format": "json"})), admin=True, limit=2000000
-        )
-        urls = [x["url"] for x in json.loads(raw)["results"]]
-    elif provider == "bing":
-        raw, _ = download(
-            str(httpx.URL("https://cn.bing.com/search", params={"q": q})), admin=True, limit=2000000
-        )
-        urls = [a["href"] for a in BeautifulSoup(raw, "lxml").select("li.b_algo h2 a[href]")]
-    else:
+        cap = timeout_for("external")
+        try:
+            with deadline_scope(cap), httpx.Client() as client:
+                data = post_json(client, url, cap=cap, json=body, headers={"Authorization": f"Bearer {key}"})
+            rows = data["results"] if name == "tavily" else data["data"]["webPages"]["value"]
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError, TimeoutError):
+            remaining(cap)  # Never retry past the enclosing turn deadline.
+            rows = []
+        now = datetime.now(SHANGHAI).isoformat()
+        items = _items(rows, name, now, limit)
+        result = {
+            "status": "OK" if items else "NO_EVIDENCE", "provider": name,
+            "query": query, "as_of": now, "items": items,
+        }
+        if items:
+            return result
+    if result is None:
         raise ValueError("public_web_search_unconfigured")
-    if not urls:
-        raise ValueError("snippet_only")
-    return sorted(dict.fromkeys(urls), key=rank)
+    return result
 
 
-def parse_page(raw, host=""):
-    soup = BeautifulSoup(raw, "lxml")
-    title = soup.title.get_text(strip=True) if soup.title else ""
-    for t in soup.select("script,style,nav,footer,noscript"):
-        t.decompose()
-    text = (soup.article or soup.body or soup).get_text(" ", strip=True)
-    if len(text) < 40 or "enable javascript" in text.lower():
-        raise ValueError("dynamic_shell")
-    tag = soup.select_one(
-        'meta[property="article:published_time"],meta[name="publishdate"],time[itemprop="datePublished"][datetime],meta[name="PubDate"]'
-    )
-    value = tag.get("content", tag.get("datetime", "")) if tag else ""
-    if not value and host in ("catl.com", "www.catl.com"):
-        # The issuer's news template keeps the release date beside the article heading.
-        date_node = soup.select_one(".mc_e3s1_hd .mc_e3s1_date")
-        value = date_node.get_text(strip=True) if date_node else ""
-    if not value:
-        m = re.search(
-            r"发布(?:时间|日期)[：:]?\s*(20\d\d[-/年]\d{2}[-/月]\d{2}日?(?:\s+\d\d:\d\d)?)", text[:500]
-        )
-        value = m[1] if m else ""
-    ts = None
-    if value:
-        try:
-            ts = datetime.fromisoformat(value)
-        except ValueError:
-            ts = None
-        if ts and not ts.tzinfo:
-            ts = ts.replace(tzinfo=SHANGHAI)
-    return {
-        "title": title,
-        "excerpt": text[:4000],
-        "published_at": ts,
-        "published_precision": ("timestamp" if ":" in value else "date_only") if ts else "unknown",
-    }
-
-
-def fetch_page(url):
-    raw, final = download(url, limit=4000000)
-    host = urlsplit(final).hostname
-    return dict(
-        parse_page(raw, host),
-        requested_url=url,
-        final_url=final,
-        source_url=final,
-        source_domain=host,
-        source_name=host,
-        fetch_status="parsed",
-        retrieved_at=datetime.now(SHANGHAI),
-        content_sha256=hashlib.sha256(raw).hexdigest(),
-        escalation_signals=[],
-    )
-
-
-def web_items(db, listing, fetch, end):
+def web_items(db, listing, fetch, end, *, query: str | None = None) -> list[dict[str, Any]]:
     from .research_sources import visible
 
-    results = {}
-    errors = []
-    for url in fetch(lambda: search(listing.symbol, listing.name))[
-        : int(os.getenv("COPILOT_WEB_PAGES", "3"))
-    ]:
-        try:
-            page = fetch(lambda url=url: fetch_page(url))
-        except (ValueError, httpx.HTTPError, OSError) as exc:
-            reason = str(exc) if isinstance(exc, ValueError) else "fetch_failed"
-            errors.append(reason)
-            page = {
-                "requested_url": url,
-                "published_precision": "unknown",
-                "fetch_status": "fetch_failed",
-                "escalation_signals": [reason],
-            }
-        if not visible(page.get("published_at"), end, page["published_precision"]) or not page.get("title"):
-            continue
-        if not any(k in page["title"] + page["excerpt"] for k in (listing.name, listing.symbol[:6])):
-            continue
-        page.update(
-            document_id=str(uuid4()),
-            source_category="public_web",
-            content_kind="web_page",
-            paragraph_index=1,
-        )
-        key = re.sub(r"\s", "", page["excerpt"])
-        if key not in results or results[key]["published_at"] > page["published_at"]:
-            results[key] = page
-    if not results:
-        raise ValueError(errors[0] if errors else "snippet_only")
-    return list(results.values())
+    question = f"{listing.name} {query or ''}".strip()
+    pages = fetch(lambda: search_web(question))["items"]
+    return [
+        page for page in pages
+        if visible(page["published_at"], end, page["published_precision"])
+        and any(k in page["title"] + page["excerpt"] for k in (listing.name, listing.symbol[:6]))
+    ]

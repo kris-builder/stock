@@ -171,7 +171,7 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
     if tool == WEB:
         from .public_web import web_items
 
-        pages = web_items(engine.db, listing, fetch, end)
+        pages = web_items(engine.db, listing, fetch, end, query=q)
         terms = [
             v for v in ("海外", "产能", "风险", "利润", "现金流", "营收", "年报", "投产", "竞争") if v in q
         ]
@@ -226,8 +226,11 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         if not Financials._fresh(rows) and getattr(financials, "source", None) is not None:
             try:
                 rows = fetch(lambda: financials._reports(sym))
+            except TimeoutError:
+                raise
             except (MarketError, OSError, RuntimeError, ValueError):
-                return []
+                if not rows:
+                    return []
         items = financial(rows, end)
         from .evidence import period_matches
 

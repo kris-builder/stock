@@ -135,6 +135,13 @@ class MarketNews(ToolArgs):
     limit: int = Field(10, ge=1, le=25)
 
 
+class WebSearch(ToolArgs):
+    """Search public web sources for a free-form question. Never include private user information."""
+
+    query: LongQuery
+    limit: int = Field(5, ge=1, le=20)
+
+
 class CachedOutput(ToolArgs):
     """Read a tool output by exactly one ID, using next_offset_bytes to continue."""
 
@@ -272,6 +279,7 @@ TOOL_REGISTRY = {
     "search_announcements": Tool(Announcements, "正在检索公开公告与相关资讯..."),
     "get_watchlist_brief": Tool(WatchlistBrief, "正在整理盘后自选异动简报..."),
     "get_market_news": Tool(MarketNews, "正在查阅最新权威财经快讯..."),
+    "web_search": Tool(WebSearch, "正在联网检索公开资料..."),
     "read_cached_output": Tool(CachedOutput, "正在读取缓存结果", "history"),
     "search_chat_history": Tool(SearchHistory, "正在搜索对话记录", "history"),
     "read_chat_history": Tool(ReadHistory, "正在读取对话记录", "history"),

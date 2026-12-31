@@ -12,49 +12,80 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from psycopg.types.json import Jsonb
 
+from .deadline import deadline_scope, remaining, timeout_for
 from .market import SHANGHAI
 from .pdf_worker import VERSION, extract
-from .public_web import download
+
+
+def download_pdf(url: str, *, max_bytes: int = 32_000_000) -> tuple[bytes, str]:
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("unverified_attachment") from exc
+    if target.scheme != "https" or target.netloc != b"static.cninfo.com.cn" or target.userinfo:
+        raise ValueError("unverified_attachment")
+    cap = timeout_for("pdf")
+    with (
+        deadline_scope(cap),
+        httpx.Client(follow_redirects=False) as client,
+        client.stream("GET", target, timeout=remaining(cap)) as response,
+    ):
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            remaining(cap)
+            if len(body) + len(chunk) > max_bytes:
+                raise ValueError("too_large")
+            body.extend(chunk)
+        return bytes(body), str(response.url)
+
+
+def download(url: str):
+    """Shared entry point for proactive refresh and on-demand disclosures."""
+    return download_pdf(url)
 
 
 def cninfo(code, start, end, limit):
-    import requests
+    cap = timeout_for("external")
+    with httpx.Client() as client:
+        response = client.get("https://www.cninfo.com.cn/new/data/szse_stock.json", timeout=remaining(cap))
+        response.raise_for_status()
+        stocks = response.json()["stockList"]
+        org = next(s["orgId"] for s in stocks if s["code"] == code)
 
-    stocks = requests.get("https://www.cninfo.com.cn/new/data/szse_stock.json", timeout=6).json()["stockList"]
-    org = next(s["orgId"] for s in stocks if s["code"] == code)
+        def day(s):
+            return f"{s[:4]}-{s[4:6]}-{s[6:]}"
 
-    def day(s):
-        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
-
-    rows = []
-    for i in range(1, (limit + 29) // 30 + 1):
-        r = requests.post(
-            "https://www.cninfo.com.cn/new/hisAnnouncement/query",
-            data={
-                "pageNum": i,
-                "pageSize": 30,
-                "column": "szse",
-                "tabName": "fulltext",
-                "stock": f"{code},{org}",
-                "seDate": day(start) + "~" + day(end),
-                "isHLtitle": "false",
-            },
-            timeout=8,
-        )
-        data = r.json()
-        for a in data.get("announcements") or []:
-            if a["secCode"] != code:
-                continue
-            url = f"https://www.cninfo.com.cn/new/disclosure/detail?stockCode={code}&announcementId={a['announcementId']}&orgId={org}"
-            rows.append(
-                {
-                    "kind": "cninfo_disclosure",
-                    "row": {**a, "公告标题": a["announcementTitle"], "公告链接": url, "简称": a["secName"]},
-                }
+        rows = []
+        for i in range(1, (limit + 29) // 30 + 1):
+            r = client.post(
+                "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+                data={
+                    "pageNum": i,
+                    "pageSize": 30,
+                    "column": "szse",
+                    "tabName": "fulltext",
+                    "stock": f"{code},{org}",
+                    "seDate": day(start) + "~" + day(end),
+                    "isHLtitle": "false",
+                },
+                timeout=remaining(cap),
             )
-        if not data.get("hasMore"):
-            break
-    return rows[:limit]
+            r.raise_for_status()
+            data = r.json()
+            for a in data.get("announcements") or []:
+                if a["secCode"] != code:
+                    continue
+                url = f"https://www.cninfo.com.cn/new/disclosure/detail?stockCode={code}&announcementId={a['announcementId']}&orgId={org}"
+                rows.append(
+                    {
+                        "kind": "cninfo_disclosure",
+                        "row": {**a, "公告标题": a["announcementTitle"], "公告链接": url, "简称": a["secName"]},
+                    }
+                )
+            if not data.get("hasMore"):
+                break
+        return rows[:limit]
 
 
 def record(c, sym, item):
