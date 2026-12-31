@@ -5,12 +5,11 @@ import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
-from redis import Redis
-
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .announcements import Announcements
 from .db import CopilotDatabase
+from .local_runtime import LocalCache
 from .market import SHANGHAI, MarketCache, quote
 from .watchlist import Watchlist, instant
 
@@ -74,19 +73,19 @@ class EodBriefService:
         watchlist: Watchlist,
         market: MarketCache,
         announcements: Announcements,
-        cache_redis: Redis,
+        cache: LocalCache,
     ):
         self.database = database
         self.watchlist = watchlist
         self.market = market
         self.announcements = announcements
-        self.cache_redis = cache_redis
+        self.cache = cache
 
     def invalidate(self) -> None:
         try:
-            keys = list(self.cache_redis.scan_iter("brief:eod:*"))
+            keys = list(self.cache.scan_iter("brief:eod:*"))
             if keys:
-                self.cache_redis.delete(*keys)
+                self.cache.delete(*keys)
         except Exception:
             logger.warning("Failed to invalidate EOD brief cache", exc_info=True)
 
@@ -203,7 +202,7 @@ class EodBriefService:
                  (symbols,datetime.combine(date.fromisoformat(target_date)-timedelta(days=3),time.min,SHANGHAI),
                  datetime.combine(date.fromisoformat(target_date),time(15),SHANGHAI))).fetchone()["key"]
             cache_key = f"brief:eod:v3:{target_date}:{version}:{','.join(symbols)}"
-            cached = self.cache_redis.get(cache_key)
+            cached = self.cache.get(cache_key)
             if cached:
                 snapshot=json.loads(cached)
                 if snapshot.get("trade_date")==target_date and all(c["published_at"]<=target_date for i in snapshot["items"] for c in i["citations"]):
@@ -270,7 +269,7 @@ class EodBriefService:
         }
 
         if target_date is not None:
-            self.cache_redis.set(
+            self.cache.set(
                 cache_key,
                 json.dumps(result, ensure_ascii=False),
                 ex=300,

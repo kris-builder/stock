@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from backend.agent.llm import PROFILES
+from backend.copilot.llm_provider import PROFILES
 from backend.copilot.agent import _DeepSeekChatClient
 from backend.copilot.disclosures import store
 from backend.copilot.market import SHANGHAI
@@ -59,7 +59,7 @@ def metrics(name, usage, calls):
 def acceptance(s, conv):
     # Charge a single explicit consolidation instead of racing the automatic post-turn job.
     s._dreaming_enabled = False
-    s.cache_redis.delete(s.market.cache_key(SYMBOL))
+    s.cache.delete(s.market.cache_key(SYMBOL))
     samples = []
 
     def chat(question):
@@ -263,8 +263,6 @@ def main():
     load_dotenv(Path(__file__).resolve().parents[2] / "stock" / ".env.local")
     os.environ["COPILOT_SYMBOL_NEWS_SYNC_LIMIT"] = "0"
     os.environ["COPILOT_DREAMING_MIN_NEW_TURNS"] = "20"
-    db = int(os.environ["COPILOT_SMOKE_REDIS_DB"])
-    assert db == 13
     schema = "smoke06_" + uuid4().hex
     url = os.environ["DATABASE_URL"]
     with psycopg.connect(url, autocommit=True) as admin:
@@ -272,14 +270,11 @@ def main():
         try:
             s = CopilotService(
                 make_conninfo(url, options=f"-c search_path={schema},public"),
-                f"redis://127.0.0.1:6379/{db}",
-                f"redis://127.0.0.1:6380/{db}",
                 chat_llm=Meter(),
                 announcement_source=AKShareAnnouncementSync(),
             )
             try:
                 s.ready()
-                assert s.cache_redis.ping() and s.lock_redis.ping()
                 s.research.default_policy = ResearchAutonomyPolicy(enabled=True)
                 acceptance(s, schema)
             finally:

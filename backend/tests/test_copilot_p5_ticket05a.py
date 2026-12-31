@@ -25,7 +25,7 @@ from backend.copilot.research_sources import (
     visible,
 )
 
-stack, redis_urls = wave.stack, wave.redis_urls
+stack = wave.stack
 P = "/api/copilot/research"
 
 

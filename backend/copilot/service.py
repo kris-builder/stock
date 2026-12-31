@@ -7,10 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, Thread
 from typing import Any
 
-from redis import Redis
-
-from backend.agent.llm import LLMProvider
-from backend.market.models import MarketError
+from backend.copilot.llm_provider import LLMProvider
+from backend.copilot.models import MarketError
 
 from .agent import SYSTEM_PROMPT, ChatLLMProtocol, CopilotAgent, _DeepSeekChatClient
 from .announcements import Announcements
@@ -24,6 +22,7 @@ from .embeddings import Embeddings, OpenAIEmbeddings
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
 from .goals import Goals
+from .local_runtime import LocalCache, LocalLockManager
 from .market import MarketCache
 from .market_intel import (
     AKShareAnnouncementSync,
@@ -45,17 +44,14 @@ from .watchlist import Watchlist
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
-DEFAULT_REDIS_LOCK_URL = "redis://127.0.0.1:6380/0"
-
 
 class CopilotService:
     def __init__(
         self,
         database_url: str,
-        redis_url: str = DEFAULT_REDIS_URL,
-        redis_lock_url: str = DEFAULT_REDIS_LOCK_URL,
         *,
+        cache: LocalCache | None = None,
+        locks: LocalLockManager | None = None,
         catalog_source: CatalogSource | None = None, bar_sources: tuple[BarSource, ...] | None = None,
         financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
         reranker: Reranker | None = None,
@@ -68,45 +64,41 @@ class CopilotService:
         news_source: MarketNewsSource | None = None,
     ):
         self.database = CopilotDatabase(database_url)
-        self.cache_redis = Redis.from_url(
-            redis_url, decode_responses=True, socket_connect_timeout=5, socket_timeout=5,
-        )
-        self.lock_redis = Redis.from_url(
-            redis_lock_url, decode_responses=True, socket_connect_timeout=5, socket_timeout=5,
-        )
-        self.catalog = SymbolCatalog(self.database, self.cache_redis, self.lock_redis, catalog_source or AKShareCatalog())
+        self.cache = cache if cache is not None else LocalCache()
+        self.locks = locks if locks is not None else LocalLockManager()
+        self.catalog = SymbolCatalog(self.database, self.cache, self.locks, catalog_source or AKShareCatalog())
         self.market = MarketCache(
-            self.database, self.cache_redis, self.lock_redis,
+            self.database, self.cache, self.locks,
             bar_sources if bar_sources is not None else (BaostockBars(), AKShareBars()),
         )
         self.watchlist = Watchlist(self.database, self.catalog, self.market)
         self.financials = Financials(
-            self.database, self.catalog, self.cache_redis, self.lock_redis,
+            self.database, self.catalog, self.cache, self.locks,
             financial_source if financial_source is not None else AKShareFinancials(),
         )
         self.etf_profile = EtfProfileCache(
-            self.catalog, self.cache_redis, self.lock_redis, etf_source,
+            self.catalog, self.cache, self.locks, etf_source,
         )
         self.market_news = MarketNewsCache(
-            self.cache_redis, self.lock_redis, news_source,
+            self.cache, self.locks, news_source,
         )
         self.announcements = Announcements(
             self.database,
             embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
             reranker if reranker is not None else OpenAICompatibleReranker.from_env(),
             sync_source=announcement_source,
-            cache_redis=self.cache_redis,
-            lock_redis=self.lock_redis,
+            cache=self.cache,
+            locks=self.locks,
             catalog=self.catalog,
         )
         self.breakdown = FinancialBreakdown(self.financials, self.announcements, breakdown_llm)
         self.brief = EodBriefService(
-            self.database, self.watchlist, self.market, self.announcements, self.cache_redis,
+            self.database, self.watchlist, self.market, self.announcements, self.cache,
         )
         self.toolbox = CopilotToolbox(self)
         self._dreaming_client = _DeepSeekChatClient()
         self.memory_store = MemoryStore(
-            self.database, self.cache_redis, self.lock_redis, dreaming_llm or self._dream_with_deepseek,
+            self.database, self.cache, self.locks, dreaming_llm or self._dream_with_deepseek,
         )
         self._dreaming_enabled = dreaming_llm is not None or self._dreaming_client.is_configured
         self._dreaming_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="copilot-dreaming")
@@ -141,8 +133,6 @@ class CopilotService:
             return None
         return cls(
             database_url,
-            os.getenv("REDIS_URL") or DEFAULT_REDIS_URL,
-            os.getenv("REDIS_LOCK_URL") or DEFAULT_REDIS_LOCK_URL,
             etf_source=AKShareEtfProfile(),
             announcement_source=AKShareAnnouncementSync(),
             news_source=AKShareMarketNews(),
@@ -210,8 +200,8 @@ class CopilotService:
         self.proactive.pool.shutdown(wait=True, cancel_futures=True)
         self.research.pool.shutdown(wait=False,cancel_futures=True)
         self.database.close()
-        self.cache_redis.close()
-        self.lock_redis.close()
+        self.cache.close()
+        self.locks.close()
 
 
 def main():

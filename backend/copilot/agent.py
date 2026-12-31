@@ -21,7 +21,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from . import research_tools
 from .artifacts import preview_output

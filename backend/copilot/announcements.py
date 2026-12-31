@@ -7,15 +7,14 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.types.json import Jsonb
-from redis import Redis
-from redis.exceptions import LockNotOwnedError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .announcement_chunks import chunk_markdown, split_parent_child
 from .catalog import SymbolCatalog
 from .db import CopilotDatabase
 from .embeddings import Embeddings, embed_literals
+from .local_runtime import LocalCache, LocalLockManager, LocalLockNotOwnedError
 from .market_intel import AnnouncementSyncSource, resolve_asset_type
 from .reranker import Reranker, rerank_safely
 from .watchlist import instant
@@ -97,16 +96,16 @@ class Announcements:
         reranker: Reranker | None = None,
         *,
         sync_source: AnnouncementSyncSource | None = None,
-        cache_redis: Redis | None = None,
-        lock_redis: Redis | None = None,
+        cache: LocalCache | None = None,
+        locks: LocalLockManager | None = None,
         catalog: SymbolCatalog | None = None,
     ):
         self.database = database
         self.embeddings = embeddings
         self.reranker = reranker
         self.sync_source = sync_source
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.catalog = catalog
 
     def _sync_if_stale(
@@ -116,19 +115,19 @@ class Announcements:
         since: datetime | None = None,
         until: datetime | None = None,
     ) -> None:
-        if self.sync_source is None or self.cache_redis is None or self.lock_redis is None:
+        if self.sync_source is None or self.cache is None or self.locks is None:
             return
         start_str = since.date().isoformat() if since is not None else None
         end_str = (until - timedelta(seconds=1)).date().isoformat() if until is not None else None
         scope = f"{start_str or ''}:{end_str or ''}" if (start_str or end_str) else "latest"
         sync_key = f"ann:sync:{symbol}:{scope}"
-        if self.cache_redis.exists(sync_key):
+        if self.cache.exists(sync_key):
             return
-        lock = self.lock_redis.lock(f"lock:sync:ann:{symbol}:{scope}", timeout=40, blocking_timeout=20)
+        lock = self.locks.lock(f"lock:sync:ann:{symbol}:{scope}", timeout=40, blocking_timeout=20)
         if not lock.acquire():
             return
         try:
-            if self.cache_redis.exists(sync_key):
+            if self.cache.exists(sync_key):
                 return
             asset_type = resolve_asset_type(self.catalog, symbol)
             raw_limit = os.getenv("COPILOT_ANNOUNCEMENT_SYNC_LIMIT", str(DEFAULT_ANNOUNCEMENT_SYNC_LIMIT))
@@ -148,15 +147,15 @@ class Announcements:
             except Exception as exc:
                 logger.debug("Provider failed",exc_info=True)
                 logger.warning("Announcement auto-sync failed for %s (%s)", symbol, type(exc).__name__)
-                self.cache_redis.set(sync_key, "retry", ex=120)
+                self.cache.set(sync_key, "retry", ex=120)
                 return
             if items:
                 self.ingest_batch(symbol, items)
-            self.cache_redis.set(sync_key, "1", ex=ttl if items else 300)
+            self.cache.set(sync_key, "1", ex=ttl if items else 300)
         finally:
             try:
                 lock.release()
-            except LockNotOwnedError:
+            except LocalLockNotOwnedError:
                 pass
 
     def ingest_batch(self, symbol: str, items: list) -> int:

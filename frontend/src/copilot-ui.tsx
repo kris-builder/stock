@@ -17,7 +17,7 @@ export function MarketTime({ value }: { value: string }) {
 }
 
 const sources: Record<string, string> = {
-  redis_cache: '行情走势',
+  local_cache: '行情走势',
   postgresql_cache: '历史行情',
   postgres_cache: '历史行情',
   catalog_cache: '证券目录',

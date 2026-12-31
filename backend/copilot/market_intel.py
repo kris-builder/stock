@@ -11,10 +11,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
-from redis import Redis
-from redis.exceptions import LockNotOwnedError
-
 from .catalog import SymbolCatalog, infer_asset_type
+from .local_runtime import LocalCache, LocalLockManager, LocalLockNotOwnedError
 from .market import SHANGHAI
 from .sources import akshare_request
 
@@ -214,13 +212,13 @@ class EtfProfileCache:
     def __init__(
         self,
         catalog: SymbolCatalog,
-        cache_redis: Redis,
-        lock_redis: Redis,
+        cache: LocalCache,
+        locks: LocalLockManager,
         source: EtfProfileSource | None,
     ):
         self.catalog = catalog
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.source = source
 
     def read(self, symbol: str, *, year: int | None = None) -> dict[str, Any]:
@@ -242,14 +240,14 @@ class EtfProfileCache:
 
         scope = str(year) if year is not None else "latest"
         cache_key = f"etf:profile:{symbol}:{scope}"
-        cached = self.cache_redis.get(cache_key)
+        cached = self.cache.get(cache_key)
         if cached:
             data = json.loads(cached)
             data.setdefault("name", name)
             return data
 
         retry_key = f"etf:retry:{symbol}:{scope}"
-        if self.cache_redis.exists(retry_key):
+        if self.cache.exists(retry_key):
             return {
                 "status": "NO_EVIDENCE",
                 "symbol": symbol,
@@ -263,7 +261,7 @@ class EtfProfileCache:
                 "dividends": [],
             }
 
-        lock = self.lock_redis.lock(f"lock:sync:etf:{symbol}:{scope}", timeout=35, blocking_timeout=25)
+        lock = self.locks.lock(f"lock:sync:etf:{symbol}:{scope}", timeout=35, blocking_timeout=25)
         if not lock.acquire():
             return {
                 "status": "NO_EVIDENCE",
@@ -278,7 +276,7 @@ class EtfProfileCache:
                 "dividends": [],
             }
         try:
-            cached = self.cache_redis.get(cache_key)
+            cached = self.cache.get(cache_key)
             if cached:
                 data = json.loads(cached)
                 data.setdefault("name", name)
@@ -291,7 +289,7 @@ class EtfProfileCache:
             except Exception as exc:
                 logger.debug("Provider failed",exc_info=True)
                 logger.warning("ETF profile sync failed for %s (%s)", symbol, type(exc).__name__)
-                self.cache_redis.set(retry_key, "1", ex=DEFAULT_RETRY_COOLDOWN_SECONDS)
+                self.cache.set(retry_key, "1", ex=DEFAULT_RETRY_COOLDOWN_SECONDS)
                 return {
                     "status": "NO_EVIDENCE",
                     "symbol": symbol,
@@ -307,14 +305,14 @@ class EtfProfileCache:
             profile["name"] = name
             ttl = _env_int("COPILOT_ETF_PROFILE_TTL_SECONDS", DEFAULT_ETF_PROFILE_TTL_SECONDS)
             if profile.get("status") == "OK":
-                self.cache_redis.set(cache_key, json.dumps(profile, ensure_ascii=False), ex=ttl)
+                self.cache.set(cache_key, json.dumps(profile, ensure_ascii=False), ex=ttl)
             else:
-                self.cache_redis.set(retry_key, "1", ex=DEFAULT_RETRY_COOLDOWN_SECONDS)
+                self.cache.set(retry_key, "1", ex=DEFAULT_RETRY_COOLDOWN_SECONDS)
             return profile
         finally:
             try:
                 lock.release()
-            except LockNotOwnedError:
+            except LocalLockNotOwnedError:
                 pass
 
 
@@ -456,11 +454,11 @@ class AKShareMarketNews:
 
 
 class MarketNewsCache:
-    """Short-TTL Redis cache for authoritative 7x24 market wires and keyword financial news search."""
+    """Short-TTL local cache for authoritative 7x24 market wires and keyword financial news search."""
 
-    def __init__(self, cache_redis: Redis, lock_redis: Redis, source: MarketNewsSource | None):
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+    def __init__(self, cache: LocalCache, locks: LocalLockManager, source: MarketNewsSource | None):
+        self.cache = cache
+        self.locks = locks
         self.source = source
 
     def _read_cached(
@@ -473,35 +471,35 @@ class MarketNewsCache:
         default_ttl: int,
         fetch_fn: Any,
     ) -> dict[str, Any] | None:
-        raw = self.cache_redis.get(cache_key)
+        raw = self.cache.get(cache_key)
         data: dict[str, Any] | None = json.loads(raw) if raw else None
-        if data is not None or self.cache_redis.exists(retry_key):
+        if data is not None or self.cache.exists(retry_key):
             return data
 
-        lock = self.lock_redis.lock(lock_key, timeout=20, blocking_timeout=12)
+        lock = self.locks.lock(lock_key, timeout=20, blocking_timeout=12)
         if not lock.acquire():
             return None
         try:
-            raw = self.cache_redis.get(cache_key)
+            raw = self.cache.get(cache_key)
             if raw:
                 return json.loads(raw)
             try:
                 data = fetch_fn()
                 ttl = _env_int(ttl_env, default_ttl)
                 if data and data.get("status") == "OK":
-                    self.cache_redis.set(cache_key, json.dumps(data, ensure_ascii=False), ex=ttl)
+                    self.cache.set(cache_key, json.dumps(data, ensure_ascii=False), ex=ttl)
                 else:
-                    self.cache_redis.set(retry_key, "1", ex=60)
+                    self.cache.set(retry_key, "1", ex=60)
                 return data
             except Exception as exc:
                 logger.debug("Provider failed",exc_info=True)
                 logger.warning("Market news sync failed for %s (%s)", cache_key, type(exc).__name__)
-                self.cache_redis.set(retry_key, "1", ex=60)
+                self.cache.set(retry_key, "1", ex=60)
                 return None
         finally:
             try:
                 lock.release()
-            except LockNotOwnedError:
+            except LocalLockNotOwnedError:
                 pass
 
     def _read_global_wire(self) -> dict[str, Any] | None:

@@ -5,12 +5,10 @@ from datetime import UTC, datetime, timedelta
 from functools import cache
 from importlib.resources import files
 
-from redis import Redis
-from redis.exceptions import LockError
-
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .db import CopilotDatabase
+from .local_runtime import LocalCache, LocalLockManager, LocalLockNotOwnedError, LocalLockTimeoutError
 from .sources import AssetType, CatalogSource, Listing
 
 logger = logging.getLogger(__name__)
@@ -70,10 +68,10 @@ def pinyin_initials(name: str) -> str:
 
 
 class SymbolCatalog:
-    def __init__(self, database: CopilotDatabase, cache_redis: Redis, lock_redis: Redis, source: CatalogSource):
+    def __init__(self, database: CopilotDatabase, cache: LocalCache, locks: LocalLockManager, source: CatalogSource):
         self.database = database
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.source = source
 
     def seed(self):
@@ -112,7 +110,7 @@ class SymbolCatalog:
 
     def warm(self):
         try:
-            if not self.cache_redis.exists("catalog:refresh_ok", "catalog:refresh_failed"):
+            if not self.cache.exists("catalog:refresh_ok", "catalog:refresh_failed"):
                 self.refresh(blocking=False)
         except MarketError:
             return
@@ -121,7 +119,7 @@ class SymbolCatalog:
 
     def refresh(self, *, force: bool = False, blocking: bool = True) -> int:
         try:
-            with self.lock_redis.lock("lock:sync:catalog", timeout=75, blocking=blocking, blocking_timeout=60):
+            with self.locks.lock("lock:sync:catalog", timeout=75, blocking=blocking, blocking_timeout=60):
                 if not force:
                     with self.database.connect() as conn:
                         row = conn.execute("""
@@ -129,23 +127,23 @@ class SymbolCatalog:
                         """).fetchone()
                     refreshed_at = row["refreshed_at"]
                     if refreshed_at and refreshed_at > datetime.now(UTC) - timedelta(days=1):
-                        self.cache_redis.set("catalog:refresh_ok", "1", ex=300)
+                        self.cache.set("catalog:refresh_ok", "1", ex=300)
                         return 0
-                    if self.cache_redis.exists("catalog:refresh_failed"):
+                    if self.cache.exists("catalog:refresh_failed"):
                         return 0
                 try:
                     listings = self.source.listings()
                     if not listings:
                         raise ValueError("Empty catalogue")
                 except Exception as exc:
-                    self.cache_redis.set("catalog:refresh_failed", "1", ex=60)
+                    self.cache.set("catalog:refresh_failed", "1", ex=60)
                     logger.warning("Could not refresh security catalogue (%s)", exc)
                     raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Security directory refresh failed") from exc
                 count = self._write(listings, seed=False)
-                self.cache_redis.set("catalog:refresh_ok", "1", ex=86400)
-                self.cache_redis.delete("catalog:refresh_failed")
+                self.cache.set("catalog:refresh_ok", "1", ex=86400)
+                self.cache.delete("catalog:refresh_failed")
                 return count
-        except LockError as exc:
+        except (LocalLockTimeoutError, LocalLockNotOwnedError) as exc:
             raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Security directory is refreshing") from exc
 
     def search(self, query: str, limit: int):

@@ -8,9 +8,8 @@ from fastapi.encoders import jsonable_encoder
 from httpx import HTTPError
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
-from redis.exceptions import RedisError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .evidence import UNSAFE, session_window
 from .goals import digest
@@ -147,7 +146,6 @@ def expand(engine, t, state, phase):
                 raise
             except (
                 HTTPError,
-                RedisError,
                 MarketError,
                 SourceFailure,
                 TimeoutError,

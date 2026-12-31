@@ -10,7 +10,7 @@ from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .chat_store import env_int, estimate_tokens
 

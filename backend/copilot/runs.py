@@ -3,14 +3,12 @@ import threading
 from datetime import timedelta
 from uuid import uuid4
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .chat_store import ChatEntry, env_int
 from .goals import digest, missing, uid
 
 log = logging.getLogger(__name__)
-RELEASE = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0"
-RENEW = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('expire',KEYS[1],ARGV[2]) end return 0"
 
 
 def conversation_for(owner, name):
@@ -73,16 +71,13 @@ class RunRegistry:
         self.service = service
         self.store = service.chat_store
         self.db = service.database
-        self.redis = service.lock_redis
+        self.locks = service.locks
         self.worker = str(uuid4())
         self.local = {}
         self.stop = threading.Event()
 
     def release(self, conv, worker, run):
-        try:
-            self.redis.eval(RELEASE, 1, "lock:chat:" + conv, f"{worker}:{run}")
-        except Exception:
-            log.exception("Redis release failed")
+        self.locks.release_token("lock:chat:" + conv, f"{worker}:{run}")
 
     def begin_turn_with_lease(self, owner, conv, message, symbol, request):
         run = str(self.store.allocate_entry_id())
@@ -91,7 +86,7 @@ class RunRegistry:
                 self.duplicate(c, conv, request)
         self.recover(conv)
         seconds = env_int("COPILOT_CHAT_LEASE_SECONDS", 30)
-        acquired = self.redis.set("lock:chat:" + conv, f"{self.worker}:{run}", nx=True, ex=seconds)
+        acquired = self.locks.set("lock:chat:" + conv, f"{self.worker}:{run}", nx=True, ex=seconds)
         try:
             with self.db.connect() as c:
                 from .goals import lock
@@ -160,8 +155,8 @@ class RunRegistry:
                     control.done.set()
                     self.local.pop(turn.turn_id, None)
                     return
-                self.redis.eval(
-                    RENEW, 1, "lock:chat:" + turn.conversation_id, f"{self.worker}:{turn.turn_id}", seconds
+                self.locks.renew(
+                    "lock:chat:" + turn.conversation_id, f"{self.worker}:{turn.turn_id}", seconds
                 )
             except Exception:
                 log.exception("Chat heartbeat failed")

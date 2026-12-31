@@ -2,15 +2,13 @@ import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
-from redis import Redis
-from redis.exceptions import LockNotOwnedError
-
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase
 from .deadline import remaining
 from .financial_source import REPORT_TYPES, FinancialSource
+from .local_runtime import LocalCache, LocalLockManager, LocalLockNotOwnedError
 from .market import SHANGHAI, quote
 from .sources import SourceFailure
 
@@ -91,13 +89,13 @@ def compute_metric(row: dict, history: dict[date, dict]) -> dict:
 
 class Financials:
     def __init__(
-        self, database: CopilotDatabase, catalog: SymbolCatalog, cache_redis: Redis, lock_redis: Redis,
+        self, database: CopilotDatabase, catalog: SymbolCatalog, cache: LocalCache, locks: LocalLockManager,
         source: FinancialSource,
     ):
         self.database = database
         self.catalog = catalog
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.source = source
 
     def read(self, symbol: str, periods: int, *, verify=False):
@@ -144,10 +142,10 @@ class Financials:
             return rows
 
         key = f"financials:empty:{symbol}"
-        if self.cache_redis.exists(key):
+        if self.cache.exists(key):
             return rows
         lock_key = f"lock:sync:financials:{symbol}"
-        lock = self.lock_redis.lock(lock_key, timeout=45, blocking_timeout=remaining(35))
+        lock = self.locks.lock(lock_key, timeout=45, blocking_timeout=remaining(35))
         if not lock.acquire():
             if rows:
                 return rows
@@ -157,7 +155,7 @@ class Financials:
                 conn.execute("select set_config('statement_timeout',%s,false)",(str(max(1,int(remaining(35)*1000))),))
                 conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (lock_key,))
                 rows = self._stored(conn, symbol)
-                if self._fresh(rows) or self.cache_redis.exists(key):
+                if self._fresh(rows) or self.cache.exists(key):
                     return rows
                 try:
                     reports = self.source.reports(symbol)
@@ -168,7 +166,7 @@ class Financials:
                         raise MarketError(429, "UPSTREAM_RATE_LIMITED", "Financial data provider is rate limited") from exc
                     raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Financial data provider is unavailable") from exc
                 if not reports:
-                    self.cache_redis.set(key, "1", ex=300)
+                    self.cache.set(key, "1", ex=300)
                     return rows
 
                 with conn.transaction(), conn.cursor() as cursor:
@@ -182,7 +180,7 @@ class Financials:
         finally:
             try:
                 lock.release()
-            except LockNotOwnedError:
+            except LocalLockNotOwnedError:
                 logger.warning("Financial report sync lock expired for %s", symbol)
 
     @staticmethod

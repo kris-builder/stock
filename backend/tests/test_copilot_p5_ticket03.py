@@ -1,6 +1,6 @@
 import pytest
 
-from test_copilot_p4_wave1 import redis_urls, stack
+from test_copilot_p4_wave1 import stack
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -120,7 +120,7 @@ def test_explicit_preference_and_mixed_batch_order(stack, monkeypatch):
 
 def test_agent_receipt_sensitive_and_version_conflicts(stack):
     from backend.copilot.mcp_server import ToolExecutionContext
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, service, _, _ = stack
     service.ready()
@@ -290,7 +290,8 @@ def test_dreaming_open_turn_cooldown_and_stale_worker(stack, monkeypatch):
                 assert inside.wait(10)
                 assert memory.dreaming(conversation, force=True)["status"] == "busy"
                 # Simulate lease expiration while the old worker waits for an LLM response.
-                service.lock_redis.delete(f"lock:dreaming:{conversation}")
+                assert service.locks.exists(f"lock:dreaming:{conversation}")
+                service.locks.flushdb()
                 memory.dreaming_llm = lambda data: {"summary": "new", "memories": []}
                 assert memory.dreaming(conversation, force=True)["status"] == "ok"
             finally:
@@ -302,7 +303,7 @@ def test_dreaming_open_turn_cooldown_and_stale_worker(stack, monkeypatch):
         with service.database.connect() as conn:
             assert not conn.execute("SELECT 1 FROM memory_document").fetchone()
     finally:
-        service.cache_redis.delete(cooldown)
+        service.cache.delete(cooldown)
 
 def test_snapshot_core_budget_and_same_epoch_http_edit(stack, monkeypatch):
     client, service, _, _ = stack

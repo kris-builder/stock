@@ -4,7 +4,7 @@ from pathlib import Path
 import test_copilot_p4_wave1 as wave
 from test_copilot_p5_ticket05a import P, plan, start
 
-stack, redis_urls = wave.stack, wave.redis_urls
+stack = wave.stack
 BASE = "/api/copilot"
 
 

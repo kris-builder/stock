@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase
@@ -64,7 +64,7 @@ class Watchlist:
     def list(self) -> dict:
         with self.database.connect() as conn:
             rows = conn.execute(ITEMS_WITH_QUOTES + " ORDER BY w.created_at, w.symbol").fetchall()
-        with self.market.lock_redis.pipeline(transaction=False) as pipe:
+        with self.market.locks.pipeline(transaction=False) as pipe:
             for row in rows:
                 pipe.exists(self.market.lock_key(row["symbol"]))
             syncing = pipe.execute()

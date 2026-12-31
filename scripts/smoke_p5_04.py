@@ -1,4 +1,4 @@
-"""Run from repo root with python -m scripts.smoke_p5_04. Isolated schema, Redis DB 14."""
+"""Run from repo root with python -m scripts.smoke_p5_04. Isolated schema and local runtime."""
 
 import os
 import subprocess
@@ -18,8 +18,6 @@ url = os.environ["DATABASE_URL"]
 def service(schema):
     return CopilotService(
         make_conninfo(url, options=f"-c search_path={schema},public"),
-        "redis://127.0.0.1:6379/14",
-        "redis://127.0.0.1:6380/14",
     )
 
 
@@ -60,8 +58,8 @@ def smoke():
                     )
                 bars = c.execute("SELECT count(*) n,max(trade_date) AS day FROM market_bar_cache").fetchone()
                 assert bars["n"]
-            key = "brief:eod:v2:" + bars["day"].isoformat()
-            assert not app.cache_redis.exists(key), "Use an empty test cache"
+            pattern = f"brief:eod:v3:{bars['day'].isoformat()}:*"
+            assert not list(app.cache.scan_iter(pattern)), "Use an empty test cache"
             started = time.perf_counter()
             t = app.tasks.dispatch("default", "eod_brief", {"trade_date": None})
             app.start_workers()
@@ -87,7 +85,7 @@ def smoke():
                 round(elapsed * 1000, 1),
                 flush=True,
             )
-            app.cache_redis.delete(key)
+            app.cache.delete(*app.cache.scan_iter(pattern))
             app.close()
             subprocess.run([sys.executable, "-m", "scripts.smoke_p5_04", schema, str(t["id"])], check=True)
         finally:

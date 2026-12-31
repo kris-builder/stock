@@ -1,4 +1,4 @@
-"""Real PDF, public web, PostgreSQL, Redis and HTTP SSE. Controlled model fault."""
+"""Real PDF, public web, PostgreSQL and HTTP SSE. Controlled model fault."""
 
 import hashlib
 import json
@@ -33,19 +33,14 @@ class Model:
 
 
 def main():
-    db = int(os.getenv("COPILOT_SMOKE_REDIS_DB", "13"))
-    assert 1 <= db <= 15
     url = os.environ["DATABASE_URL"]
     schema = "smoke05b_" + uuid4().hex
     with psycopg.connect(url) as c:
         c.execute(sql.SQL("create schema {}").format(sql.Identifier(schema)))
     s = CopilotService(
         make_conninfo(url, options=f"-c search_path={schema},public"),
-        f"redis://127.0.0.1:6379/{db}",
-        f"redis://127.0.0.1:6380/{db}",
         catalog_source=Catalog(),
     )
-    assert s.cache_redis.ping() and s.lock_redis.ping()
     print(schema, s.database.migrate(), flush=True)
     with TemporaryDirectory(dir="logs") as tmp, TestClient(create_app(Path(tmp), copilot=s)) as c:
         s.catalog.refresh(force=True)

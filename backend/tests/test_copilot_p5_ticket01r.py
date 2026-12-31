@@ -7,7 +7,7 @@ import uuid
 import httpx
 import pytest
 
-from test_copilot_p4_wave1 import stack, redis_urls
+from test_copilot_p4_wave1 import stack
 from test_copilot_p4_wave3 import _parse_sse
 
 

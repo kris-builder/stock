@@ -77,7 +77,7 @@ class StubBarSource:
 def database_url():
     url = os.getenv("DATABASE_URL")
     if not url:
-        pytest.skip("Wave 3 integration needs DATABASE_URL and two local Redis instances")
+        pytest.skip("Wave 3 integration needs DATABASE_URL")
     schema = "copilot_wave3_" + uuid4().hex
     with psycopg.connect(url, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
@@ -96,12 +96,8 @@ def _make_service(
     announcement_source=None,
     news_source=None,
 ):
-    redis_url = os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/13"
-    lock_url = os.getenv("REDIS_LOCK_URL") or "redis://127.0.0.1:6380/13"
-    service = CopilotService(
+    return CopilotService(
         database_url,
-        redis_url,
-        lock_url,
         bar_sources=(StubBarSource(),),
         financial_source=StubFinancialSource(),
         chat_llm=chat_llm,
@@ -110,10 +106,6 @@ def _make_service(
         announcement_source=announcement_source,
         news_source=news_source,
     )
-    assert service.cache_redis.ping() and service.lock_redis.ping()
-    service.cache_redis.flushdb()
-    service.lock_redis.flushdb()
-    return service
 
 
 @pytest.fixture
@@ -127,8 +119,6 @@ def stack(tmp_path, database_url, monkeypatch):
         with TestClient(create_app(tmp_path, copilot=service)) as client:
             yield client, service
     finally:
-        service.cache_redis.flushdb()
-        service.lock_redis.flushdb()
         service.close()
 
 
@@ -245,7 +235,7 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
 
     mkt_json = json.loads(_extract_text(mkt_res))
     assert mkt_json["symbol"] == "600519.SH"
-    assert mkt_json["source"] in ("redis_cache", "postgres_cache")
+    assert mkt_json["source"] in ("local_cache", "postgres_cache")
     assert mkt_json["as_of"] == "2026-12-12"
 
     fin_json = json.loads(_extract_text(fin_res))
@@ -336,8 +326,6 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
             done = [data for ev, data in events if ev == "done"][0]
             assert done["compliance_triggered"] is False
     finally:
-        service.cache_redis.flushdb()
-        service.lock_redis.flushdb()
         service.close()
 
 
@@ -376,8 +364,6 @@ def test_sse_withholds_unsupported_financial_chunks(tmp_path, database_url, monk
             assert len(dones) == 1
             assert dones[0]["compliance_triggered"] is False
     finally:
-        service.cache_redis.flushdb()
-        service.lock_redis.flushdb()
         service.close()
 
 
@@ -506,11 +492,11 @@ def test_eod_brief_empty_anomaly_attribution_and_cache_invalidation(stack):
     assert moutai["attribution"] == "暂未查到直接公开公告催化"
     assert moutai["citations"] == []
 
-    # Verify Redis cache populated & invalidated on watchlist mutation
-    assert next(service.cache_redis.scan_iter("brief:eod:v3:2026-12-12:*"),None) is not None
+    # Verify local cache populated & invalidated on watchlist mutation
+    assert next(service.cache.scan_iter("brief:eod:v3:2026-12-12:*"),None) is not None
     del_resp = client.delete(PREFIX + "/watchlist/510300.SH")
     assert del_resp.status_code == 200
-    assert next(service.cache_redis.scan_iter("brief:eod:v3:2026-12-12:*"),None) is None
+    assert next(service.cache.scan_iter("brief:eod:v3:2026-12-12:*"),None) is None
 
 
 def test_e2e_sse_chat_stream_order_citations_and_no_evidence(stack):
@@ -608,8 +594,6 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
             assert loop_llm.calls == 4  # 3 tool attempts + 1 tool-free graceful wrap-up
             assert "暂未查到" in tokens and "完成总结" not in tokens
     finally:
-        svc_loop.cache_redis.flushdb()
-        svc_loop.lock_redis.flushdb()
         svc_loop.close()
 
     # 2. LangGraph RetryPolicy retries transient ConnectError AND HTTP 429, but fails fast on HTTP 401
@@ -636,8 +620,6 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
             assert flaky_llm.attempts == 2
             assert "429限流后已自动重试" in tokens
     finally:
-        svc_retry.cache_redis.flushdb()
-        svc_retry.lock_redis.flushdb()
         svc_retry.close()
 
     class Auth401LLM:
@@ -658,8 +640,6 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
             assert resp.status_code == 200
             assert auth_llm.attempts == 1  # Non-retryable 401 fails fast without burning retries
     finally:
-        svc_auth.cache_redis.flushdb()
-        svc_auth.lock_redis.flushdb()
         svc_auth.close()
 
 
@@ -716,8 +696,6 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
         assert token_seen_before_finish is True
     finally:
         chunk2_gate.set()
-        svc_stream.cache_redis.flushdb()
-        svc_stream.lock_redis.flushdb()
         svc_stream.close()
 
     # 3. Graceful wrap-up when hitting COPILOT_MAX_STEPS=2: model gets a final tools=[] pass
@@ -756,8 +734,6 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
             assert "暂未查到" in tokens and "优雅总结" not in tokens
     finally:
-        svc_wrap.cache_redis.flushdb()
-        svc_wrap.lock_redis.flushdb()
         svc_wrap.close()
 
     # 4. _DeepSeekChatClient.chat_stream uses official openai.OpenAI SDK + omits empty tools=[]
@@ -879,7 +855,7 @@ def test_etf_penetration_auto_announcement_sync_and_market_news_tool(database_ur
     svc.announcements.embeddings = BatchCountingEmbeddings()
     svc.ready()
     try:
-        # 1. ETF penetration via get_financial_metrics + Redis cache hit on 2nd call
+        # 1. ETF penetration via get_financial_metrics + local cache hit on 2nd call
         etf_res = svc.toolbox.execute("get_financial_metrics", {"symbol": "512890.SH", "periods": 4})
         assert etf_res.data["status"] == "OK" and etf_res.data["asset_type"] == "etf"
         assert etf_res.data["industry_allocation"][0]["industry"] == "金融业"
@@ -904,7 +880,7 @@ def test_etf_penetration_auto_announcement_sync_and_market_news_tool(database_ur
         assert "2019年年报" in hist_res.data["items"][0]["title"]
         assert ann_calls[-1] == ("512890.SH", "etf", "2019-01-01", "2020-12-31")
 
-        # 4. Cailianpress 7x24 wire tool + Redis cache hit on 2nd call
+        # 4. Cailianpress 7x24 wire tool + local cache hit on 2nd call
         news_res = svc.toolbox.execute("get_market_news", {"query": "红利", "limit": 5})
         assert news_res.data["status"] == "OK"
         assert news_res.data["source"] == "cailianpress_wire"
@@ -912,8 +888,6 @@ def test_etf_penetration_auto_announcement_sync_and_market_news_tool(database_ur
         svc.toolbox.execute("get_market_news", {"query": "红利", "limit": 5})
         assert len(news_calls) == 1
     finally:
-        svc.cache_redis.flushdb()
-        svc.lock_redis.flushdb()
         svc.close()
 
 
@@ -1062,6 +1036,4 @@ def test_real_data_fixes_etf_year_news_order_keyword_search_and_ann_quota(databa
         assert miss_res.data["matched_count"] == 0
         assert miss_res.data["items"] == []
     finally:
-        svc.cache_redis.flushdb()
-        svc.lock_redis.flushdb()
         svc.close()

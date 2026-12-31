@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -24,14 +23,8 @@ def main():
     with psycopg.connect(url) as db:
         db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
     os.environ["DATABASE_URL"] = make_conninfo(url, options=f"-c search_path={schema},public")
-    db_index = int(os.getenv("COPILOT_SMOKE_REDIS_DB", "14"))
-    if not 1 <= db_index <= 15:
-        raise ValueError("Dedicated Redis DB required")
-    for key in ["REDIS_URL", "REDIS_LOCK_URL"]:
-        os.environ[key] = urlsplit(os.environ[key])._replace(path=f"/{db_index}").geturl()
     s = CopilotService.from_environment()
     print(schema, flush=True)
-    assert s.cache_redis.ping() and s.lock_redis.ping()
     with TemporaryDirectory(dir="logs") as tmp, TestClient(create_app(Path(tmp), copilot=s)) as c:
         prefix = "/api/copilot/research"
 

@@ -14,18 +14,13 @@ dependencies = [
     "akshare>=1.20.75,<2",
     "baostock>=0.9,<1",
     "croniter==8.0.1",
-    "duckdb>=1.2,<2",
     "fastapi>=0.115,<1",
     "httpx>=0.27,<1",
     "langchain-text-splitters>=0.3,<2",
     "langgraph>=1.0,<2",
-    "langgraph-checkpoint-sqlite>=3.0,<4",
-    "lightgbm>=4.5,<5",
     "openai>=1,<4",
-    "scikit-learn>=1.5,<2",
     "psycopg[binary]>=3.2,<4",
     "psycopg-pool>=3.2,<4",
-    "redis>=5,<6",
     "mcp>=1.0,<2",
     "uvicorn>=0.34,<1",
 ]
@@ -39,7 +34,6 @@ exclude = ["backend.tests*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-backend = ["migrations/*.sql"]
 "backend.copilot" = ["migrations/*.sql", "mandarin_initials.txt", "evals/*.json"]
 
 [tool.pytest.ini_options]

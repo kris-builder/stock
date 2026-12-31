@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Literal, Protocol
 
-from backend.market.models import Adjustment, Bar, MarketError
-from backend.market.sources import BaostockSource, number, optional_number
+from backend.copilot.models import Adjustment, Bar, MarketError
+from backend.copilot.baostock_source import BaostockSource, number, optional_number
 
 from .deadline import remaining
 

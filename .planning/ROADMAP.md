@@ -1,61 +1,32 @@
-# Personal Investment Agent — 里程碑与学习排期
+# Personal Investment Agent — 里程碑与演进排期
 
-个人主窗负责长期上下文和委派。个股深度研究可独立使用，研究报告也能回到主窗继续追问。历史量化实验不属于本阶段研究功能，默认应用中的旧路由尚待分离。
+个人主窗负责长期上下文与日常投研，个股深度研究支持独立页面与主对话双入口共用。项目定位为**本地单人投研搭子（类似 Muse）**，当前核心主线为 **Phase 5.5 全仓原地做减法（瘦身与架构校准）**。
 
 ## 活跃路线图
 
-> **预算与工程底线**：个人自用阶段数据/资讯源**全面锁定 ¥0 免费方案**（BaoStock + AKShare 免费接口 + 巨潮/东财公开披露 + 开源 PyMuPDF/Docling），不引入付费机构终端与高 Token 税 GraphRAG。
+> **预算与工程底线**：数据/资讯源优先零成本或极低成本公开方案（BaoStock + AKShare + 巨潮/东财 + 极薄独立 AI 搜索 API + PyMuPDF），不引入付费机构终端、双 Redis 集群或过度多租户审计架构。
 
-| 阶段 | 阶段目录 | 业务目标与核心交付 | 状态 |
+| 阶段 | 阶段目录 / 蓝图 | 业务目标与核心交付 | 状态 |
 | --- | --- | --- | --- |
-| **`Lesson 0 & 1`** | `reference/repos/` | **源码共研前置课**：已吃透 `Pi Agent`（极简工具 / 事件循环 / UTF-8 截断）与 `DeerFlow`（前置护栏 / 指纹防死循环） | `done` |
-| **`Phase 4`（P0）** | `.archive/phases/04-copilot-slim-and-p0/` | **专业投研数据能力底座**：PG16 + 双 Redis 物理隔离 + 任意 A 股/ETF 行情与确定性财报 + 6 只读 FastMCP 工具 + LangGraph 真流式 SSE + 盘后异动简报（PR #18–#21） | `archived` |
-| **`Phase 5`** | `.archive/phases/05-debate-and-memory/` | **个人主窗、后台任务、双入口个股深度研究与自愿持续跟踪**：`01R → 06` 全部合入（含 PR #28–#33）并完成总验收与成本复盘 | `archived` |
-| **`Phase 5.5`** | `.planning/phases/05.5-runtime-hardening/`（待建） | 运行中插话与续问双队列、资讯去重与分级、复杂表格、存储及行情快照加固。行业、跨公司与多空辩论另行排期 | `pending` |
-| **`Phase 6`（P2）** | `.planning/phases/06-eval-review-and-cloud/`（待建） | **实盘自用复盘 + 生产观测 + 2C2G 云端上线**：持仓实时查询与纪律提醒、买入逻辑双时态复盘、5 项成本/延迟观测面板、四层容错降级、2C2G 容器部署与飞书/邮件推送 | `pending` |
-| **`Phase 6+`（专项）** | `.planning/phases/06-eval-review-and-cloud/`（待建） | **金融投资方向四层模型效果升级**（全功能建成后集中推进）：L1 推理模型分层路由 → L2 金融投研 Skill → L3 `FinS-Pilot` 多 Seed 评测 → L4 SFT+GRPO 轨迹微调 | `pending` |
+| **`Phase 4`（P0）** | `.archive/phases/04-copilot-slim-and-p0/` | 初始投研数据底座与主聊工作台（PR #18–#21） | `archived` |
+| **`Phase 5`** | `.archive/phases/05-debate-and-memory/` | 单主窗上下文、记忆、目标、双入口研究与个人工作台首版（PR #22–#34） | `archived` |
+| **`Phase 5.5`（当前）** | `.planning/backlog/repo-wide-slimming-blueprint.md` | **全仓原地做减法与架构校准（Wave 0 → Wave 4）**：文档校准、删旧量化与前端死代码、0 Redis、Pydantic 统一工具注册、3 层极简存储、现代 `async` LangGraph 主聊/研究重构、备忘录式记忆与轻提醒 | `in_progress` |
+| **`Phase 6`** | `.planning/phases/06-eval-review-and-cloud/`（待建） | **持仓复盘、真题评测与轻量部署**：持仓成本与纪律提醒、买入逻辑事后复盘、15–20 题真实 A 股端到端评测集、单 PG 轻量云端/飞书推送（按需） | `pending` |
 
-## Phase 5 · Dependency Wave（已收官归档）
+## Phase 5.5 · 全仓原地瘦身波次（Wave 0 → Wave 4）
 
-全部票据均已合入 `main` 并归档至 `.archive/phases/05-debate-and-memory/`（含 [COST-AUDIT.md](../.archive/phases/05-debate-and-memory/COST-AUDIT.md)）。
-
-| Wave | 票据 | 依赖 | 新迁移 | 状态 |
-| --- | --- | --- | --- | --- |
-| 1 | `01R` 主窗与上下文 | 无 | `005_copilot_p5_runtime.sql` | `done` |
-| 2 | `02` Artifact 与历史检索 | `01R` | 无 | `done` |
-| 3 | `03 / 03b` 个人记忆、Dreaming 与修改提案分离 | `02` | `006_personal_memory.sql`、`007b_memory_amendment_candidates.sql` | `done` (PR #28) |
-| 4 | `04` 目标、后台任务与中断恢复 | `03` | `007_goals_and_tasks.sql` | `done` |
-| 5 | `05A` 个股研究计划、执行与报告 | `04` | `008_research_reports.sql` | `done` (PR #29) |
-| 6 | `05B` 公告全文、公开搜索与金融证据核验 | `05A` | `009_research_sources.sql` | `done` (PR #30) |
-| 7 | `05C` 独立研究入口、进度与报告阅读 | `05B` | 无 | `done` (PR #31) |
-| 8 | `05D` 主 Agent 自主委派与报告复用 | `05C` | 无 | `done` (PR #32) |
-| 9 | `06` 从研究报告到持续跟踪与完整工作台 | `05D` | `010_proactive_notifications.sql` | `done` (PR #33) |
-
-## Phase 4 · Dependency Wave（已收官归档，归位为投研能力底座）
-
-| Wave | 票据 | 依赖 | 状态 |
+| Wave | 主题 | 核心交付 | 状态 |
 | --- | --- | --- | --- |
-| Wave 1 | `01-pg-redis-infra-and-a-share-watchlist` | `None` | `done` (PR #18) |
-| Wave 2 | `02-financial-metrics-and-hybrid-rag` `∥` `03-two-page-copilot-workbench` | `01` | `done` (PR #19) |
-| Wave 3 | `04-mcp-5tools-copilot-sse-and-eod-brief` + 实盘修复/去正则 | `01`, `02` | `done` (PR #20/#21) |
-
----
-
-## 后续专项升级：金融投资方向模型优化路线（Phase 6+）
-
-| 层次 | 优化方向 | 核心做法与验收目标 | 计划落点 |
-| --- | --- | --- | --- |
-| **L1** | **轻/重推理模型分层路由** | 简单查数/日常对话走快模型，深度归因/产业链发散/多空推演路由至推理模型 | Phase 6+ |
-| **L2** | **金融领域 Context Engineering** | 将投研方法论拆为按需挂载的轻量金融 Skill，叠加实时持仓与个人记忆 | Phase 6+ |
-| **L3** | **评测驱动闭环（`FinS-Pilot`）** | 构建 50–100 题冻结黄金评测集 + 多 Seed 回归评测（五元组核验 + LLM-as-Judge） | Phase 6+ |
-| **L4** | **金融权重级优化（SFT + GRPO）** | 沉淀高分多跳工具调用与投研思维链轨迹，做 LoRA SFT + GRPO 实验并做 AB 对比 | Phase 6+ |
-
----
+| **Wave 0** | **文档清理与真相源校准** | 校准 `STATE.md`、`PROJECT.md`、`REQUIREMENTS.md`、`ROADMAP.md`、`ARCHITECTURE.md`、`DATABASE.md`、`ENGINEERING.md`、`ORCHESTRATOR.md`、`docs/specs/*`、`README.md`、`BOOTSTRAP.md` 及模板，融入 4 步降噪审查闭环 | `done` |
+| **Wave 1** | **清死代码 + 0 Redis** | 删旧量化 4 目录、10 份旧 SQL、12 个旧测试、前端 10 死文件与 4 个旧依赖（保留 `pypdf`）；彻底移除双 Redis 改进程内 `LocalCache` + `LocalLockManager` | `done` |
+| **Wave 2** | **工具统一 + 3 层极简存储** | 1 份 Pydantic 工具注册表替代 FastMCP + 200 行 guardrails；PDF 迁出 DB、停公告默认向量 RAG、删财报修订表并修冷启动财报 Bug、改接独立 AI 搜索 API、统一 3 档超时、删假评测集 | `pending` |
+| **Wave 3** | **LangGraph 现代重构 + 主聊/研究解绑** | 主聊改静态编译 `async` 2 节点真流式（删禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 进程内极简异步任务 | `pending` |
+| **Wave 4** | **记忆、轻提醒与前端瘦身** | 记忆压为 1 张备忘录表（零敏感词黑名单/零审批）；持续跟踪改为极简关注清单 + LLM 2 句快评轻提醒；前端一键直跑、方案 B 高熵减研报、单通道同步、拆包懒加载与测试瘦身 | `pending` |
 
 ## 已归档历史里程碑
 
 | 阶段 | 归档位置 | 说明 | 状态 |
 | --- | --- | --- | --- |
-| `Phase 01–03` | `.archive/phases/01–03` & `.archive/specs/` | A 股 5-ETF 沙箱回测、因子库、模拟盘账本及 `Ridge`/`LightGBM` 滚动训练与门禁（独立备份于 `E:\stocknode\python-quant-lab\`） | `archived` |
-| `Phase 04` | `.archive/phases/04-copilot-slim-and-p0/` | 专业投研数据底座与 6 只读 FastMCP 工具 | `archived` |
-| `Phase 05` | `.archive/phases/05-debate-and-memory/` | 单主窗 Personal Agent、双入口个股深度研究、持续跟踪与完整个人工作台 | `archived` |
+| `Lesson 0 & 1` | `reference/repos/` | `Pi Agent` 与 `DeerFlow` 源码研读 | `done` |
+| `Phase 01–03` | `.archive/phases/01–03` & `.archive/specs/` | 早期量化回测/模拟盘/LightGBM 实验（已独立备份于 `E:\stocknode\python-quant-lab\`，Wave 1 从本仓删除） | `archived` |
+| `Phase 04–05` | `.archive/phases/04–05` | 投研底座与个人工作台首版实现 | `archived` |

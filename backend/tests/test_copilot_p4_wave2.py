@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from backend.agent.llm import Completion
+from backend.copilot.llm_provider import Completion
 from backend.app import create_app
 from backend.copilot.akshare_worker import financials as fetch_financials
 from backend.copilot.announcement_chunks import chunk_markdown, split_parent_child
@@ -82,7 +82,7 @@ class Embeddings:
 def database_url():
     url = os.getenv("DATABASE_URL")
     if not url:
-        pytest.skip("Wave 2 integration needs DATABASE_URL and two local Redis instances")
+        pytest.skip("Wave 2 integration needs DATABASE_URL")
     schema = "copilot_wave2_" + uuid4().hex
     with psycopg.connect(url, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
@@ -100,21 +100,11 @@ def stack(tmp_path, database_url, monkeypatch):
     monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("RESEARCH_DEFAULT_MODEL_PROFILE", "deepseek")
     source = Source()
-    service = CopilotService(
-        database_url, "redis://127.0.0.1:6379/13", "redis://127.0.0.1:6380/13",
-        financial_source=source,
-    )
-    cache_keys = ["financials:empty:300750.SZ"]
-    lock_keys = ["lock:sync:financials:600519.SH", "lock:sync:financials:300750.SZ"]
-    assert service.cache_redis.ping() and service.lock_redis.ping()
-    service.cache_redis.delete(*cache_keys)
-    service.lock_redis.delete(*lock_keys)
+    service = CopilotService(database_url, financial_source=source)
     try:
         with TestClient(create_app(tmp_path, copilot=service)) as client:
             yield client, service, source
     finally:
-        service.cache_redis.delete(*cache_keys)
-        service.lock_redis.delete(*lock_keys)
         service.close()
 
 
@@ -322,7 +312,7 @@ def test_financial_metrics_breakdown_and_missing_evidence(stack):
     for _ in range(2):
         absent = client.get(PREFIX + "/financials/300750").json()
         assert absent["status"] == "NO_EVIDENCE" and absent["metrics"] == [] and absent["as_of"] is None
-    assert service.cache_redis.get("financials:empty:300750.SZ") == "1"
+    assert service.cache.get("financials:empty:300750.SZ") == "1"
     assert source.calls == ["600519.SH", "300750.SZ"]
     assert client.get(PREFIX + "/financials/510300/breakdown").json()["status"] == "NO_EVIDENCE"
 
@@ -347,7 +337,7 @@ def test_financial_sync_single_flight(stack):
         first, second = (pool.submit(request) for _ in range(2))
         try:
             assert source.entered.wait(5)
-            assert service.lock_redis.exists("lock:sync:financials:600519.SH")
+            assert service.locks.exists("lock:sync:financials:600519.SH")
         finally:
             source.release.set()
         assert first.result() == second.result()

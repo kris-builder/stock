@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .chat_store import env_int
 from .goals import digest, get_goal, lock, missing, next_time, payload, uid

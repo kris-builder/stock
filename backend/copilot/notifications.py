@@ -232,7 +232,7 @@ def action(service, owner, nid, op):
         if op == "pause-goal":
             g = get_goal(c, owner, row["goal_id"])
             if g["watch_version"] != row["goal_version"]:
-                from backend.market.models import MarketError
+                from backend.copilot.models import MarketError
 
                 raise MarketError(409, "VERSION_CONFLICT", "Watch changed")
         else:

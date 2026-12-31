@@ -66,7 +66,7 @@ def test_reject(q, draft):
     assert publish_text("你好", "你好呀！", [], None)[0] == "你好呀！"
 
 
-stack, redis_urls = wave.stack, wave.redis_urls
+stack = wave.stack
 
 
 def test_upgrade_versions(stack):
@@ -384,13 +384,6 @@ def test_review_cold(stack, monkeypatch):
         FINANCE,
         "营收",
         "gather",
-    )
-
-
-def test_review_doc():
-    assert (
-        "brief:eod:v3:{trade_date}:{version}:{symbols}"
-        in Path("docs/DATABASE.md").read_text(encoding="utf8").splitlines()[61]
     )
 
 

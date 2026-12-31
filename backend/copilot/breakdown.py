@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 
 import httpx
 
-from backend.agent.llm import LLMProvider, OpenAICompatibleProvider
+from backend.copilot.llm_provider import LLMProvider, OpenAICompatibleProvider
 
 from .announcements import Announcements
 from .financials import Financials, pct
