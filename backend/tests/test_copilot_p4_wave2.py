@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from backend.agent.llm import Completion
+from backend.copilot.llm_provider import Completion
 from backend.app import create_app
 from backend.copilot.akshare_worker import financials as fetch_financials
 from backend.copilot.announcement_chunks import chunk_markdown, split_parent_child

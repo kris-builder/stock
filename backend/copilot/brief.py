@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from redis import Redis
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .announcements import Announcements
 from .db import CopilotDatabase

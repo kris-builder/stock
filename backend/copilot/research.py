@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .goals import digest, missing, uid
 from .research_budget import PRICING, Budget, balance, limits, research_owner_lock

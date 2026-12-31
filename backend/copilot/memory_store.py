@@ -10,7 +10,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 from redis.exceptions import LockNotOwnedError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .artifacts import ARTIFACT_ID
 from .chat_store import (

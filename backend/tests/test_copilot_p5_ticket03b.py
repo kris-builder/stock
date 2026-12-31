@@ -11,7 +11,7 @@ import pytest
 from backend.copilot.api import get_owner_id
 from backend.copilot.mcp_server import ToolExecutionContext
 from backend.copilot.memory_store import _fingerprint
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 from test_copilot_p4_wave1 import redis_urls, stack
 
 ROOT = "/api/copilot/memory"

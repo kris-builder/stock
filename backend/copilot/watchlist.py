@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase

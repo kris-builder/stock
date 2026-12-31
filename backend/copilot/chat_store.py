@@ -14,7 +14,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .db import CopilotDatabase
 from .guardrails import (

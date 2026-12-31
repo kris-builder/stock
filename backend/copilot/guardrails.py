@@ -10,7 +10,7 @@ from datetime import date
 from threading import Lock
 from typing import Any
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from . import research_tools
 from .catalog import canonical_symbol

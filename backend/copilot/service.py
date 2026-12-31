@@ -9,8 +9,8 @@ from typing import Any
 
 from redis import Redis
 
-from backend.agent.llm import LLMProvider
-from backend.market.models import MarketError
+from backend.copilot.llm_provider import LLMProvider
+from backend.copilot.models import MarketError
 
 from .agent import SYSTEM_PROMPT, ChatLLMProtocol, CopilotAgent, _DeepSeekChatClient
 from .announcements import Announcements

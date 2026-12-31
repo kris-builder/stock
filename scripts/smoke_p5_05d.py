@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from backend.agent.llm import PROFILES
+from backend.copilot.llm_provider import PROFILES
 from backend.copilot.agent import _DeepSeekChatClient
 from backend.copilot.market_intel import AKShareAnnouncementSync
 from backend.copilot.research_budget import ResearchAutonomyPolicy

@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .announcement_chunks import chunk_markdown, split_parent_child
 from .catalog import SymbolCatalog

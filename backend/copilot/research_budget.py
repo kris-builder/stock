@@ -8,7 +8,7 @@ from datetime import timedelta
 from decimal import Decimal
 from time import monotonic
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .chat_store import env_int
 from .deadline import deadline_monotonic, remaining

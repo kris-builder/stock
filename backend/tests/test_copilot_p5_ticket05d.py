@@ -6,7 +6,7 @@ import test_copilot_p5_ticket05a as a
 
 from backend.copilot.mcp_server import ToolExecutionContext
 from backend.copilot.research_sources import TOOLS
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 stack, redis_urls = a.stack, a.redis_urls
 ARGS = {"symbol": "300750.SZ", "objective": "海外竞争优势", "questions": ["行情"]}

@@ -19,7 +19,7 @@ from backend.copilot.catalog import canonical_symbol
 from backend.copilot.market import SHANGHAI, expires_at
 from backend.copilot.service import DEFAULT_REDIS_LOCK_URL, DEFAULT_REDIS_URL, CopilotService
 from backend.copilot.sources import AKShareBars, BaostockBars, Listing, SourceFailure
-from backend.market.models import Bar
+from backend.copilot.models import Bar
 
 PREFIX = "/api/copilot"
 SYMBOLS = ("600519.SH", "300750.SZ", "510300.SH", "830799.BJ", "002594.SZ", "688981.SH", "159915.SZ", "601963.SH")

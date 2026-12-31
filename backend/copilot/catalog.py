@@ -8,7 +8,7 @@ from importlib.resources import files
 from redis import Redis
 from redis.exceptions import LockError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .db import CopilotDatabase
 from .sources import AssetType, CatalogSource, Listing

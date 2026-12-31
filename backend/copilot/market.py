@@ -10,7 +10,7 @@ from psycopg.errors import QueryCanceled
 from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
-from backend.market.models import Adjustment, MarketError
+from backend.copilot.models import Adjustment, MarketError
 
 from .catalog import infer_asset_type
 from .db import CopilotDatabase

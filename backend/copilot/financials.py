@@ -5,7 +5,7 @@ from decimal import Decimal
 from redis import Redis
 from redis.exceptions import LockNotOwnedError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .catalog import SymbolCatalog, infer_asset_type
 from .db import CopilotDatabase

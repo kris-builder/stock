@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from backend.agent.llm import PROFILES
+from backend.copilot.llm_provider import PROFILES
 from backend.copilot.agent import _DeepSeekChatClient
 from backend.copilot.disclosures import store
 from backend.copilot.market import SHANGHAI

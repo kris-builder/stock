@@ -21,7 +21,7 @@ from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstraints
 from redis.exceptions import RedisError
 
-from backend.market.models import Adjustment, MarketError
+from backend.copilot.models import Adjustment, MarketError
 
 from .catalog import canonical_symbol
 from .market import DEFAULT_DAYS, market_listing

@@ -90,7 +90,7 @@ def test_upgrade_and_conflict(stack):
 
 def test_snapshot_delta_and_auth(stack, monkeypatch):
     from backend.copilot.mcp_server import ToolExecutionContext
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, s, *_ = stack
     s.ready()
@@ -131,7 +131,7 @@ def test_snapshot_delta_and_auth(stack, monkeypatch):
 
 
 def test_schedule_race_event_pause_cancel(stack):
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, s, *_ = stack
     s.ready()
@@ -225,7 +225,7 @@ def test_outbox_and_artifact(stack, monkeypatch, tmp_path):
 
 
 def test_atomic_rollback_and_recovery(stack, monkeypatch):
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, s, *_ = stack
     s.ready()
@@ -499,7 +499,7 @@ def test_concurrent_terminal_and_late_tool_fencing(stack):
     import threading
 
     from backend.copilot.mcp_server import ToolExecutionContext
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, s, *_ = stack
     s.ready()

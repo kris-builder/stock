@@ -120,7 +120,7 @@ def test_explicit_preference_and_mixed_batch_order(stack, monkeypatch):
 
 def test_agent_receipt_sensitive_and_version_conflicts(stack):
     from backend.copilot.mcp_server import ToolExecutionContext
-    from backend.market.models import MarketError
+    from backend.copilot.models import MarketError
 
     _, service, _, _ = stack
     service.ready()

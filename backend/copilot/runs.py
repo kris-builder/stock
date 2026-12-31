@@ -3,7 +3,7 @@ import threading
 from datetime import timedelta
 from uuid import uuid4
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .chat_store import ChatEntry, env_int
 from .goals import digest, missing, uid

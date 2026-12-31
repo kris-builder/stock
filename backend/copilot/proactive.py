@@ -11,7 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.market.models import MarketError
+from backend.copilot.models import MarketError
 
 from .goals import digest, get_goal, lock, next_time
 from .research import owned, specification
