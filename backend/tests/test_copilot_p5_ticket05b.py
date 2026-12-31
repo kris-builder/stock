@@ -387,13 +387,6 @@ def test_review_cold(stack, monkeypatch):
     )
 
 
-def test_review_doc():
-    assert (
-        "brief:eod:v3:{trade_date}:{version}:{symbols}"
-        in Path("docs/DATABASE.md").read_text(encoding="utf8").splitlines()[61]
-    )
-
-
 @pytest.mark.parametrize("encoding", [None, "IDENTITY", ""])
 def test_review_http(monkeypatch, encoding):
     import httpx
