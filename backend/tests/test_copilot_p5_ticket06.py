@@ -15,7 +15,7 @@ def test_upgrade(stack):
         for p in sorted(Path("backend/copilot/migrations").glob("00*.sql")):
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
-    assert db.migrate() == ["010_proactive_notifications.sql"]
+    assert db.migrate() == ["010_proactive_notifications.sql", "011_wave2_storage_slimming.sql"]
 
 
 def watch(stack, level=3, authorized=True):
@@ -283,7 +283,7 @@ def test_empty_schema(stack):
     db = stack[1].database
     names = db.migrate()
     assert names == [p.name for p in sorted(Path("backend/copilot/migrations").glob("*.sql"))]
-    assert names[-1] == "010_proactive_notifications.sql"
+    assert names[-1] == "011_wave2_storage_slimming.sql"
     assert db.migrate() == []
 
 

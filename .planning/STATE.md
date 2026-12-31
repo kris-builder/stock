@@ -4,8 +4,8 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 4 与 Phase 5（PR #18–#34）均已合入 `main` 并归档；已完成全仓盲区盘点与扫雷，总路线拍板为 **Phase 5.5 全仓原地做减法（Wave 0 文档校准 → Wave 1–4 代码与存储瘦身）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
-- **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码将于 Wave 1 彻底删除。
+- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1 已合入 `main`（PR #36，CI 4/4 全绿，净删 10,574 行）**；**Wave 2（工具统一 + 3 层极简存储 + Tavily 优先降级博查双搜索 + 统一 3 档超时）已完成并待合入 PR**，下一步进入 **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
+- **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码与双 Redis 均已在 PR #36 彻底移除。
 
 ## 已生效的长期决策与隐性约束
 
@@ -25,9 +25,7 @@
 
 ## 当前瘦身待办（Wave 1–4 实施序列）
 
-- **Wave 1（已完成，待合入 `main`）**：
-  - **1A**：抽出 3 个共享小件入 `backend/copilot/`，删 `backend/{paper,quant,agent,market,migrations}`、12 个旧后端测试、前端 10 个死文件与 4 个无用重依赖；**确认保留 `pypdf`**（`pdf_worker.py` 回退使用）。
-  - **1B**：彻底 0 Redis，改进程内 `LocalCache` + `LocalLockManager`，清理双 Redis 容器、Lua 锁、`redis` 依赖及前端 `local_cache` 映射。
-- **Wave 2（工具统一 + 3 层极简落库）**：Pydantic 工具注册表替掉 FastMCP + 重复校验；PDF 迁出 DB、停公告默认向量化、删财报修订表并修冷启动财报 Bug、改接独立 AI 搜索 API、统一 3 档超时、删假评测集。
+- **Wave 1（已合入 `main` · PR #36）**：删旧量化/前端 10 死文件与 4 旧依赖（保留 `pypdf`）；彻底 0 Redis 改进程内 `LocalCache` + `LocalLockManager`。
+- **Wave 2（已完成待合入 PR · 工具统一 + 3 层极简落库）**：`tool_registry.py` 统一 24 个工具（含新增 `web_search`）并移除 FastMCP 与假评测集；`011_wave2_storage_slimming.sql` 删 `financial_metric_revision`/`public_web_document`/`raw_bytes`、PDF 迁 `.data/disclosures/`、停公告默认向量化（通用 RAG 3 文件零改动保留备用）、修冷启动财报 Bug；接入 `Tavily 优先 -> 博查自动降级` 双搜索并统一 `httpx` 与 3 档超时。
 - **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**：主聊改静态编译 `async` 2 节点真流式（删 `evidence.py` 禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 极简进程内异步任务。
 - **Wave 4（记忆/轻提醒/前端瘦身）**：1 张备忘录记忆表、极简关注清单 + LLM 轻提醒；前端一键直跑、方案 B 高熵减研报、单通道状态同步、拆包懒加载与精简测试。

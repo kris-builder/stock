@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 
-from .deadline import remaining
+from .deadline import remaining, timeout_for
 
 ROW = "经营活动产生的现金流量净额"
 VERSION = "cash-v1"
@@ -109,7 +109,7 @@ def extract(raw, year):
             input=raw,
             check=False,
             capture_output=True,
-            timeout=remaining(60),
+            timeout=remaining(timeout_for("pdf")),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as exc:

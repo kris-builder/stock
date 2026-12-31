@@ -432,10 +432,10 @@ def test_bounded_report_pages(stack, monkeypatch):
     [
         "insert into announcement_directory(symbol,title,source_name,detail_url,published_at,published_precision) values (%s,'披露','test','url',clock_timestamp(),'timestamp')",
         "insert into announcement_parent(symbol,title,source_url,published_at,source_name,parent_index,content_markdown) values (%s,'新公告','url',clock_timestamp(),'test',1,'正文')",
-        "insert into financial_metric_revision(source_name,symbol,report_period,revision_seq,content_sha256,payload) values ('test',%s,current_date,1,'hash','{}')",
+        "insert into financial_metric_snapshot(source_name,symbol,report_period,source_title,source_url) values ('test',%s,current_date,'年报','url')",
         "insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close) values (%s,(now() at time zone 'Asia/Shanghai')::date+1,'raw',1,1,1,1)",
     ],
-    ids=["directory", "parent", "revision", "bar"],
+    ids=["directory", "parent", "snapshot", "bar"],
 )
 def test_stale_report(stack, sql):
     c, s, *_ = stack

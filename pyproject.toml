@@ -21,7 +21,6 @@ dependencies = [
     "openai>=1,<4",
     "psycopg[binary]>=3.2,<4",
     "psycopg-pool>=3.2,<4",
-    "mcp>=1.0,<2",
     "uvicorn>=0.34,<1",
 ]
 
@@ -34,7 +33,7 @@ exclude = ["backend.tests*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"backend.copilot" = ["migrations/*.sql", "mandarin_initials.txt", "evals/*.json"]
+"backend.copilot" = ["migrations/*.sql", "mandarin_initials.txt"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

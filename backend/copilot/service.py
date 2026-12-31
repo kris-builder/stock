@@ -82,9 +82,11 @@ class CopilotService:
         self.market_news = MarketNewsCache(
             self.cache, self.locks, news_source,
         )
+        if embeddings is None and os.getenv("COPILOT_ANNOUNCEMENT_RAG_ENABLED") == "1":
+            embeddings = OpenAIEmbeddings.from_environment()
         self.announcements = Announcements(
             self.database,
-            embeddings if embeddings is not None else OpenAIEmbeddings.from_environment(),
+            embeddings,
             reranker if reranker is not None else OpenAICompatibleReranker.from_env(),
             sync_source=announcement_source,
             cache=self.cache,

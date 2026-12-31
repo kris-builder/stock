@@ -7,6 +7,7 @@ import httpx
 from backend.copilot.llm_provider import LLMProvider, OpenAICompatibleProvider
 
 from .announcements import Announcements
+from .deadline import remaining, timeout_for
 from .financials import Financials, pct
 from .market import SHANGHAI, quote
 
@@ -25,7 +26,7 @@ def select_summary(choices: list[str], llm: LLMProvider | None) -> str:
     # The model can choose emphasis. Every visible word and number comes from Python.
     try:
         if llm is not None or OpenAICompatibleProvider.is_configured():
-            with httpx.Client(timeout=12) as client:
+            with httpx.Client(timeout=remaining(timeout_for("external"))) as client:
                 provider = llm if llm is not None else OpenAICompatibleProvider(client, max_tokens=4096)
                 completion = provider.complete(
                     None,
@@ -35,7 +36,7 @@ def select_summary(choices: list[str], llm: LLMProvider | None) -> str:
             answer = completion.content.strip()
             if answer in {str(index) for index in range(len(choices))}:
                 return choices[int(answer)]
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
         logger.warning("Breakdown narrative selection unavailable (%s)", type(exc).__name__)
     return choices[0]
 

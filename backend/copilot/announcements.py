@@ -88,6 +88,13 @@ WHERE id = ANY(%(parent_ids)s::uuid[])
 """
 
 
+def _embedding_inputs(title, children):
+    return [
+        f"{title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{title}\n{child.markdown}"
+        for child in children
+    ]
+
+
 class Announcements:
     def __init__(
         self,
@@ -160,19 +167,16 @@ class Announcements:
 
     def ingest_batch(self, symbol: str, items: list) -> int:
         """Batch-embed and ingest multiple synced announcements in minimal HTTP round-trips."""
-        prepared: list[tuple[Any, list, list[str]]] = []
+        prepared: list[tuple[Any, list, int]] = []
         all_embed_inputs: list[str] = []
         for item in items:
             parent_groups = split_parent_child(item.content_markdown)
             flat_children = [child for group in parent_groups for child in group.children]
             if not flat_children:
                 continue
-            embed_inputs = [
-                f"{item.title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{item.title}\n{child.markdown}"
-                for child in flat_children
-            ]
-            prepared.append((item, parent_groups, embed_inputs))
-            all_embed_inputs.extend(embed_inputs)
+            prepared.append((item, parent_groups, len(flat_children)))
+            if self.embeddings is not None:
+                all_embed_inputs.extend(_embedding_inputs(item.title, flat_children))
 
         if not prepared:
             return 0
@@ -186,12 +190,12 @@ class Announcements:
         total_chunks = 0
         vec_offset = 0
         with self.database.connect() as conn:
-            for item, parent_groups, embed_inputs in prepared:
+            for item, parent_groups, count in prepared:
                 if item.source_name=="巨潮资讯":
                     from .disclosures import record
                     record(conn,symbol,item)
-                doc_vectors = all_vectors[vec_offset : vec_offset + len(embed_inputs)]
-                vec_offset += len(embed_inputs)
+                doc_vectors = all_vectors[vec_offset : vec_offset + count] if all_vectors else [None] * count
+                vec_offset += count
                 document = (symbol, item.title, item.source_url, item.published_at)
                 identity = json.dumps([symbol, item.title, item.source_url, instant(item.published_at)], ensure_ascii=False)
                 conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("copilot:announcement:" + identity,))
@@ -256,11 +260,10 @@ class Announcements:
         # (embedded and indexed in announcement_chunk with parent_id FK).
         parent_groups = split_parent_child(content_markdown)
         flat_children = [child for group in parent_groups for child in group.children]
-        embed_inputs = [
-            f"{title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{title}\n{child.markdown}"
-            for child in flat_children
-        ]
-        vectors = embed_literals(self.embeddings, embed_inputs)
+        vectors = (
+            embed_literals(self.embeddings, _embedding_inputs(title, flat_children))
+            if self.embeddings is not None else [None] * len(flat_children)
+        )
         result = {"status": "OK", "symbol": symbol, "chunks_ingested": len(flat_children)}
 
         with self.database.connect() as conn:
@@ -337,7 +340,7 @@ class Announcements:
         exclude_instant: datetime | None = None,
     ) -> dict:
         self._sync_if_stale(symbol, since=since, until=until)
-        vector, = embed_literals(self.embeddings, [query])
+        vector = embed_literals(self.embeddings, [query])[0] if self.embeddings is not None else None
         # Fetch enough child candidates so deduplicating sibling children by parent_id
         # can still return up to top_k distinct parent contexts.
         candidate_limit = max(top_k * 4, 20)

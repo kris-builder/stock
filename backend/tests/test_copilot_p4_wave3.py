@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -21,8 +20,9 @@ from backend.copilot.guardrails import (
     ToolCallGuardrail,
     truncate_middle_utf8,
 )
-from backend.copilot.mcp_server import create_mcp_server
+from backend.copilot.mcp_server import CopilotToolbox
 from backend.copilot.service import CopilotService
+from backend.copilot.tool_registry import export_openai_tool_schemas
 
 PREFIX = "/api/copilot"
 
@@ -169,7 +169,7 @@ def test_truncate_middle_utf8_preserves_head_tail_and_byte_budget():
     assert truncated.encode("utf-8").decode("utf-8") == truncated
 
 
-def test_mcp_five_tools_discovery_execution_and_truncation(stack):
+def test_toolbox_five_tools_discovery_execution_and_truncation(stack):
     client, service = stack
     service.ready()
     _seed_bars(service, "600519.SH", "2026-12-12", close="1520.00", pct_chg="1.82", volume=2450)
@@ -186,9 +186,10 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         },
     )
 
-    mcp = create_mcp_server(service, max_output_bytes=20_480)
-    tools = asyncio.run(mcp.list_tools())
-    tool_names = {t.name for t in tools}
+    toolbox = CopilotToolbox(service, max_output_bytes=20_480)
+    tools = toolbox.openai_tool_schemas()
+    assert tools == export_openai_tool_schemas()
+    tool_names = {t["function"]["name"] for t in tools}
     assert tool_names == {
         "search_symbol",
         "get_market_snapshot",
@@ -196,6 +197,7 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "search_announcements",
         "get_watchlist_brief",
         "get_market_news",
+        "web_search",
         "read_cached_output",
         "search_chat_history",
         "read_chat_history",
@@ -215,40 +217,32 @@ def test_mcp_five_tools_discovery_execution_and_truncation(stack):
         "read_research_report",
     }
 
-    async def _call_all():
-        sym_res = await mcp.call_tool("search_symbol", {"query": "600519", "limit": 5})
-        mkt_res = await mcp.call_tool("get_market_snapshot", {"symbol": "600519.SH", "days": 30})
-        fin_res = await mcp.call_tool("get_financial_metrics", {"symbol": "600519.SH", "periods": 4})
-        ann_res = await mcp.call_tool("search_announcements", {"symbol": "600519.SH", "query": "业务收入", "top_k": 5})
-        brief_res = await mcp.call_tool("get_watchlist_brief", {"trade_date": None})
-        return sym_res, mkt_res, fin_res, ann_res, brief_res
+    sym_res = toolbox.execute("search_symbol", {"query": "600519", "limit": 5})
+    mkt_res = toolbox.execute("get_market_snapshot", {"symbol": "600519.SH", "days": 30})
+    fin_res = toolbox.execute("get_financial_metrics", {"symbol": "600519.SH", "periods": 4})
+    ann_res = toolbox.execute("search_announcements", {"symbol": "600519.SH", "query": "业务收入", "top_k": 5})
+    brief_res = toolbox.execute("get_watchlist_brief", {"trade_date": None})
 
-    sym_res, mkt_res, fin_res, ann_res, brief_res = asyncio.run(_call_all())
-
-    def _extract_text(res):
-        blocks = res[0] if isinstance(res, tuple) else res
-        return blocks[0].text
-
-    sym_json = json.loads(_extract_text(sym_res))
+    sym_json = json.loads(sym_res.text)
     assert sym_json["items"][0]["symbol"] == "600519.SH"
     assert sym_json["source"]
 
-    mkt_json = json.loads(_extract_text(mkt_res))
+    mkt_json = json.loads(mkt_res.text)
     assert mkt_json["symbol"] == "600519.SH"
     assert mkt_json["source"] in ("local_cache", "postgres_cache")
     assert mkt_json["as_of"] == "2026-12-12"
 
-    fin_json = json.loads(_extract_text(fin_res))
+    fin_json = json.loads(fin_res.text)
     assert fin_json["status"] == "OK"
     assert fin_json["as_of"] == "2026-09-30"
     assert fin_json["source"] == "akshare_financial_abstract"
 
-    ann_text = _extract_text(ann_res)
+    ann_text = ann_res.text
     assert len(ann_text.encode("utf-8")) <= 20_480
     assert "truncated" in ann_text
     assert "original" in ann_text
 
-    brief_json = json.loads(_extract_text(brief_res))
+    brief_json = json.loads(brief_res.text)
     assert brief_json["source"] == "eod_brief"
     assert brief_json["disclaimer"] == DISCLAIMER
 
@@ -652,17 +646,12 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
     monkeypatch.setenv("COPILOT_MAX_STEPS", "2")
     monkeypatch.setenv("COPILOT_MAX_TOOL_CALLS", "10")
 
-    # 1. Single source of truth: agent tool schemas must match FastMCP list_tools() 1-to-1
+    # 1. Single source of truth: agent tool schemas must match the local registry.
     svc_schema = _make_service(database_url)
     try:
         assert svc_schema.agent.max_steps == 2
         assert svc_schema.agent.max_calls_per_turn == 10
-        mcp_tools = asyncio.run(create_mcp_server(svc_schema).list_tools())
-        exported = svc_schema.toolbox.openai_tool_schemas()
-        assert [t["function"]["name"] for t in exported] == [t.name for t in mcp_tools]
-        assert {t["function"]["name"]: t["function"]["parameters"] for t in exported} == {
-            t.name: t.inputSchema for t in mcp_tools
-        }
+        assert svc_schema.toolbox.openai_tool_schemas() == export_openai_tool_schemas()
     finally:
         svc_schema.close()
 
@@ -728,8 +717,8 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             events = _parse_sse(resp.text)
             tokens = "".join(data["delta"] for ev, data in events if ev == "token")
             assert len(step_llm.calls) == 3
-            assert step_llm.calls[0]["tools_len"] == 23
-            assert step_llm.calls[1]["tools_len"] == 23
+            assert step_llm.calls[0]["tools_len"] == len(export_openai_tool_schemas())
+            assert step_llm.calls[1]["tools_len"] == len(export_openai_tool_schemas())
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
             assert "暂未查到" in tokens and "优雅总结" not in tokens
