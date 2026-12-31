@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1 已合入 `main`（PR #36，CI 4/4 全绿，净删 10,574 行，实现单 PostgreSQL + 0 Redis）**；现已启动 **Wave 2（工具层统一 + 3 层极简存储 + 独立 AI 搜索 API + 统一 3 档超时）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
+- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1 已合入 `main`（PR #36，CI 4/4 全绿，净删 10,574 行）**；**Wave 2（工具统一 + 3 层极简存储 + Tavily 优先降级博查双搜索 + 统一 3 档超时）已完成并待合入 PR**，下一步进入 **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
 - **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码与双 Redis 均已在 PR #36 彻底移除。
 
 ## 已生效的长期决策与隐性约束
@@ -26,6 +26,6 @@
 ## 当前瘦身待办（Wave 1–4 实施序列）
 
 - **Wave 1（已合入 `main` · PR #36）**：删旧量化/前端 10 死文件与 4 旧依赖（保留 `pypdf`）；彻底 0 Redis 改进程内 `LocalCache` + `LocalLockManager`。
-- **Wave 2（进行中 · 工具统一 + 3 层极简落库）**：Pydantic 工具注册表替掉 FastMCP + 重复校验；PDF 迁磁盘、停公告默认向量化（通用 RAG 代码保留备用，Wave 4 优先用于 `Episode` 经历回忆）、删财报修订表并修冷启动财报 Bug、改接独立 AI 搜索 API、统一 3 档超时、删假评测集。
+- **Wave 2（已完成待合入 PR · 工具统一 + 3 层极简落库）**：`tool_registry.py` 统一 24 个工具（含新增 `web_search`）并移除 FastMCP 与假评测集；`011_wave2_storage_slimming.sql` 删 `financial_metric_revision`/`public_web_document`/`raw_bytes`、PDF 迁 `.data/disclosures/`、停公告默认向量化（通用 RAG 3 文件零改动保留备用）、修冷启动财报 Bug；接入 `Tavily 优先 -> 博查自动降级` 双搜索并统一 `httpx` 与 3 档超时。
 - **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**：主聊改静态编译 `async` 2 节点真流式（删 `evidence.py` 禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 极简进程内异步任务。
 - **Wave 4（记忆/轻提醒/前端瘦身）**：1 张备忘录记忆表、极简关注清单 + LLM 轻提醒；前端一键直跑、方案 B 高熵减研报、单通道状态同步、拆包懒加载与精简测试。

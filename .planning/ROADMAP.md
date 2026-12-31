@@ -19,7 +19,7 @@
 | --- | --- | --- | --- |
 | **Wave 0** | **文档清理与真相源校准** | 校准 `STATE.md`、`PROJECT.md`、`REQUIREMENTS.md`、`ROADMAP.md`、`ARCHITECTURE.md`、`DATABASE.md`、`ENGINEERING.md`、`ORCHESTRATOR.md`、`docs/specs/*`、`README.md`、`BOOTSTRAP.md` 及模板，融入 4 步降噪审查闭环 | `done` |
 | **Wave 1** | **清死代码 + 0 Redis** | 删旧量化 4 目录、10 份旧 SQL、12 个旧测试、前端 10 死文件与 4 个旧依赖（保留 `pypdf`）；彻底移除双 Redis 改进程内 `LocalCache` + `LocalLockManager` | `done` |
-| **Wave 2** | **工具统一 + 3 层极简存储** | 1 份 Pydantic 工具注册表替代 FastMCP + 200 行 guardrails；PDF 迁出 DB、停公告默认向量 RAG、删财报修订表并修冷启动财报 Bug、改接独立 AI 搜索 API、统一 3 档超时、删假评测集 | `pending` |
+| **Wave 2** | **工具统一 + 3 层极简存储** | `tool_registry.py` 统一 24 工具替代 FastMCP + 重复校验；`011` 迁移删修订/网页表与库内 PDF、PDF 迁磁盘、停公告默认向量化、修冷启动财报 Bug、接 Tavily 优先降级博查双搜索、统一 `httpx` 与 3 档超时、删假评测集 | `done` |
 | **Wave 3** | **LangGraph 现代重构 + 主聊/研究解绑** | 主聊改静态编译 `async` 2 节点真流式（删禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 进程内极简异步任务 | `pending` |
 | **Wave 4** | **记忆、轻提醒与前端瘦身** | 记忆压为 1 张备忘录表（零敏感词黑名单/零审批）；持续跟踪改为极简关注清单 + LLM 2 句快评轻提醒；前端一键直跑、方案 B 高熵减研报、单通道同步、拆包懒加载与测试瘦身 | `pending` |
 

@@ -33,7 +33,7 @@
 | `market_bar_cache` / `market_bar_sync` | 轻量缓存 | A 股/ETF 日线缓存与同步水位 | `PRIMARY KEY(symbol, trade_date, adjust)` |
 | `financial_metric_snapshot` | 轻量缓存 | 按需拉取 + 缓存的结构化财报核心指标快照 | `UNIQUE(symbol, report_period)` |
 | `announcement_directory` | 轻量缓存 | 法定公告轻量目录索引（标题、链接、披露时间、附件地址） | 唯一目录约束 |
-| `announcement_document`（瘦身后） | 本地文件索引 | 记录本地磁盘 PDF 原件路径、SHA-256、页数与解析状态（Wave 2 移出 `raw_bytes`） | 内容哈希去重 |
+| `announcement_document`（已瘦身 · `011`） | 本地文件索引 | 记录本地磁盘 PDF 原件路径（`file_path`，默认 `.data/disclosures/<sha256>.pdf`）、SHA-256、页数与解析状态（Wave 2 已移除 `raw_bytes` 与 `frozen_file` 触发器） | 内容哈希去重 |
 | `kv_cache`（Wave 1 按需新增） | 轻量缓存 | 极简通用带 TTL 键值表，存放需跨重启保留的 ETF 持仓/简报等轻缓存 | `PRIMARY KEY(key)` |
 | `chat_entry` | 永久留档 | 单一主对话 Append-Only 事件日志（消息、工具结果、卡片、用量与 `Handoff v2`） | `UNIQUE(conversation_id, seq)`, `GIN(fts_tsv)` |
 | `memory_document`（瘦身后） | 永久留档 | 1 张极简备忘录记忆表（1 份用户画像 + 少量核心条目；无候选审批与敏感词黑名单） | `UUIDv7`, `GIN(fts_tsv)` |
@@ -42,13 +42,13 @@
 
 ## Wave 1–4 待清理与合并的旧表清单
 
-> 当前 `main` 的 `001–010` 迁移共创建了 36 张表；以下冗余重表将在 Wave 2–4 逐步下线并归档删除，**严禁新代码继续向这些表写入或依赖它们**：
+> 当前迁移已演进至 `011_wave2_storage_slimming.sql`（已删除 `financial_metric_revision`、`public_web_document` 与 `announcement_document.raw_bytes`）；其余冗余重表将在 Wave 3–4 逐步下线并归档删除，**严禁新代码继续向这些表写入或依赖它们**：
 
-| 待清理旧表 | 原因 | 计划波次 |
+| 待清理旧表 | 原因 | 状态 / 计划波次 |
 | --- | --- | --- |
-| `financial_metric_revision`（及触发器） | 砍掉“历史复盘模式”与财报修订日记本，改用 `financial_metric_snapshot` 按需拉取 | Wave 2 |
-| `public_web_document` | 不再囤积全部失败/无关网页；仅最终引用的条目随报告证据快照留档 | Wave 2 |
-| `announcement_parent` / `announcement_chunk` 重复双写 | 取消公告默认向量 RAG 与整页抄两遍；长报告按页单份存储或直读本地解析结果 | Wave 2 |
+| `financial_metric_revision`（及触发器） | 砍掉“历史复盘模式”与财报修订日记本，改用 `financial_metric_snapshot` 按需拉取 | **已清理（Wave 2 · `011`）** |
+| `public_web_document` | 不再囤积全部失败/无关网页；仅最终引用的条目随报告证据快照留档 | **已清理（Wave 2 · `011`）** |
+| `announcement_parent` / `announcement_chunk` 重复双写 | 取消公告默认向量 RAG 与 PDF 整页双写（原文按页单写 `announcement_chunk`，`parent_id=NULL`） | **已停双写与默认向量化（Wave 2）** |
 | `operation_receipt`、`research_receipt` | 取消本地单人多租户级跨表幂等回执表 | Wave 2–3 |
 | `research_plan`、`research_plan_version`、`research_run`、`research_run_step`、`research_budget_ledger`、`research_report_section`、`research_evidence_snapshot` | 收敛为极简研究任务记录 + 结构化研报与引用证据快照（砍草稿版本锁与 5 维预算双账本） | Wave 3 |
 | `background_task`、`task_event`、`task_callback_outbox`、`task_callback_receipt`、`chat_run_lease` | 砍掉多机抢单、租约心跳与跨表消息箱，改进程内极简异步任务 | Wave 3 |
