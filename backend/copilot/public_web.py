@@ -8,10 +8,10 @@ import socket
 from datetime import datetime
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
 import httpx
 from bs4 import BeautifulSoup
-from psycopg.types.json import Jsonb
 
 from .deadline import remaining
 from .market import SHANGHAI
@@ -189,33 +189,12 @@ def web_items(db, listing, fetch, end):
                 "fetch_status": "fetch_failed",
                 "escalation_signals": [reason],
             }
-        keys = [
-            "requested_url",
-            "final_url",
-            "source_domain",
-            "source_name",
-            "title",
-            "published_at",
-            "published_precision",
-            "fetch_status",
-            "content_sha256",
-            "excerpt",
-        ]
-        with db.connect() as c:
-            row = c.execute(
-                "insert into public_web_document(symbol,"
-                + ",".join(keys)
-                + ",escalation_signals) values(%s,"
-                + ",".join(["%s"] * len(keys))
-                + ",%s) returning id",
-                (listing.symbol, *(page.get(k) for k in keys), Jsonb(page["escalation_signals"])),
-            ).fetchone()
         if not visible(page.get("published_at"), end, page["published_precision"]) or not page.get("title"):
             continue
         if not any(k in page["title"] + page["excerpt"] for k in (listing.name, listing.symbol[:6])):
             continue
         page.update(
-            document_id=str(row["id"]),
+            document_id=str(uuid4()),
             source_category="public_web",
             content_kind="web_page",
             paragraph_index=1,

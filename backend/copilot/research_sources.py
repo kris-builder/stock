@@ -8,9 +8,10 @@ from decimal import Decimal
 
 from .announcements import Announcements
 from .financial_source import REPORT_TYPES
-from .financials import compute_metric, growth_pct, visible_valuation
+from .financials import Financials, compute_metric, growth_pct, visible_valuation
 from .market import SHANGHAI as SH
 from .market import quote
+from .models import MarketError
 
 MARKET, FINANCE, ANN, NEWS, WEB = TOOLS = (
     "get_market_snapshot",
@@ -114,7 +115,6 @@ def financial(rows, end):
         and visible(x["published_at"], end, x.get("published_precision"))
         and x["source_url"]
         and x["source_title"]
-        and x["updated_at"] <= end
     }
     items = []
     for period, x in sorted(history.items(), reverse=True):
@@ -221,11 +221,13 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         ]
     if tool == FINANCE:
         with engine.db.connect() as c:
-            rows = c.execute(
-                """select (jsonb_populate_record(null::financial_metric_snapshot,payload||jsonb_build_object('updated_at',observed_at))).*
-             from financial_metric_revision where symbol=%s and observed_at<=%s and published_at<=%s order by observed_at,revision_seq""",
-                (sym, end, end),
-            ).fetchall()
+            rows = Financials._stored(c, sym)
+        financials = getattr(s, "financials", None)
+        if not Financials._fresh(rows) and getattr(financials, "source", None) is not None:
+            try:
+                rows = fetch(lambda: financials._reports(sym))
+            except (MarketError, OSError, RuntimeError, ValueError):
+                return []
         items = financial(rows, end)
         from .evidence import period_matches
 

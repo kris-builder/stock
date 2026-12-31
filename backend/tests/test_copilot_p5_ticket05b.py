@@ -69,20 +69,25 @@ def test_reject(q, draft):
 stack = wave.stack
 
 
-def test_upgrade_versions(stack):
+def test_upgrade_versions(stack, monkeypatch, tmp_path):
+    monkeypatch.setenv("COPILOT_DISCLOSURES_DIR", str(tmp_path))
     db = stack[1].database
     paths = sorted(Path("backend/copilot/migrations").glob("*.sql"))
     with db.connect() as c:
         c.execute("create table copilot_schema_migration(version text primary key)")
-        for p in paths[:-2]:
+        for p in paths[:-3]:
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','2024年年度报告','https://www.cninfo.com.cn','2025-03-15 00:00+08','来源：巨潮资讯网法定信息披露')""")
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
-    assert db.migrate() == ["009_research_sources.sql", "010_proactive_notifications.sql"]
+    assert db.migrate() == [
+        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql"
+    ]
+    assert db.migrate() == []
     with db.connect() as c:
+        c.execute(paths[-1].read_text(encoding="utf8"))
         assert (
             c.execute(
                 "select published_precision from announcement_directory where title='临时公告'"
@@ -102,12 +107,7 @@ def test_upgrade_versions(stack):
               on conflict(symbol,report_period) do update set revenue=excluded.revenue""",
                 (n,),
             )
-        assert [
-            r["v"]
-            for r in c.execute(
-                "select (payload->>'revenue')::numeric v from financial_metric_revision order by revision_seq"
-            )
-        ] == [1, 2, 1]
+        assert c.execute("select revenue from financial_metric_snapshot").fetchall() == [{"revenue": 1}]
     for v in ("first", "second"):
         store(db, row, "url", "url", v.encode(), [{"text": v, "tables": []}])
     with db.connect() as c:
@@ -117,19 +117,16 @@ def test_upgrade_versions(stack):
                 "select content_markdown from announcement_chunk where document_id is not null order by content_version"
             )
         ] == ["first", "second"]
-        assert (
-            c.execute(
-                "select count(*) n from financial_metric_revision where observed_at<=%s", (END,)
-            ).fetchone()["n"]
-            == 0
-        )
+        assert not c.execute("select 1 from announcement_parent where document_id is not null").fetchone()
+        docs = c.execute("select file_path from announcement_document order by content_version")
+        assert [Path(d["file_path"]).read_bytes() for d in docs] == [b"first", b"second"]
 
 
-def test_repost_and_conflict(stack, monkeypatch):
+def test_repost_and_conflict(monkeypatch):
+    from uuid import UUID
+
     from backend.copilot import public_web as web
 
-    db = stack[1].database
-    db.migrate()
     monkeypatch.setattr(web, "search", lambda *_: ["later", "first", "different"])
 
     def get(url):
@@ -144,10 +141,10 @@ def test_repost_and_conflict(stack, monkeypatch):
         }
 
     monkeypatch.setattr(web, "fetch_page", get)
-    assert {
-        r["requested_url"]
-        for r in web_items(db, Listing("300750.SZ", "宁德时代", "stock"), lambda f: f(), END)
-    } == {"first", "different"}
+    items = web_items(None, Listing("300750.SZ", "宁德时代", "stock"), lambda f: f(), END)
+    assert {r["requested_url"] for r in items} == {"first", "different"}
+    ids = {UUID(r["document_id"]) for r in items}
+    assert len(ids) == 2 and all(i.version == 4 for i in ids)
 
 
 def test_chat_tool_draft_and_wrong_issuer(stack):
@@ -361,19 +358,34 @@ def test_review_close(hour, allowed, monkeypatch):
 
 
 def test_review_cold(stack, monkeypatch):
-    from backend.copilot.research_sources import FINANCE, SH, collect
+    from datetime import date
+    from decimal import Decimal
+    from unittest.mock import Mock
+
+    from backend.copilot.financial_source import FinancialReport
+    from backend.copilot.research_sources import FINANCE, collect
 
     s = stack[1]
     s.ready()
-    monkeypatch.setattr(s.research, "call", lambda *_a, **_k: pytest.fail("wasted search"))
-    assert not collect(
-        s.research,
-        None,
-        {"as_of": datetime.now(SH), "symbol": "300750.SZ", "spec": {"scope": [FINANCE]}},
-        FINANCE,
-        "营收",
-        "gather",
+    report = FinancialReport(
+        date(2024, 12, 31), Decimal(120), None, None, None, None, None, None,
+        "test", "年报", "https://example.org", END.replace(day=1),
     )
+    source = Mock()
+    source.reports.return_value = [report]
+    monkeypatch.setattr(s.financials, "source", source)
+    call = Mock(side_effect=lambda _, fn, **usage: fn())
+    monkeypatch.setattr(s.research, "call", call)
+    run = {"as_of": END, "symbol": "300750.SZ", "spec": {"scope": [FINANCE]}}
+    for _ in range(2):
+        items = collect(s.research, None, run, FINANCE, "营收", "gather")
+        assert items[0]["metric"]["revenue"] == "120.00"
+    source.reports.assert_called_once_with(run["symbol"])
+    assert call.call_count == 1 and call.call_args.kwargs["searches"] == 1
+    with s.database.connect() as c:
+        c.execute("update financial_metric_snapshot set updated_at=now()-interval '2 days'")
+    assert collect(s.research, None, run, FINANCE, "营收", "gather")
+    assert source.reports.call_count == call.call_count == 2
 
 
 @pytest.mark.parametrize("encoding", [None, "IDENTITY", ""])
@@ -442,7 +454,9 @@ def test_review_directory(stack):
         )
 
 
-def test_review_intraday_reuse(stack, monkeypatch):
+def test_review_intraday_reuse(stack, monkeypatch, tmp_path):
+    from datetime import timedelta
+
     from backend.copilot import disclosures
     from backend.copilot.research_sources import SH
 
@@ -456,10 +470,33 @@ def test_review_intraday_reuse(stack, monkeypatch):
         values('300750.SZ','2024年年度报告','巨潮',%s,%s,'2025-03-15','date_only') returning *""",
             (url, url),
         ).fetchone()
-    store(db, row, url, url, b"old", [])
+    monkeypatch.setenv("COPILOT_DISCLOSURES_DIR", str(tmp_path))
+    pages = [{"text": "股票代码：300750 经营现金流增加", "tables": []}]
+    doc = store(db, row, url, url, b"old", pages)
     monkeypatch.setattr(disclosures, "download", lambda _: pytest.fail("refetched"))
-    monkeypatch.setattr(disclosures, "extract", lambda *_: [])
-    disclosures.original(db, s, row["symbol"], "2024年报现金流", datetime.now(SH), lambda f: f())
+
+    def parse(raw, year):
+        assert raw == b"old" and year == 2024
+        return pages
+
+    monkeypatch.setattr(disclosures, "extract", parse)
+    end = datetime.now(SH) + timedelta(minutes=1)
+    (hit,) = disclosures.original(db, s, row["symbol"], "2024年报现金流", end, lambda f: f())
+    assert hit["document_id"] == str(doc["id"]) and hit["page_number"] == 1
+    assert "现金流增加" in hit["excerpt"]
+
+    # Metadata from before the storage migration can be repaired in place.
+    with db.connect() as c:
+        c.execute("update announcement_document set file_path=null where id=%s", (doc["id"],))
+    path = tmp_path / (doc["content_sha256"] + ".pdf")
+    path.unlink()
+    monkeypatch.setattr(disclosures, "download", lambda _: (b"old", url))
+    (repaired,) = disclosures.original(db, s, row["symbol"], "2024年报现金流", end, lambda f: f())
+    assert repaired["document_id"] == hit["document_id"]
+    with db.connect() as c:
+        restored = c.execute("select * from announcement_document").fetchone()
+        assert disclosures.read_pdf(restored) == b"old"
+        assert c.execute("select count(*) n from announcement_chunk").fetchone()["n"] == 1
 
 
 def test_review_timeout():

@@ -115,19 +115,21 @@ class Research(Budget):
         execute_graph(self, t)
 
     def attachment(self, owner, report_id, document_id):
+        from .disclosures import read_pdf
+
         with self.db.connect() as c:
             report = owned(c, "research_report", owner, report_id)
             if not any(
-                ref.get("document_id") == document_id and ref.get("cell")
+                ref.get("document_id") == document_id and (ref.get("cell") or ref.get("page_number"))
                 for ref in report["content"]["evidence_refs"]
             ):
                 missing()
             doc = c.execute(
-                """select raw_bytes from announcement_document
+                """select file_path,content_sha256 from announcement_document
                 where id=%s and parse_status='parsed'""",
                 (uid(document_id),),
             ).fetchone()
-            return bytes(doc["raw_bytes"]) if doc else missing()
+        return read_pdf(doc) or missing()
 
     def write(self, owner, action, id, data, key, *, context=None):
         from .runs import check_context
@@ -438,7 +440,7 @@ class Research(Budget):
                 if c.execute(
                     """select 1 where exists(select from announcement_directory where symbol=%s and published_at>%s)
                   or exists(select from announcement_parent where symbol=%s and published_at>%s)
-                  or exists(select from financial_metric_revision where symbol=%s and (observed_at>%s or published_at>%s))
+                  or exists(select from financial_metric_snapshot where symbol=%s and (updated_at>%s or published_at>%s))
                   or exists(select from market_bar_cache where symbol=%s and (trade_date+time '15:00') at time zone 'Asia/Shanghai'>%s
                   and (trade_date<>(now() at time zone 'Asia/Shanghai')::date or (now() at time zone 'Asia/Shanghai')::time>=time '15:00'))""",
                     (
