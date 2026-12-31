@@ -35,6 +35,7 @@ from .chat_store import (
     input_tokens,
 )
 from .chat_store import env_int as _env_int
+from .deadline import deadline_monotonic, turn_deadline
 from .guardrails import (
     HISTORY_TOOLS,
     PERSONAL_TOOLS,
@@ -47,6 +48,7 @@ from .guardrails import (
 )
 from .mcp_server import CopilotToolbox, ToolExecutionContext
 from .runs import conversation_for
+from .tool_registry import TOOL_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -57,21 +59,6 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_MAX_TOOL_CALLS = 16
 DEFAULT_LLM_MAX_ATTEMPTS = 3
 RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
-
-TOOL_LABELS = {
-    "start_stock_research": "正在委派研究",
-    "continue_research": "正在追加调查",
-    "cancel_research": "正在请求停止",
-    "get_research_status": "正在查找研究任务",
-    "list_research_reports": "正在查找已有报告",
-    "read_research_report": "正在核验报告章节",
-    "search_symbol": "正在检索证券代码与名称...",
-    "get_market_snapshot": "正在核对历史行情走势...",
-    "get_financial_metrics": "正在查阅财务指标或基金持仓分布...",
-    "search_announcements": "正在检索公开公告与相关资讯...",
-    "get_watchlist_brief": "正在整理盘后自选异动简报...",
-    "get_market_news": "正在查阅最新权威财经快讯...",
-}
 
 SYSTEM_PROMPT = (
     "你是严谨客观的个人投研搭子，职责是基于公开行情、确定性财务指标、ETF 持仓与行业分布、公开公告及权威财经快讯，帮助用户整理分析框架与事实依据。\n"
@@ -868,6 +855,9 @@ class CopilotAgent:
 
             # Phase 2 (parallel): execute all approved tools concurrently; emit tool_end on this thread
             # via as_completed() so LangGraph's runnable ContextVar is preserved while streaming live.
+            # ThreadPoolExecutor does not inherit the turn's ContextVar on Python 3.11.
+            expires_at = deadline_monotonic.get()
+
             def _run_one(item: tuple[int, dict[str, Any], Any]) -> tuple[int, dict[str, Any], list[str], list[dict[str, str]], dict[str, Any]]:
                 idx, call, decision = item
                 tool_call_id = call["id"]
@@ -879,7 +869,11 @@ class CopilotAgent:
                     kwargs = {"context": execution_context} if tool_name in HISTORY_TOOLS else {}
                     if tool_name in PERSONAL_TOOLS:
                         kwargs["context"] = replace(execution_context, tool_call_id=tool_call_id)
-                    res = self.toolbox.execute(tool_name, decision.args, **kwargs)
+                    token = deadline_monotonic.set(expires_at)
+                    try:
+                        res = self.toolbox.execute(tool_name, decision.args, **kwargs)
+                    finally:
+                        deadline_monotonic.reset(token)
                 except Exception as exc:
                     logger.debug("Provider failed",exc_info=True)
                     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
@@ -1137,6 +1131,7 @@ class CopilotAgent:
                     turn, ChatEntry("turn_failed", payload={"error": code, "reason": type(exc).__name__}, usage=usage))
             yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
 
+    @turn_deadline
     def _turn_events(self, message, symbol, session_id, turn: ChatTurn, started, usage):
         run_id = turn.turn_id
         yield "agent_start", {

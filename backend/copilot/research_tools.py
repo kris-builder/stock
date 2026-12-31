@@ -1,9 +1,8 @@
-"""Typed argument builders shared by FastMCP and the graph guardrail."""
+"""Typed research tool arguments and chat receipts."""
 
 import json
 import re
 from datetime import date
-from functools import wraps
 from typing import Annotated, Literal
 
 from pydantic import Field, validate_call
@@ -103,18 +102,6 @@ def arguments(name, args):
         if values.get(key):
             date.fromisoformat(values[key])
     return {k: v for k, v in values.items() if v is not None}
-
-
-def register(mcp, toolbox, context):
-    def bind(fn):
-        @wraps(fn)
-        def invoke(**kwargs):
-            return toolbox.execute(fn.__name__, kwargs, context=context).data
-
-        return invoke
-
-    for fn in (READ | WRITE).values():
-        mcp.tool()(bind(fn))
 
 
 def batch_receipt(slot_messages, message):

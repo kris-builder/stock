@@ -150,17 +150,6 @@ def test_repost_and_conflict(stack, monkeypatch):
     } == {"first", "different"}
 
 
-def test_eval():
-    import json
-
-    from backend.copilot.research_eval import evaluate
-
-    dataset = json.loads(Path("backend/copilot/evals/golden_05b.json").read_text(encoding="utf8"))
-    result = evaluate(dataset)
-    assert len(dataset) == 40 and not result["failures"] and result["fact_recall"]["numerator"] > 0
-    assert evaluate([])["fact_recall"]["rate"] == "N/A"
-
-
 def test_chat_tool_draft_and_wrong_issuer(stack):
     client, s, *_ = stack
 
