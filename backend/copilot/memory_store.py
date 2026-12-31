@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
-from redis.exceptions import LockNotOwnedError
 
 from backend.copilot.models import MarketError
 
@@ -21,6 +20,7 @@ from .chat_store import (
     env_int,
     estimate_tokens,
 )
+from .local_runtime import LocalLockNotOwnedError
 from .market import SHANGHAI
 
 OWNER = "default"
@@ -62,10 +62,10 @@ def _check_version(actual, expected):
 
 
 class MemoryStore:
-    def __init__(self, database, cache_redis, lock_redis, dreaming_llm):
+    def __init__(self, database, cache, locks, dreaming_llm):
         self.database = database
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.dreaming_llm = dreaming_llm
 
     @staticmethod
@@ -434,12 +434,12 @@ class MemoryStore:
 
     def dreaming(self, conversation, *, force=False, trigger=False):
         cooldown = f"cooldown:dreaming:{conversation}"
-        lock = self.lock_redis.lock(f"lock:dreaming:{conversation}",
+        lock = self.locks.lock(f"lock:dreaming:{conversation}",
                                     timeout=env_int("COPILOT_DREAMING_LOCK_TTL_SECONDS", 120))
         if not lock.acquire(blocking=False):
             return {"status": "busy"}
         try:
-            if not force and self.cache_redis.exists(cooldown):
+            if not force and self.cache.exists(cooldown):
                 return {"status": "cooldown"}
             with self.database.connect() as conn:
                 self.lock(conn)
@@ -545,12 +545,12 @@ class MemoryStore:
                     except MarketError as exc:
                         if exc.code != "MEMORY_REVOKED":
                             raise
-                self.cache_redis.delete(cooldown)
+                self.cache.delete(cooldown)
             return {"status": "ok", "last_processed_seq": rows[-1]["seq"]}
         finally:
             try:
                 lock.release()
-            except LockNotOwnedError:
+            except LocalLockNotOwnedError:
                 pass
 
     @staticmethod
@@ -606,7 +606,7 @@ class MemoryStore:
             maximum = env_int("COPILOT_DREAMING_MAX_BACKOFF_SECONDS", 3600)
             base = env_int("COPILOT_DREAMING_RETRY_COOLDOWN_SECONDS", 300)
             delay = min(maximum, base << min(failures - 1, maximum.bit_length()))
-            self.cache_redis.set(cooldown, "1", ex=delay)
+            self.cache.set(cooldown, "1", ex=delay)
         return {"status": "failed", "retry_after_seconds": delay}
     @staticmethod
     def revoked_turns(conn, conversation, sources):

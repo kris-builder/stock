@@ -180,8 +180,6 @@ def cashflow(s, conv):
 
 def main():
     load_dotenv(Path(__file__).resolve().parents[2] / "stock" / ".env.local")
-    db = int(os.getenv("COPILOT_SMOKE_REDIS_DB", "13"))
-    assert db == 13
     os.environ["COPILOT_SYMBOL_NEWS_SYNC_LIMIT"] = "0"
     # Isolate chat and research costs from unrelated asynchronous personal-memory synthesis.
     os.environ["COPILOT_DREAMING_MIN_NEW_TURNS"] = "10"
@@ -192,13 +190,10 @@ def main():
         try:
             s = CopilotService(
                 make_conninfo(url, options=f"-c search_path={schema},public"),
-                f"redis://127.0.0.1:6379/{db}",
-                f"redis://127.0.0.1:6380/{db}",
                 chat_llm=Metered(),
                 announcement_source=AKShareAnnouncementSync(),
             )
             s.ready()
-            assert s.cache_redis.ping() and s.lock_redis.ping()
             s.research.default_policy = ResearchAutonomyPolicy(enabled=True)
             try:
                 rid = exercise(s, schema)

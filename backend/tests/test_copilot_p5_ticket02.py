@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from test_copilot_p4_wave1 import redis_urls, stack
+from test_copilot_p4_wave1 import stack
 from test_copilot_p5_ticket01r import send
 
 

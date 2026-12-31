@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from decimal import Decimal
 from threading import Barrier, Event, Lock
-from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -16,8 +15,9 @@ from psycopg.conninfo import make_conninfo
 
 from backend.app import create_app
 from backend.copilot.catalog import canonical_symbol
+from backend.copilot.local_runtime import LocalCache, LocalLockManager
 from backend.copilot.market import SHANGHAI, expires_at
-from backend.copilot.service import DEFAULT_REDIS_LOCK_URL, DEFAULT_REDIS_URL, CopilotService
+from backend.copilot.service import CopilotService
 from backend.copilot.sources import AKShareBars, BaostockBars, Listing, SourceFailure
 from backend.copilot.models import Bar
 
@@ -64,48 +64,22 @@ class BarsFixture:
         ]
 
 
-def redis_test_url(url):
-    parsed = urlsplit(url)
-    db = int(os.getenv("COPILOT_TEST_REDIS_DB", "14"))
-    if not 1 <= db <= 15:
-        raise ValueError("Use an isolated Redis test database from 1 to 15")
-    options = [(name, value) for name, value in parse_qsl(parsed.query) if name != "db"]
-    return parsed._replace(path=f"/{db}", query=urlencode(options)).geturl()
-
-
 @pytest.fixture
-def redis_urls():
-    return (
-        redis_test_url(os.getenv("REDIS_URL") or DEFAULT_REDIS_URL),
-        redis_test_url(os.getenv("REDIS_LOCK_URL") or DEFAULT_REDIS_LOCK_URL),
-    )
-
-
-@pytest.fixture
-def stack(tmp_path, redis_urls):
+def stack(tmp_path):
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
-        pytest.skip("Wave 1 integration needs DATABASE_URL and two Redis instances")
+        pytest.skip("Wave 1 integration needs DATABASE_URL")
     schema = "copilot_test_" + uuid4().hex
     with psycopg.connect(database_url, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         test_database = make_conninfo(database_url, options=f"-c search_path={schema},public")
-        # The dedicated test Redis DB keeps production and live smoke caches isolated.
         primary, fallback = BarsFixture(), BarsFixture()
-        service = CopilotService(test_database, *redis_urls, catalog_source=CatalogFixture(),
+        service = CopilotService(test_database, catalog_source=CatalogFixture(),
                                  bar_sources=(primary, fallback))
-        keys = ["lock:sync:catalog", "catalog:refresh_ok", "catalog:refresh_failed"]
-        for symbol in SYMBOLS:
-            keys.extend([f"quote:snap:{symbol}", f"lock:sync:{symbol}"])
-            keys.extend(f"quote:retry:{symbol}:{adjust}" for adjust in ("qfq", "raw"))
         try:
-            service.cache_redis.delete(*keys)
-            service.lock_redis.delete(*keys)
             with TestClient(create_app(tmp_path, copilot=service)) as client:
                 yield client, service, primary, fallback
         finally:
-            service.cache_redis.delete(*keys)
-            service.lock_redis.delete(*keys)
             service.close()
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
@@ -176,7 +150,7 @@ def test_watchlist_search_bars_and_receipts(stack):
         assert conflict.status_code == 409
         assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
         bars = client.get(PREFIX + f"/market/bars/{code}", params={"days": 1}).json()
-        assert bars["source"] == "redis_cache"
+        assert bars["source"] == "local_cache"
         assert bars["asset_type"] == ("etf" if code == "510300" else "stock")
         assert len(bars["bars"]) == 1
         assert bars["bars"][0]["close"] == "11.123"
@@ -201,9 +175,9 @@ def test_watchlist_search_bars_and_receipts(stack):
     assert not fallback.calls
 
 
-def test_five_concurrent_cache_misses_use_one_upstream_call(stack, tmp_path, redis_urls):
+def test_five_concurrent_cache_misses_use_one_upstream_call(stack, tmp_path):
     client, service, primary, fallback = stack
-    other = CopilotService(service.database.url, *redis_urls,
+    other = CopilotService(service.database.url, cache=service.cache, locks=service.locks,
                            catalog_source=CatalogFixture(), bar_sources=(primary, fallback))
     symbol = "688981.SH"
     path = PREFIX + f"/market/bars/{symbol}"
@@ -222,15 +196,15 @@ def test_five_concurrent_cache_misses_use_one_upstream_call(stack, tmp_path, red
     payloads = [response.json() for response in responses]
     assert all(item["bars"] == payloads[0]["bars"] for item in payloads)
     assert primary.calls == [(symbol, "stock", "qfq")] and not fallback.calls
-    assert 0 < service.cache_redis.ttl(f"quote:snap:{symbol}")
-    assert not service.lock_redis.exists(f"lock:sync:{symbol}")
-    assert client.get(path, params={"days": 2}).json()["source"] == "redis_cache"
-    service.cache_redis.delete(f"quote:snap:{symbol}")
+    assert 0 < service.cache.ttl(f"quote:snap:{symbol}")
+    assert not service.locks.exists(f"lock:sync:{symbol}")
+    assert client.get(path, params={"days": 2}).json()["source"] == "local_cache"
+    service.cache.delete(f"quote:snap:{symbol}")
     assert client.get(path, params={"days": 2}).json()["source"] == "postgres_cache"
     assert len(primary.calls) == 1
     assert client.get(path, params={"days": 2, "adjust": "raw"}).json()["adjust"] == "raw"
     assert primary.calls[-1] == (symbol, "stock", "raw")
-    assert client.get(path, params={"days": 2}).json()["source"] == "redis_cache"
+    assert client.get(path, params={"days": 2}).json()["source"] == "local_cache"
 
 
 def test_concurrent_idempotency_claim_is_atomic(stack):
@@ -297,14 +271,14 @@ def test_older_upstream_bars_cannot_replace_cached_trade_date(stack):
     initial = client.get(path).json()
     with service.database.connect() as conn:
         conn.execute("UPDATE market_bar_sync SET expires_at = now() - interval '1 second'")
-    service.cache_redis.delete(f"quote:snap:{symbol}")
+    service.cache.delete(f"quote:snap:{symbol}")
     primary.date_lag = fallback.date_lag = 1
 
     response = client.get(path)
     assert response.status_code == 200
     assert response.json()["as_of"] == initial["as_of"]
     assert response.json()["bars"] == initial["bars"]
-    assert not service.cache_redis.exists(f"quote:snap:{symbol}")
+    assert not service.cache.exists(f"quote:snap:{symbol}")
     assert len(primary.calls) == 2 and len(fallback.calls) == 1
 
 
@@ -314,7 +288,7 @@ def test_post_close_cache_retries_while_todays_bar_is_missing():
     assert expires_at(now, now.date()) == datetime(2026, 12, 14, 9, 30, tzinfo=SHANGHAI)
 
 
-def test_lost_redis_lock_does_not_repeat_upstream_call(stack):
+def test_lost_local_lock_does_not_repeat_upstream_call(stack):
     client, service, primary, fallback = stack
     symbol = "688981.SH"
     path = PREFIX + f"/market/bars/{symbol}"
@@ -322,23 +296,18 @@ def test_lost_redis_lock_does_not_repeat_upstream_call(stack):
     with ThreadPoolExecutor(max_workers=2) as pool:
         original = pool.submit(client.get, path)
         assert primary.called.wait(5)
-        assert service.lock_redis.delete(f"lock:sync:{symbol}")
+        assert service.locks.exists(f"lock:sync:{symbol}")
+        service.locks.flushdb()  # Lose the active lease in this isolated runtime.
         duplicate = pool.submit(client.get, path)
         assert original.result(10).status_code == 200
         assert duplicate.result(10).status_code == 200
     assert len(primary.calls) == 1 and not fallback.calls
 
 
-def test_quote_cache_and_sync_lock_use_different_redis_instances(stack):
+def test_quote_cache_and_sync_lock_use_separate_stores(stack):
     client, service, primary, _ = stack
-    cache, locks = service.cache_redis, service.lock_redis
-    assert cache.info("server")["run_id"] != locks.info("server")["run_id"]
-    assert cache.config_get("maxmemory", "maxmemory-policy") == {
-        "maxmemory": str(256 * 1024**2), "maxmemory-policy": "allkeys-lru",
-    }
-    assert locks.config_get("maxmemory", "maxmemory-policy") == {
-        "maxmemory": str(64 * 1024**2), "maxmemory-policy": "noeviction",
-    }
+    cache, locks = service.cache, service.locks
+    assert cache is not locks
 
     symbol = "600519.SH"
     lock_key = f"lock:sync:{symbol}"
@@ -358,22 +327,20 @@ def test_quote_cache_and_sync_lock_use_different_redis_instances(stack):
 
     assert cache.exists(quote_key)
     assert not locks.exists(quote_key, lock_key)
-    with cache.lock(lock_key, timeout=10):
-        assert client.get(path).json()["items"][0]["cache_status"] == "fresh"
+    cache.set(lock_key, "unrelated", ex=10)
+    assert client.get(path).json()["items"][0]["cache_status"] == "fresh"
 
     assert client.get(PREFIX + "/symbols/search", params={"q": "600519"}).status_code == 200
     assert cache.exists("catalog:refresh_ok")
     assert not locks.exists("catalog:refresh_ok")
 
 
-def test_default_bar_source_order_and_redis_endpoints(monkeypatch):
+def test_default_bar_source_order_and_local_runtime(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://127.0.0.1/copilot")
-    monkeypatch.delenv("REDIS_URL", raising=False)
-    monkeypatch.delenv("REDIS_LOCK_URL", raising=False)
     service = CopilotService.from_environment()
     try:
         assert tuple(map(type, service.market.sources)) == (BaostockBars, AKShareBars)
-        assert service.cache_redis.connection_pool.connection_kwargs["port"] == 6379
-        assert service.lock_redis.connection_pool.connection_kwargs["port"] == 6380
+        assert isinstance(service.cache, LocalCache)
+        assert isinstance(service.locks, LocalLockManager)
     finally:
         service.close()

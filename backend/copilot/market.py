@@ -7,14 +7,13 @@ from math import ceil
 from zoneinfo import ZoneInfo
 
 from psycopg.errors import QueryCanceled
-from redis import Redis
-from redis.exceptions import LockNotOwnedError
 
 from backend.copilot.models import Adjustment, MarketError
 
 from .catalog import infer_asset_type
 from .db import CopilotDatabase
 from .deadline import remaining
+from .local_runtime import LocalCache, LocalLockManager, LocalLockNotOwnedError
 from .sources import BarSource, Listing, load_bars
 
 logger = logging.getLogger(__name__)
@@ -54,10 +53,10 @@ def expires_at(now: datetime, latest_day: date) -> datetime:
 
 
 class MarketCache:
-    def __init__(self, database: CopilotDatabase, cache_redis: Redis, lock_redis: Redis, sources: tuple[BarSource, ...]):
+    def __init__(self, database: CopilotDatabase, cache: LocalCache, locks: LocalLockManager, sources: tuple[BarSource, ...]):
         self.database = database
-        self.cache_redis = cache_redis
-        self.lock_redis = lock_redis
+        self.cache = cache
+        self.locks = locks
         self.sources = sources
 
     @staticmethod
@@ -79,7 +78,7 @@ class MarketCache:
         cached = self._current(symbol, days, adjust)
         if cached is None:
             # AKShare and BaoStock subprocesses have a combined 80s bound.
-            lock = self.lock_redis.lock(self.lock_key(symbol), timeout=100, blocking_timeout=remaining(85))
+            lock = self.locks.lock(self.lock_key(symbol), timeout=100, blocking_timeout=remaining(85))
             if not lock.acquire():
                 raise MarketError(503, "DATA_SOURCE_UNAVAILABLE", "Market data sync is busy")
             try:
@@ -89,8 +88,8 @@ class MarketCache:
             finally:
                 try:
                     lock.release()
-                except LockNotOwnedError:
-                    logger.warning("Redis sync lock ownership was lost for %s", symbol)
+                except LocalLockNotOwnedError:
+                    logger.warning("Local sync lock ownership was lost for %s", symbol)
 
         source, bars = cached
         return {
@@ -99,7 +98,7 @@ class MarketCache:
         }
 
     def _sync_guarded(self, listing: Listing, days: int, adjust: Adjustment):
-        # Fence writers if the Redis lease expires or is lost on restart,
+        # Fence writers if the local lease expires,
         # without keeping a SQL transaction open during the upstream request.
         with self.database.connect(autocommit=True) as session:
             session.execute("select set_config('statement_timeout',%s,false)", (str(max(1,int(remaining(85)*1000))),))
@@ -114,11 +113,11 @@ class MarketCache:
 
     def _current(self, symbol: str, days: int, adjust: Adjustment):
         now = datetime.now(UTC)
-        raw = self.cache_redis.hget(self.cache_key(symbol), adjust)
+        raw = self.cache.hget(self.cache_key(symbol), adjust)
         if raw:
             entry = json.loads(raw)
             if entry["covered_days"] >= days and entry["expires_at"] > now.timestamp():
-                return "redis_cache", entry["bars"]
+                return "local_cache", entry["bars"]
 
         state, bars = self._stored(symbol, adjust)
         if state and bars and state["covered_days"] >= days and state["expires_at"] > now:
@@ -148,7 +147,7 @@ class MarketCache:
         ttl = max(1, ceil(expiry - datetime.now(UTC).timestamp()))
         entry = {"covered_days": state["covered_days"], "expires_at": expiry, "bars": bars}
         key = self.cache_key(symbol)
-        with self.cache_redis.pipeline() as pipe:
+        with self.cache.pipeline() as pipe:
             # Store each adjustment independently while expiring the shared hash
             # after the longest-lived entry. Entries also carry their own expiry.
             pipe.hset(key, adjust, json.dumps(entry))
@@ -159,7 +158,7 @@ class MarketCache:
     def _sync(self, listing: Listing, days: int, adjust: Adjustment):
         symbol = listing.symbol
         retry_key = f"quote:retry:{symbol}:{adjust}"
-        retry = self.cache_redis.get(retry_key)
+        retry = self.cache.get(retry_key)
         if retry is not None:
             return self._stale_or_error(symbol, days, adjust, int(retry))
 
@@ -174,7 +173,7 @@ class MarketCache:
                 latest_day=date.fromisoformat(old_bars[-1]["trade_date"]) if old_bars else None,
             )
         except MarketError as exc:
-            self.cache_redis.set(retry_key, exc.status, ex=20)
+            self.cache.set(retry_key, exc.status, ex=20)
             return self._stale_or_error(symbol, days, adjust, exc.status)
 
         expiry = expires_at(datetime.now(UTC), bars[-1].trade_date)

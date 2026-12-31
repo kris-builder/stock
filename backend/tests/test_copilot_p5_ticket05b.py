@@ -66,7 +66,7 @@ def test_reject(q, draft):
     assert publish_text("你好", "你好呀！", [], None)[0] == "你好呀！"
 
 
-stack, redis_urls = wave.stack, wave.redis_urls
+stack = wave.stack
 
 
 def test_upgrade_versions(stack):

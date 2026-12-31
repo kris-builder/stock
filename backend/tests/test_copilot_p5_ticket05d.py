@@ -8,7 +8,7 @@ from backend.copilot.mcp_server import ToolExecutionContext
 from backend.copilot.research_sources import TOOLS
 from backend.copilot.models import MarketError
 
-stack, redis_urls = a.stack, a.redis_urls
+stack = a.stack
 ARGS = {"symbol": "300750.SZ", "objective": "海外竞争优势", "questions": ["行情"]}
 START = "start_stock_research"
 

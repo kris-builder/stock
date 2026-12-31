@@ -9,7 +9,7 @@ import test_copilot_p4_wave1 as wave1
 from backend.copilot.api import get_owner_id
 from backend.copilot.goals import next_time
 
-redis_urls, stack = wave1.redis_urls, wave1.stack
+stack = wave1.stack
 P = "/api/copilot"
 TASK = {"task_type": "eod_brief", "payload": {"trade_date": "2026-12-15"}}
 GOAL = {
@@ -229,7 +229,7 @@ def test_atomic_rollback_and_recovery(stack, monkeypatch):
 
     _, s, *_ = stack
     s.ready()
-    assert s.cache_redis.info()["run_id"] != s.lock_redis.info()["run_id"]
+    assert s.runs.locks is s.locks and s.locks is not s.cache
     with monkeypatch.context() as m:
 
         def crash(*args):
@@ -393,14 +393,14 @@ def test_stuck_slot_background_independent(stack, monkeypatch):
         release.set()
 
 
-def _cancel_in_process(database_url, redis_urls, run):
+def _cancel_in_process(database_url, run):
     import os
 
     from backend.copilot.service import CopilotService
 
     if run is None:
         return os.getpid()
-    service = CopilotService(database_url, *redis_urls)
+    service = CopilotService(database_url)
     try:
         result = service.runs.cancel("default", run)
         return result["status"], time.perf_counter()
@@ -409,7 +409,7 @@ def _cancel_in_process(database_url, redis_urls, run):
 
 
 @pytest.mark.parametrize("midstream", [False, True])
-def test_sdk_blocked_socket(stack, monkeypatch, midstream, redis_urls):
+def test_sdk_blocked_socket(stack, monkeypatch, midstream):
     import json
     import os
     import threading
@@ -455,14 +455,14 @@ def test_sdk_blocked_socket(stack, monkeypatch, midstream, redis_urls):
     try:
         with ThreadPoolExecutor(1) as pool, ProcessPoolExecutor(1, mp_context=get_context("spawn")) as remote:
             # Import the worker module before timing a request to a running process.
-            assert remote.submit(_cancel_in_process, None, None, None).result(timeout=30) != os.getpid()
+            assert remote.submit(_cancel_in_process, None, None).result(timeout=30) != os.getpid()
             stream = s.agent.stream_chat("hello", conversation_id="sdk")
             run = json.loads(next(stream).split("data:")[1])["run_id"]
             job = pool.submit(list, stream)
             assert started.wait(5)
             time.sleep(0.1)
             start = time.perf_counter()
-            status, accepted = remote.submit(_cancel_in_process, s.database.url, redis_urls, run).result(
+            status, accepted = remote.submit(_cancel_in_process, s.database.url, run).result(
                 timeout=5
             )
             assert status == "running"

@@ -19,7 +19,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstraints
-from redis.exceptions import RedisError
 
 from backend.copilot.models import Adjustment, MarketError
 
@@ -122,7 +121,7 @@ class CopilotRoute(APIRoute):
                 details = [{"field": list(item["loc"]), "message": item["msg"]} for item in exc.errors()]
                 return error_response(400, "INVALID_SYMBOL" if invalid_symbol else "INVALID_REQUEST",
                                       "Request validation failed", details)
-            except (psycopg.OperationalError, RedisError):
+            except psycopg.OperationalError:
                 logger.exception("Copilot storage unavailable")
                 return error_response(503, "DATA_SOURCE_UNAVAILABLE", "Copilot storage is unavailable")
 

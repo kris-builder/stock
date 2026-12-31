@@ -498,10 +498,10 @@ class Proactive:
                 ),
                 "raw",
             )
-            if self.s.cache_redis.exists(f"quote:retry:{sym}:raw"):
+            if self.s.cache.exists(f"quote:retry:{sym}:raw"):
                 raise RuntimeError("stale quote")
         if kinds - {"price_anomaly"} and self.s.announcements.sync_source:
-            with self.s.lock_redis.lock("lock:watch:ann:" + sym, timeout=120, blocking_timeout=1):
+            with self.s.locks.lock("lock:watch:ann:" + sym, timeout=120, blocking_timeout=1):
                 end = datetime.now(SH).date()
                 entries = self.s.announcements.sync_source.fetch(
                     sym,

@@ -12,7 +12,7 @@ from backend.copilot.api import get_owner_id
 from backend.copilot.mcp_server import ToolExecutionContext
 from backend.copilot.memory_store import _fingerprint
 from backend.copilot.models import MarketError
-from test_copilot_p4_wave1 import redis_urls, stack
+from test_copilot_p4_wave1 import stack
 
 ROOT = "/api/copilot/memory"
 V1 = {"expected_version": 1}
