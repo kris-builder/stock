@@ -81,13 +81,6 @@ ORDER BY fused.score DESC, a.published_at DESC, a.id
 LIMIT %(limit)s
 """
 
-FETCH_PARENTS = """
-SELECT id, content_markdown, has_table
-FROM announcement_parent
-WHERE id = ANY(%(parent_ids)s::uuid[])
-"""
-
-
 def _embedding_inputs(title, children):
     return [
         f"{title}\n{child.section_path}\n{child.markdown}" if child.section_path else f"{title}\n{child.markdown}"
@@ -212,24 +205,13 @@ class Announcements:
                     DELETE FROM announcement_chunk
                     WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
                 """, document)
-                conn.execute("""
-                    DELETE FROM announcement_parent
-                    WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
-                """, document)
                 child_rows = []
                 vec_cursor = 0
-                for parent_idx, group in enumerate(parent_groups):
-                    parent_row = conn.execute("""
-                        INSERT INTO announcement_parent
-                            (symbol, title, source_url, published_at, source_name, parent_index, section_path, content_markdown, has_table)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        RETURNING id
-                    """, (*document, item.source_name, parent_idx, group.parent.section_path, group.parent.markdown, group.parent.has_table)).fetchone()
-                    parent_id = parent_row["id"]
+                for group in parent_groups:
                     for child in group.children:
                         vector = doc_vectors[vec_cursor]
                         child_rows.append((
-                            *document, item.source_name, vec_cursor, parent_id, child.section_path,
+                            *document, item.source_name, vec_cursor, child.section_path,
                             child.markdown, child.has_table, vector or saved_vectors.get(child.markdown),
                         ))
                         vec_cursor += 1
@@ -237,7 +219,7 @@ class Announcements:
                     cursor.executemany("""
                         INSERT INTO announcement_chunk
                             (symbol, title, source_url, published_at, source_name, chunk_index, parent_id, section_path, content_markdown, has_table, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                        VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, %s::vector)
                     """, child_rows)
                 total_chunks += len(child_rows)
         return total_chunks
@@ -255,9 +237,6 @@ class Announcements:
             if receipt is not None:
                 return receipt
 
-        # Mirror LangChain ParentDocumentRetriever._split_docs_for_adding:
-        # split into broad parent docs (stored in announcement_parent) and focused child chunks
-        # (embedded and indexed in announcement_chunk with parent_id FK).
         parent_groups = split_parent_child(content_markdown)
         flat_children = [child for group in parent_groups for child in group.children]
         vectors = (
@@ -268,13 +247,11 @@ class Announcements:
 
         with self.database.connect() as conn:
             if key is not None:
-                new_receipt = conn.execute("""
-                    INSERT INTO operation_receipt (actor_scope, idempotency_key, request_hash, response_body)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (actor_scope, idempotency_key) DO NOTHING RETURNING id
-                """, (INGEST_SCOPE, key, fingerprint, Jsonb(result))).fetchone()
-                if new_receipt is None:
-                    return self._receipt(conn, key, fingerprint)
+                cache_key = f"idem:{INGEST_SCOPE}:{key}"
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (cache_key,))
+                existing = self._receipt(conn, key, fingerprint)
+                if existing is not None:
+                    return existing
 
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("copilot:announcement:" + identity,))
             # Keep usable vectors for unchanged child chunks when the embedding gateway is unavailable.
@@ -291,25 +268,14 @@ class Announcements:
                 DELETE FROM announcement_chunk
                 WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
             """, document)
-            conn.execute("""
-                DELETE FROM announcement_parent
-                WHERE document_id IS NULL AND symbol = %s AND title = %s AND source_url = %s AND published_at = %s
-            """, document)
 
             child_rows = []
             vec_cursor = 0
-            for parent_idx, group in enumerate(parent_groups):
-                parent_row = conn.execute("""
-                    INSERT INTO announcement_parent
-                        (symbol, title, source_url, published_at, source_name, parent_index, section_path, content_markdown, has_table)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id
-                """, (*document, source_name, parent_idx, group.parent.section_path, group.parent.markdown, group.parent.has_table)).fetchone()
-                parent_id = parent_row["id"]
+            for group in parent_groups:
                 for child in group.children:
                     vector = vectors[vec_cursor]
                     child_rows.append((
-                        *document, source_name, vec_cursor, parent_id, child.section_path,
+                        *document, source_name, vec_cursor, child.section_path,
                         child.markdown, child.has_table, vector or saved_vectors.get(child.markdown),
                     ))
                     vec_cursor += 1
@@ -318,21 +284,31 @@ class Announcements:
                 cursor.executemany("""
                     INSERT INTO announcement_chunk
                         (symbol, title, source_url, published_at, source_name, chunk_index, parent_id, section_path, content_markdown, has_table, embedding)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                    VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, %s::vector)
                 """, child_rows)
+            if key is not None:
+                conn.execute("""
+                    INSERT INTO kv_cache (key, value_json, expires_at, updated_at)
+                    VALUES (%s, %s, clock_timestamp() + interval '24 hours', clock_timestamp())
+                    ON CONFLICT (key) DO UPDATE
+                    SET value_json = EXCLUDED.value_json,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = EXCLUDED.updated_at
+                """, (f"idem:{INGEST_SCOPE}:{key}", Jsonb({"request_hash": fingerprint, "response_body": result})))
         return result
 
     @staticmethod
     def _receipt(conn, key, fingerprint):
-        receipt = conn.execute("""
-            SELECT request_hash, response_body FROM operation_receipt
-            WHERE actor_scope = %s AND idempotency_key = %s
-        """, (INGEST_SCOPE, key)).fetchone()
-        if receipt is None:
+        row = conn.execute("""
+            SELECT value_json FROM kv_cache
+            WHERE key = %s AND (expires_at IS NULL OR expires_at > clock_timestamp())
+        """, (f"idem:{INGEST_SCOPE}:{key}",)).fetchone()
+        if row is None:
             return None
-        if receipt["request_hash"] != fingerprint:
+        payload = row["value_json"] or {}
+        if payload.get("request_hash") != fingerprint:
             raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different request")
-        return receipt["response_body"]
+        return payload.get("response_body")
 
     def search(
         self, symbol: str, query: str, top_k: int, *, since: datetime | None = None,
@@ -368,27 +344,7 @@ class Announcements:
         else:
             ranked_children = [(row, float(row["score"])) for row in rows]
 
-        # Mirror LangChain MultiVectorRetriever._get_relevant_documents:
-        # deduplicate child hits by parent_id in ranked order, then batch-fetch parent docs (mget).
-        seen_parents: set = set()
-        selected: list[tuple[dict, float]] = []
-        parent_ids: list = []
-        for row, score in ranked_children:
-            pid = row.get("parent_id")
-            if pid is not None:
-                if pid in seen_parents:
-                    continue
-                seen_parents.add(pid)
-                parent_ids.append(pid)
-            selected.append((row, score))
-            if len(selected) >= top_k:
-                break
-
-        parents_by_id: dict = {}
-        if parent_ids:
-            with self.database.connect() as conn:
-                for prow in conn.execute(FETCH_PARENTS, {"parent_ids": parent_ids}).fetchall():
-                    parents_by_id[prow["id"]] = prow
+        selected = ranked_children[:top_k]
 
         items = []
         for row, score in selected:
@@ -396,9 +352,6 @@ class Announcements:
             has_table = row["has_table"]
             if has_table is None:
                 has_table = any(chunk.has_table for chunk in chunk_markdown(markdown))
-            pid = row.get("parent_id")
-            parent_row = parents_by_id.get(pid) if pid is not None else None
-            context_excerpt = parent_row["content_markdown"] if parent_row is not None else markdown
             items.append({
                 "chunk_id": str(row["id"]),
                 "chunk_index": row.get("chunk_index"),
@@ -410,7 +363,7 @@ class Announcements:
                 "source_url": row["source_url"],
                 "has_table": has_table,
                 "excerpt": markdown,
-                "context_excerpt": context_excerpt,
+                "context_excerpt": markdown,
                 "score": score,
             })
         return {

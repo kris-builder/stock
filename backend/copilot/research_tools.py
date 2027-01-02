@@ -13,7 +13,7 @@ Source = Literal[
     "public_web_search",
 ]
 Depth = Literal["quick", "deep", "custom"]
-Section = Literal["summary", "key_findings", "questions", "gaps", "evidence_refs", "hypothesis_updates"]
+Section = Literal["summary", "key_findings", "questions", "gaps", "evidence_refs"]
 Page = Annotated[int, Field(ge=1, le=100000)]
 Size = Annotated[int, Field(ge=1, le=20)]
 
@@ -50,7 +50,7 @@ def get_research_status(
 def read_research_report(
     report_id: str, section: Section | None = None, page: Page = 1, page_size: Size = 5
 ) -> dict:
-    """回读本人报告。原表和页码用 key_findings，反证用 questions 和 gaps，跟踪假设变化用 hypothesis_updates。"""
+    """回读本人报告。原表和页码用 key_findings，反证用 questions 和 gaps。"""
     return locals()
 
 

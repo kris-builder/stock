@@ -1,4 +1,4 @@
-"""Isolated, resumable research. The queue is the frozen input + append-only deltas minus steps."""
+"""Isolated, resumable 3-node Deep Research (gather -> reflect -> report) on consolidated tables."""
 
 import asyncio
 import json
@@ -24,7 +24,6 @@ from backend.copilot.models import MarketError
 
 from .deadline import deadline_monotonic, remaining, timeout_for
 from .evidence import session_window
-from .goals import digest
 from .llm_provider import LLMProvider, OpenAICompatibleProvider
 from .research_budget import Exhausted, Lost, balance
 from .research_sources import (
@@ -41,6 +40,7 @@ from .research_sources import (
     visible,
 )
 from .sources import SourceFailure
+from .tasks import digest, now
 
 
 class ResearchState(TypedDict, total=False):
@@ -75,54 +75,66 @@ class _Context:
 
 def save(engine, t, r, key, phase, q, source, version, items, detail):
     with engine.db.connect() as c:
-        engine.lock_run(c, t)
-        step = c.execute(
-            """insert into research_run_step(run_id,step_key,phase,question,source_scope,input_version,attempt_no,lease_epoch,status,detail)
-   values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing returning id""",
-            (
-                r["id"],
-                key,
-                phase,
-                q,
-                source,
-                version,
-                t["retry_count"] + 1,
-                t["lease_epoch"],
-                "failed" if "error" in detail else "succeeded",
-                Jsonb(detail),
-            ),
-        ).fetchone()
-        if not step:
+        locked = engine.lock_run(c, t)
+        steps = list(locked.get("steps_json") or [])
+        if any(s.get("step_key") == key for s in steps):
             return
+        step_id = str(c.execute("SELECT copilot_uuidv7() AS id").fetchone()["id"])
+        ts_now = now(c)
+        steps.append(
+            {
+                "id": step_id,
+                "step_key": key,
+                "phase": phase,
+                "question": q,
+                "source_scope": source,
+                "input_version": version,
+                "attempt_no": t["retry_count"] + 1,
+                "lease_epoch": t["lease_epoch"],
+                "status": "failed" if "error" in detail else "succeeded",
+                "detail": detail,
+                "created_at": ts_now.isoformat(),
+            }
+        )
+        evidences = list(locked.get("evidence_json") or [])
         for item in items:
             ts = stamp(item["published_at"])
             precision = item.get("published_precision") or (
                 "date_only" if ts.astimezone(SH).time() == day_time.min else "timestamp"
             )
-            if not visible(ts, r["as_of"], precision):
+            if not visible(ts, locked["as_of"], precision):
                 continue
-            if item.get("symbol", r["symbol"]) != r["symbol"]:
+            if item.get("symbol", locked["symbol"]) != locked["symbol"]:
                 continue
 
+            eid = str(c.execute("SELECT copilot_uuidv7() AS id").fetchone()["id"])
             content = jsonable_encoder(
-                dict(item, session_window=session_window(ts, r["as_of"]), symbol=r["symbol"])
+                dict(item, session_window=session_window(ts, locked["as_of"]), symbol=locked["symbol"])
             )
-            c.execute(
-                """insert into research_evidence_snapshot(owner_id,run_id,step_id,symbol,published_at,published_precision,report_period,content,content_sha256)
-    values(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    r["owner_id"],
-                    r["id"],
-                    step["id"],
-                    r["symbol"],
-                    ts,
-                    # The legacy precision enum has no retrieval-time value. Keep exact provenance in content.
-                    "unknown" if precision == "retrieved_at" else precision,
-                    item.get("report_period"),
-                    Jsonb(content),
-                    digest(content),
-                ),
+            evidences.append(
+                {
+                    "id": eid,
+                    "task_id": str(locked["id"]),
+                    "owner_id": locked["owner_id"],
+                    "step_id": step_id,
+                    "question": q,
+                    "phase": phase,
+                    "source_scope": source,
+                    "symbol": locked["symbol"],
+                    "published_at": ts.isoformat(),
+                    "published_precision": precision,
+                    "report_period": str(item["report_period"]) if item.get("report_period") else None,
+                    "retrieved_at": ts_now.isoformat(),
+                    "content": content,
+                    "content_sha256": digest(content),
+                }
             )
+        c.execute(
+            """UPDATE background_task
+            SET steps_json=%s, evidence_json=%s, updated_at=clock_timestamp()
+            WHERE id=%s""",
+            (Jsonb(steps), Jsonb(evidences), locked["id"]),
+        )
         engine.lock_run(c, t)
 
 
@@ -150,25 +162,27 @@ def _retrieve(ctx, r, q, source, version):
             if str(exc) in ("public_web_search_unconfigured", "dynamic_shell", "snippet_only", "fetch_failed")
             else type(exc).__name__
         }
-    # The trigger already contains the evidence. Replaying it needs no source step.
-    phase = "event" if q == r["spec"].get("_watch", {}).get("question") else "gather"
-    save(engine, t, r, key, phase, q, source, version, items, detail)
+    save(engine, t, r, key, "gather", q, source, version, items, detail)
     return False
 
 
 def evidence(c, r):
-    rows = c.execute(
-        """select e.*,s.question,s.phase,s.source_scope from research_evidence_snapshot e
-        join research_run_step s on s.id=e.step_id and s.run_id=e.run_id
-        where e.run_id=%s and e.owner_id=%s and e.symbol=%s order by e.id""",
-        (r["id"], r["owner_id"], r["symbol"]),
-    ).fetchall()
-    for row in rows:
+    row = c.execute(
+        """SELECT evidence_json FROM background_task
+        WHERE id=%s AND owner_id=%s AND symbol=%s""",
+        (r["task_id"], r["owner_id"], r["symbol"]),
+    ).fetchone()
+    raw = (row["evidence_json"] if row else None) or []
+    rows = []
+    for entry in raw:
+        item = dict(entry)
+        item["published_at"] = stamp(item["published_at"])
         if (
-            row["published_precision"] == "unknown"
-            and row["content"].get("published_precision") == "retrieved_at"
+            item.get("published_precision") == "unknown"
+            and (item.get("content") or {}).get("published_precision") == "retrieved_at"
         ):
-            row["published_precision"] = "retrieved_at"
+            item["published_precision"] = "retrieved_at"
+        rows.append(item)
     return rows
 
 
@@ -320,9 +334,6 @@ def assemble(state, rows, errors):
         if gaps or errors or state.get("gaps")
         else "sufficient_evidence"
     )
-    from .notifications import changes
-
-    updates, fresh = changes(r["spec"].get("_watch"), rows, list(refs.values()), conflict)
     summary = "；".join(x["fact"] for x in findings[:3])
     all_gaps = list(
         dict.fromkeys(
@@ -340,8 +351,7 @@ def assemble(state, rows, errors):
     return {
         "markdown_report": markdown,
         "reflection_notes": state.get("reflection_notes", []),
-        "hypothesis_updates": updates,
-        "new_evidence": fresh,
+        "new_evidence": [],
         "summary": summary,
         "facts": findings,
         "interpretations": [],
@@ -382,15 +392,13 @@ def publish(c, r, body):
     valid = {
         str(x["id"]): x
         for x in evidence(c, r)
-        if x["run_id"] == r["id"]
+        if str(x.get("task_id", r["task_id"])) == str(r["task_id"])
         and x["owner_id"] == r["owner_id"]
         and x["symbol"] == r["symbol"]
         and visible(x["published_at"], r["as_of"], x["published_precision"])
     }
     refs = body["evidence_refs"]
-    if not all(
-        isinstance(ref, dict) and ref.get("evidence_id") for ref in refs + body.get("new_evidence", [])
-    ):
+    if not all(isinstance(ref, dict) and ref.get("evidence_id") for ref in refs):
         raise PermissionError("missing citation")
     linked = set(_links(body))
     # Inline references in generated Markdown use the snapshot UUID in square brackets.
@@ -400,7 +408,7 @@ def publish(c, r, body):
     citations = {x["evidence_id"] for x in refs}
     if not citations or len(citations) != len(refs) or not linked <= citations <= valid.keys():
         raise PermissionError("invalid citation")
-    for ref in refs + body.get("new_evidence", []):
+    for ref in refs:
         snapshot = valid[ref["evidence_id"]]
         if (
             any(ref.get(k) != snapshot["content"][k] for k in ("title", "source_url"))
@@ -409,49 +417,41 @@ def publish(c, r, body):
             or ref.get("retrieved_at") != snapshot["content"].get("retrieved_at")
         ):
             raise PermissionError("citation mismatch")
-    if r["spec"].get("_watch"):
-        from .notifications import changes
-
-        conflict = any(q["status"] == "conflicted" for q in body["questions"])
-        updates, fresh = changes(r["spec"]["_watch"], list(valid.values()), refs, conflict)
-        if not fresh or fresh != body["new_evidence"] or updates != body["hypothesis_updates"]:
-            raise PermissionError("invalid event evidence")
     rid = c.execute(
-        """insert into research_report(owner_id,task_id,run_id,symbol,as_of,parent_report_id,delivery_status,content,content_sha256)
- values(%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+        """INSERT INTO research_report(
+            owner_id, task_id, symbol, as_of,
+            parent_report_id, origin_report_id,
+            status, delivery_status, summary, markdown_report,
+            report_json, evidence_refs_json, content_sha256
+        )
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
         (
             r["owner_id"],
             r["task_id"],
-            r["id"],
             r["symbol"],
             r["as_of"],
-            r["parent_report_id"],
+            r.get("parent_report_id"),
+            r.get("origin_report_id"),
             body["delivery_status"],
+            body["delivery_status"],
+            body["summary"],
+            body["markdown_report"],
             Jsonb(body),
+            Jsonb(body["evidence_refs"]),
             digest(body),
         ),
     ).fetchone()["id"]
-    for section in (
-        "summary",
-        "key_findings",
-        "questions",
-        "gaps",
-        "evidence_refs",
-        *(["hypothesis_updates"] if body["hypothesis_updates"] else []),
-    ):
-        value = body[section]
-        c.execute(
-            "insert into research_report_section(report_id,section,content,content_sha256) values(%s,%s,%s,%s)",
-            (rid, section, Jsonb(value), digest(value)),
-        )
     c.execute(
-        "update research_run set published_report_id=%s,stop_reason=%s where id=%s",
-        (rid, body["stop_reason"], r["id"]),
+        "UPDATE background_task SET published_report_id=%s, stop_reason=%s, updated_at=clock_timestamp() WHERE id=%s",
+        (rid, body["stop_reason"], r["task_id"]),
     )
-    if r["spec"].get("_watch"):
-        from .notifications import complete
-
-        complete(c, r, rid, body)
+    c.execute(
+        """UPDATE proactive_notification
+        SET report_id=%s
+        WHERE report_id IS NULL
+          AND (id=%s OR payload_json->>'task_id'=%s)""",
+        (rid, r.get("notification_id"), str(r["task_id"])),
+    )
     return {"report_id": str(rid)}, {
         "task_id": str(r["task_id"]),
         "report_id": str(rid),
@@ -474,9 +474,6 @@ def _normalized(q):
 def _sources(run, question):
     scope = run["spec"]["scope"]
     primary = topic(question)
-    watch = run["spec"].get("_watch")
-    if watch and watch["question"] == question:
-        return [primary if primary in scope else scope[0]]
     if primary == ANN:
         candidates = [ANN, FINANCE] if needs_original(question) else [ANN, NEWS, WEB]
     else:
@@ -494,13 +491,14 @@ def _snapshot(ctx, stage, progress):
         if run["owner_id"] != task["owner_id"]:
             raise PermissionError("wrong owner")
         rows = evidence(c, run)
-        steps = c.execute(
-            "select step_key,status,source_scope,detail from research_run_step where run_id=%s",
-            (run["id"],),
-        ).fetchall()
-        errors = [x["detail"].get("error", x["source_scope"]) for x in steps if x["status"] == "failed"]
+        steps = list(run.get("steps_json") or [])
+        errors = [
+            (x.get("detail") or {}).get("error", x.get("source_scope"))
+            for x in steps
+            if x.get("status") == "failed"
+        ]
         if stage == "gather" and "budget" in run["spec"]:
-            ctx.completed = {x["step_key"] for x in steps}
+            ctx.completed = {x["step_key"] for x in steps if x.get("step_key")}
             ctx.steps_left = balance(c, run)["remaining"]["steps"]
     return run, rows, errors
 
@@ -541,11 +539,8 @@ async def gather(state: ResearchState, config: RunnableConfig):
         # Select before fan-out so concurrent sources cannot overspend one remaining step.
         if ctx.steps_left is not None:
             pending = [item for item in pending if _step_key(*item) not in ctx.completed]
-            trigger = spec.get("_watch", {}).get("question")
-            inputs = [item for item in pending if item[0] == trigger]
-            sources = [item for item in pending if item[0] != trigger]
-            exhausted = len(sources) > ctx.steps_left
-            pending = inputs + sources[:ctx.steps_left]
+            exhausted = len(pending) > ctx.steps_left
+            pending = pending[:ctx.steps_left]
         results = await asyncio.gather(
             *(ctx.call(_retrieve, ctx, run, *item) for item in pending), return_exceptions=True
         )

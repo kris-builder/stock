@@ -24,13 +24,10 @@ EXAMPLES = {
     "search_chat_history": {"start_date": "2024-02-29"},
     "read_chat_history": {},
     "memory_search": {},
-    "memory_write": {"kind": "daily", "content": "记录"},
+    "memory_write": {"kind": "episode", "content": "记录"},
     "memory_update": {"memory_id": "m", "expected_version": 1, "content": "修订"},
     "memory_forget": {"memory_id": "m", "expected_version": 1},
-    "goal_list": {},
-    "goal_create": {"title": "简报", "objective": "盘后复盘"},
-    "goal_update": {"goal_id": "g", "expected_version": 1},
-    "task_dispatch": {"goal_id": "g", "task_type": "eod_brief", "payload": {}},
+    "update_watchlist_alert": {"symbol": "600519", "watch_focus": "关注现金流", "alert_enabled": True},
     "start_stock_research": {"symbol": "600519.SH", "objective": "分析收入"},
     "get_research_status": {},
     "read_research_report": {"report_id": "r"},
@@ -39,7 +36,7 @@ EXAMPLES = {
 
 def test_schema_labels_and_permissions():
     schemas = tool_registry.export_openai_tool_schemas()
-    assert len(schemas) == 21
+    assert len(schemas) == 18
     assert CopilotToolbox(None).openai_tool_schemas() == schemas
     assert json.loads(json.dumps(schemas)) == schemas
     assert [s["function"]["name"] for s in schemas] == list(TOOL_REGISTRY)
@@ -56,12 +53,12 @@ def test_schema_labels_and_permissions():
     assert tool_registry.MEMORY_WRITE_TOOLS == {"memory_write", "memory_update", "memory_forget"}
     assert tool_registry.MEMORY_TOOLS == tool_registry.MEMORY_WRITE_TOOLS | {"memory_search"}
     assert tool_registry.WRITE_TOOLS == {
-        *tool_registry.MEMORY_WRITE_TOOLS, *research_tools.WRITE, "goal_create", "goal_update", "task_dispatch"
+        *tool_registry.MEMORY_WRITE_TOOLS, *research_tools.WRITE, "update_watchlist_alert"
     }
     assert tool_registry.READ_ONLY_TOOLS == EXAMPLES.keys() - tool_registry.WRITE_TOOLS
     assert tool_registry.HISTORY_TOOLS == {"read_cached_output", "search_chat_history", "read_chat_history"}
     assert tool_registry.PERSONAL_TOOLS == {
-        *tool_registry.WRITE_TOOLS, *research_tools.READ, "memory_search", "goal_list"
+        *tool_registry.WRITE_TOOLS, *research_tools.READ, "memory_search"
     }
 
 
@@ -84,7 +81,9 @@ def test_normalized_values_defaults_and_omissions():
     assert validate_tool_args("search_chat_history", {"query": "  ", "end_date": " 2024-02-29 "}) == {
         "query": None, "start_date": None, "end_date": "2024-02-29", "limit": 10
     }
-    assert validate_tool_args("goal_update", {**EXAMPLES["goal_update"], "title": None}) == EXAMPLES["goal_update"]
+    assert validate_tool_args("update_watchlist_alert", {"symbol": " 600519 ", "alert_enabled": True}) == {
+        "symbol": "600519.SH", "alert_enabled": True
+    }
     assert validate_tool_args("start_stock_research", EXAMPLES["start_stock_research"]) == {
         **EXAMPLES["start_stock_research"], "depth": "quick", "force_refresh": False
     }
@@ -109,14 +108,15 @@ def test_normalized_values_defaults_and_omissions():
     ("search_chat_history", {"start_date": None, "query": " "}),
     ("search_chat_history", {"end_date": "2024-02-28"}),
     ("read_chat_history", {"before_seq": False}),
+    ("read_chat_history", {"start_seq": 10, "end_seq": 5}),
     ("memory_search", {"kind": "unknown"}),
+    ("memory_search", {"kind": "daily"}),
     ("memory_write", {"basis": "guessed"}),
     ("memory_update", {"expected_version": True}),
     ("memory_forget", {"memory_id": "a" * 37}),
-    ("goal_update", {"expected_version": False}),
-    ("goal_create", {"task_payload": []}),
-    ("task_dispatch", {"task_type": "unknown"}),
-    ("task_dispatch", {"payload": {"items": ["a\x00b"]}}),
+    ("update_watchlist_alert", {"symbol": "INVALID"}),
+    ("update_watchlist_alert", {"watch_focus": None, "alert_enabled": None}),
+    ("update_watchlist_alert", {"alert_enabled": "yes"}),
     ("get_research_status", {"page": True}),
     ("get_research_status", {"kind": "reports", "from_date": "2025-02-29"}),
     ("get_research_status", {"kind": "plans"}),
@@ -138,9 +138,9 @@ def test_guardrail_counts_and_canonical_fingerprints():
     blocked = guard.check("3", "get_market_snapshot", {"symbol": "600519.SH"})
     assert not blocked.allowed and guard.loop_hard_stopped and guard.calls_exhausted
     assert json.loads(blocked.tool_message["content"])["code"] == "TOOL_CALL_BLOCKED"
-    assert "max_calls_per_turn" in guard.check("4", "goal_list", {}).reason
+    assert "max_calls_per_turn" in guard.check("4", "get_watchlist_brief", {}).reason
     guard.reset()
-    assert guard.check("5", "goal_list", {}).allowed
+    assert guard.check("5", "get_watchlist_brief", {}).allowed
     assert not guard.check("6", "unknown", {}).allowed
     assert not guard.check("7", "search_symbol", []).allowed
 
@@ -149,7 +149,7 @@ def test_policy_and_utf8_budget():
     def deny(name, args):
         raise PermissionError("denied")
 
-    assert not ToolCallGuardrail(policy_hook=deny).check("1", "goal_list", {}).allowed
+    assert not ToolCallGuardrail(policy_hook=deny).check("1", "get_watchlist_brief", {}).allowed
     text = "首" + "🙂" * 500 + "尾"
     truncated = truncate_middle_utf8(text, 256)
     assert truncated.startswith("首") and truncated.endswith("尾")

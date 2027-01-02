@@ -18,8 +18,6 @@ from backend.copilot.models import MarketError
 
 from .db import CopilotDatabase
 from .guardrails import (
-    HISTORY_TOOLS,
-    MEMORY_TOOLS,
     parse_tool_arguments,
     recovery_error,
 )
@@ -77,6 +75,26 @@ def env_int(name: str, default: int, *, minimum: int = 1) -> int:
         return max(minimum, int(raw))
     except ValueError:
         logger.warning("Invalid integer for %s; using default %d", name, default)
+        return default
+
+
+def env_float(
+    name: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+        if not math.isfinite(value) or value < minimum or (maximum is not None and value > maximum):
+            raise ValueError
+        return value
+    except ValueError:
+        logger.warning("Invalid float for %s; using default %s", name, default)
         return default
 
 
@@ -209,12 +227,13 @@ class ChatEntryStore:
     @staticmethod
     def recent_research(conn, owner, conversation):
         return conn.execute(
-            """select r.task_id,r.published_report_id as report_id,r.symbol,t.status,r.as_of
-            from background_task t join research_run r on r.task_id=t.id
+            """select t.id as task_id,t.published_report_id as report_id,t.symbol,t.status,t.as_of
+            from background_task t
             left join lateral (select max(created_at) ts from chat_entry
                 where conversation_id=%s and entry_type='assistant_final'
                 and payload_json #>> '{card,research,task_id}'=t.id::text) linked on true
-            where t.owner_id=%s and (t.conversation_id=%s or linked.ts is not null)
+            where t.owner_id=%s and t.task_type='stock_research'
+              and (t.conversation_id=%s or linked.ts is not null)
             order by greatest(t.created_at,linked.ts) desc limit 3""",
             (conversation, owner, conversation),
         ).fetchall()
@@ -361,25 +380,26 @@ class ChatEntryStore:
         return clean, through_seq
 
     @staticmethod
-    def _expired_personal_results(conn, rows, revoked_ids):
-        # Cached pages can copy earlier tool output and need not contain the memory ID.
-        # Tombstones are permanent. Compare the count frozen under the owner lock,
-        # so clock skew and a forget during a tool call cannot revive an old page.
-        if not revoked_ids:
-            return set()
-        candidates = [row["id"] for row in rows if row["entry_type"] == "tool_result"
-                      and row["payload_json"].get("tool_name") in MEMORY_TOOLS | HISTORY_TOOLS]
-        if not candidates:
-            return set()
-        return {row["id"] for row in conn.execute("""
-            SELECT result.id FROM chat_entry result
-            WHERE result.id = ANY(%s::uuid[]) AND NOT EXISTS (
-                SELECT FROM chat_entry e
-                WHERE e.conversation_id=result.conversation_id AND e.turn_id=result.turn_id
-                  AND e.entry_type='user_message'
-                  AND e.payload_json->>'memory_revocation_count'=%s
-            )
-            """, (candidates, str(len(revoked_ids))))}
+    def _active_watchlist(conn) -> list[dict]:
+        rows = conn.execute(
+            """SELECT symbol, name, watch_focus FROM watchlist_item
+               WHERE alert_enabled = TRUE
+               ORDER BY updated_at DESC, symbol
+               LIMIT 20"""
+        ).fetchall()
+        return [
+            {"symbol": row["symbol"], "name": row["name"], "watch_focus": row["watch_focus"] or ""}
+            for row in rows
+        ]
+
+    @staticmethod
+    def _merge_context(memory_context: dict | None, watchlist_alerts: list[dict]) -> dict | None:
+        if not memory_context and not watchlist_alerts:
+            return None
+        payload = dict(memory_context or {})
+        if watchlist_alerts:
+            payload["active_watchlist"] = watchlist_alerts
+        return payload
 
     def begin_turn(
         self, conversation_id: str, turn_id: str, message: str,
@@ -388,7 +408,6 @@ class ChatEntryStore:
     ) -> ChatTurn:
         from contextlib import nullcontext
 
-        from .goals import cursor, lock
         if connection is None:
             from .runs import conversation_for
             conversation_id = conversation_for(owner_id, conversation_id)
@@ -396,7 +415,6 @@ class ChatEntryStore:
             memory = self.memory_store
             if memory:
                 memory.lock(conn, owner_id)
-                lock(conn, owner_id)
             self._lock(conn, conversation_id)
             if request_id is not None:
                 duplicate = conn.execute(
@@ -420,26 +438,13 @@ class ChatEntryStore:
                     model_content += "\n[本会话研究索引，仅用于消歧]" + json.dumps(
                         recent, default=str
                     )
-            projected_rows, projected_handoff, snapshot = rows, handoff, None
-            if memory:
-                revoked_ids, sources, _, forgotten = memory.revoked(conn, owner_id)
-                projected_rows = memory.filter_rows(rows, sources, forgotten, revoked_ids)
-                expired = self._expired_personal_results(conn, projected_rows, revoked_ids)
-                for row in projected_rows:
-                    if row["id"] in expired:
-                        payload = row["payload_json"]
-                        row["content"] = recovery_error("ARTIFACT_EXPIRED", "Repeat the original search")
-                        payload.pop("model_content", None)
-                        payload.pop("artifact_id", None)
-                projected_handoff = memory.filter_handoff(conn, conversation_id, handoff, sources, forgotten)
-                snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten, owner_id)
-                model_content += memory.delta(conn, conversation_id, owner_id)
-                before_goals = model_content
-                model_content += cursor(conn, owner_id, conversation_id)
+            memory_context = memory.active_memory_context(conn, owner_id) if memory else None
+            watchlist_alerts = self._active_watchlist(conn)
+            context_snapshot = self._merge_context(memory_context, watchlist_alerts)
             user = {"role": "user", "content": model_content}
-            messages = self._project(projected_handoff, projected_rows, track_masks=True)
-            if snapshot:
-                messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
+            messages = self._project(handoff, rows, track_masks=True)
+            if context_snapshot:
+                messages.insert(1, {"role": "user", "content": _json({"type": "memory_context", **context_snapshot})})
             previous = conn.execute(
                 """SELECT payload_json->'token_calibration' AS factor FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'assistant_final'
@@ -456,36 +461,46 @@ class ChatEntryStore:
                 idle_hours = (now - rows[-1]["created_at"]).total_seconds() / 3600
                 rotated = (
                     tokens >= env_int("COPILOT_EPOCH_MAX_TOKENS", 60000)
-                    or (idle_hours >= env_int("COPILOT_EPOCH_IDLE_HOURS", 4, minimum=0)
-                        and tokens >= env_int("COPILOT_EPOCH_IDLE_MIN_TOKENS", 20000))
+                    or (
+                        idle_hours >= env_float("COPILOT_EPOCH_IDLE_HOURS", 2.0, minimum=0.0)
+                        and tokens >= env_int("COPILOT_EPOCH_IDLE_MIN_TOKENS", 15000)
+                    )
                 )
             if rotated:
-                if memory:
-                    model_content = user["content"] = before_goals
                 draft_summary = None
+                summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 2400)
                 if memory:
-                    draft = memory._cursor(conn, conversation_id)["handoff_draft_json"]
-                    if (draft.get("epoch_seq") == epoch_seq
-                            and draft.get("source_seq_start") == epoch_seq + 1
-                            and epoch_seq < draft.get("source_seq_end", 0) <= latest_seq):
-                        tail = [row for row in projected_rows if row["seq"] > draft["source_seq_end"]]
-                        extra = _summarize_epoch(tail, env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 600)) if tail else ""
-                        draft_summary = memory.combine_summary(draft["summary"], extra)
+                    draft = memory.get_handoff_draft(conn, conversation_id)
+                    if (
+                        draft.get("epoch_seq") == epoch_seq
+                        and draft.get("source_seq_start") == epoch_seq + 1
+                        and epoch_seq < draft.get("source_seq_end", 0) <= latest_seq
+                        and isinstance(draft.get("summary"), str)
+                        and draft["summary"].strip()
+                    ):
+                        tail = [row for row in rows if row["seq"] > draft["source_seq_end"]]
+                        if tail:
+                            extra = _summarize_epoch(tail, summary_max_chars)
+                            base_summary = draft["summary"].strip()
+                            combined = f"{base_summary}\n{extra}" if extra else base_summary
+                            draft_summary = _clip_text(combined, summary_max_chars)
+                        else:
+                            draft_summary = _clip_text(draft["summary"].strip(), summary_max_chars)
                 epoch_seq = latest_seq + 1
-                payload = self._handoff(projected_rows, latest_seq, now, draft_summary=draft_summary)
+                payload = self._handoff(rows, latest_seq, now, draft_summary=draft_summary)
                 if memory:
                     payload["source_seq_start"] = rows[0]["seq"]
                 self._insert(conn, conversation_id, turn_id, epoch_seq, ChatEntry("handoff", payload=payload), now)
                 latest_seq = epoch_seq
                 messages = self._project({"payload_json": payload}, [])
-                if memory:
-                    snapshot = memory.snapshot(conn, conversation_id, epoch_seq, revoked_ids, forgotten, owner_id)
-                    if snapshot:
-                        messages.insert(1, {"role": "user", "content": _json({"type": "memory_snapshot", **snapshot})})
+                refreshed_memory = memory.active_memory_context(conn, owner_id) if memory else None
+                refreshed_snapshot = self._merge_context(refreshed_memory, watchlist_alerts)
+                if refreshed_snapshot:
+                    messages.insert(
+                        1, {"role": "user", "content": _json({"type": "memory_context", **refreshed_snapshot})}
+                    )
 
             payload = {"model_content": model_content, "symbol": symbol}
-            if memory:
-                payload["memory_revocation_count"] = len(revoked_ids)
             self._insert(conn, conversation_id, turn_id, latest_seq + 1,
                          ChatEntry("user_message", message, payload), now, request_id)
         return ChatTurn(conversation_id, turn_id, epoch_seq, rotated, [*messages, user], calibration, owner_id)
@@ -500,7 +515,7 @@ class ChatEntryStore:
     ) -> dict:
         keep = env_int("COPILOT_EPOCH_KEEP_RECENT_TURNS", 2, minimum=0)
         max_chars = env_int("COPILOT_HANDOFF_RECENT_MAX_CHARS", 2400, minimum=2)
-        summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 600, minimum=1)
+        summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 2400, minimum=1)
         max_refs = env_int("COPILOT_HANDOFF_MAX_REFS", 10, minimum=0)
 
         rows = _dialogue(rows)
@@ -572,21 +587,13 @@ class ChatEntryStore:
         except ValueError:
             return None
         with self.database.connect() as conn:
-            hidden_turns, revoked_ids = [], set()
-            if self.memory_store:
-                revoked_ids, sources, _, _ = self.memory_store.revoked(conn)
-                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
-            row = conn.execute(
+            return conn.execute(
                 """SELECT id, entry_type, content, payload_json FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'tool_result'
                      AND (id = %s OR payload_json->>'artifact_id' = %s)
-                     AND turn_id <> ALL(%s::text[])
                    ORDER BY seq DESC LIMIT 1""",
-                (conversation_id, row_id, artifact_id, hidden_turns),
+                (conversation_id, row_id, artifact_id),
             ).fetchone()
-            if row and self._expired_personal_results(conn, [row], revoked_ids):
-                return None
-            return row
 
     def protected_artifact_ids(self) -> set[str]:
         cutoff = self.now_fn() - timedelta(days=env_int("COPILOT_ARTIFACT_TTL_DAYS", 30))
@@ -615,10 +622,6 @@ class ChatEntryStore:
         grams = [word[i:i + 2] for word in cjk_words for i in range(max(1, len(word) - 1))]
         snippet_limit = 300
         with self.database.connect() as conn:
-            hidden_turns, forgotten = [], set()
-            if self.memory_store:
-                _, sources, _, forgotten = self.memory_store.revoked(conn)
-                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
             rows = conn.execute(
                 """WITH args AS (
                        SELECT lower(%s::text) AS query, %s::date AS start_date, %s::date AS end_date,
@@ -629,7 +632,6 @@ class ChatEntryStore:
                               strpos(lower(m.content), a.query) AS match_pos
                        FROM chat_entry m CROSS JOIN args a
                        WHERE m.conversation_id = %s AND m.turn_id <> %s AND m.payload_json->>'kind' IS DISTINCT FROM 'research_callback'
-                         AND m.turn_id <> ALL(%s::text[])
                          AND m.entry_type IN ('user_message', 'assistant_final')
                          AND (a.start_date IS NULL OR (m.created_at AT TIME ZONE 'Asia/Shanghai')::date >= a.start_date)
                          AND (a.end_date IS NULL OR (m.created_at AT TIME ZONE 'Asia/Shanghai')::date <= a.end_date)
@@ -644,49 +646,73 @@ class ChatEntryStore:
                          )
                        ORDER BY m.turn_id, (strpos(lower(m.content), a.query) > 0) DESC, m.seq DESC
                    ), hits AS (SELECT * FROM matched ORDER BY seq DESC LIMIT %s)
-                   SELECT h.turn_id, h.day_date::text AS day_date, h.role AS matched_role,
+                   SELECT h.seq, h.turn_id, h.day_date::text AS day_date, h.role AS matched_role,
                           h.content AS matched_snippet, h.match_pos,
                           max(t.content) FILTER (WHERE t.entry_type = 'user_message') AS user_utterance,
                           max(t.content) FILTER (WHERE t.entry_type = 'assistant_final') AS assistant_view
                    FROM hits h JOIN chat_entry t ON t.conversation_id = %s AND t.turn_id = h.turn_id
                    GROUP BY h.turn_id, h.seq, h.day_date, h.role, h.content, h.match_pos ORDER BY h.seq DESC""",
-                (query, start_date, end_date, grams, conversation_id, turn_id, hidden_turns, limit, conversation_id),
+                (query, start_date, end_date, grams, conversation_id, turn_id, limit, conversation_id),
             ).fetchall()
         for row in rows:
             offset = max(0, (row.pop("match_pos") or 0) - 61)
-            for key in ("matched_snippet", "user_utterance", "assistant_view"):
-                if row[key] is not None and forgotten:
-                    row[key] = self.memory_store.redact(row[key], forgotten)
             row["matched_snippet"] = row["matched_snippet"][offset:offset + snippet_limit]
             for key in ("user_utterance", "assistant_view"):
                 if row[key] is not None:
                     row[key] = row[key][:1200]
         return {"notice": HISTORY_NOTICE, "items": rows}
 
-    def read_history(self, conversation_id: str, turn_id: str, epoch_seq: int, *,
-                     before_seq=None, after_seq=None, limit=20) -> dict:
-        if before_seq is None and after_seq is None and epoch_seq > 0:
+    def read_history(
+        self,
+        conversation_id: str,
+        current_turn_id: str,
+        epoch_seq: int,
+        *,
+        before_seq: int | None = None,
+        after_seq: int | None = None,
+        start_seq: int | None = None,
+        end_seq: int | None = None,
+        turn_id: str | None = None,
+        limit: int = 20,
+    ) -> dict:
+        if (
+            before_seq is None
+            and after_seq is None
+            and start_seq is None
+            and end_seq is None
+            and turn_id is None
+            and epoch_seq > 0
+        ):
             before_seq = epoch_seq
-        order = "ASC" if after_seq is not None else "DESC"
+        order = "ASC" if (turn_id is not None or start_seq is not None or after_seq is not None) else "DESC"
         with self.database.connect() as conn:
-            hidden_turns, forgotten = [], set()
-            if self.memory_store:
-                _, sources, _, forgotten = self.memory_store.revoked(conn)
-                hidden_turns = self.memory_store.revoked_turns(conn, conversation_id, sources)
             rows = conn.execute(
                 f"""SELECT seq, turn_id, role, (created_at AT TIME ZONE 'Asia/Shanghai')::date::text AS day_date,
-                            content
-                     FROM chat_entry WHERE conversation_id = %s AND turn_id <> %s AND payload_json->>'kind' IS DISTINCT FROM 'research_callback'
-                     AND turn_id <> ALL(%s::text[])
-                     AND entry_type IN ('user_message', 'assistant_final')
-                     AND (%s::bigint IS NULL OR seq < %s) AND (%s::bigint IS NULL OR seq > %s)
-                     ORDER BY seq {order} LIMIT %s""",
-                (conversation_id, turn_id, hidden_turns, before_seq, before_seq, after_seq, after_seq, limit + 1),
+                           content
+                    FROM chat_entry
+                    WHERE conversation_id = %s
+                      AND turn_id <> %s
+                      AND payload_json->>'kind' IS DISTINCT FROM 'research_callback'
+                      AND entry_type IN ('user_message', 'assistant_final')
+                      AND (%s::text IS NULL OR turn_id = %s)
+                      AND (%s::bigint IS NULL OR seq >= %s)
+                      AND (%s::bigint IS NULL OR seq <= %s)
+                      AND (%s::bigint IS NULL OR seq < %s)
+                      AND (%s::bigint IS NULL OR seq > %s)
+                    ORDER BY seq {order} LIMIT %s""",
+                (
+                    conversation_id, current_turn_id,
+                    turn_id, turn_id,
+                    start_seq, start_seq,
+                    end_seq, end_seq,
+                    before_seq, before_seq,
+                    after_seq, after_seq,
+                    limit + 1,
+                ),
             ).fetchall()
         items = sorted(rows[:limit], key=lambda row: row["seq"])
         for row in items:
-            content = self.memory_store.redact(row["content"], forgotten) if forgotten else row["content"]
-            row["content"] = content[:1600]
+            row["content"] = row["content"][:1600]
         return {"notice": HISTORY_NOTICE, "items": items, "has_more": len(rows) > limit}
 
     def list_messages(self, conversation_id: str, *, limit: int = 50, before_seq: int | None = None) -> dict:
@@ -705,22 +731,6 @@ class ChatEntryStore:
                    ORDER BY seq DESC LIMIT %s""",
                 (conversation_id, before_seq, before_seq, limit + 1),
             ).fetchall()
-            # A plan confirmed from another page must restore as its actual task.
-            for row in rows[:limit]:
-                research = (row["card"] or {}).get("research") or {}
-                if research.get("status") != "needs_confirmation":
-                    continue
-                task = conn.execute(
-                    """select t.id task_id,t.status,t.stage,t.cancel_requested_at,r.symbol,r.as_of,
-                    r.published_report_id report_id,r.stop_reason from research_plan p
-                    join research_receipt x on x.owner_id=p.owner_id and x.key=concat('~plan_start~:',p.id,':',p.version)
-                    join background_task t on t.id::text=x.response->>'task_id' and t.owner_id=p.owner_id
-                    join research_run r on r.task_id=t.id
-                    where p.id=%s and p.spec->>'_origin_conversation_id'=%s""",
-                    (research["plan_id"], conversation_id),
-                ).fetchone()
-                if task:
-                    row["card"]["research"] = task
         items = list(reversed(rows[:limit]))
         has_more = len(rows) > limit
         return {

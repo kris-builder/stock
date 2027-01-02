@@ -32,7 +32,26 @@ export interface WatchlistItem {
   trade_date: string | null;
   is_anomaly: boolean;
   cache_status: CacheStatus;
+  watch_focus?: string;
+  alert_enabled?: boolean;
+  quiet_start?: string;
+  quiet_end?: string;
+  daily_limit?: number;
+  anomaly_pct_threshold?: number;
+  volume_ratio_threshold?: number;
+  last_checked_at?: string | null;
   created_at: string;
+}
+
+export interface WatchlistPatch {
+  watch_focus?: string;
+  alert_enabled?: boolean;
+  quiet_start?: string;
+  quiet_end?: string;
+  daily_limit?: number;
+  anomaly_pct_threshold?: number;
+  volume_ratio_threshold?: number;
+  group_name?: string;
 }
 
 export interface WatchlistResponse {
@@ -135,7 +154,7 @@ export interface ChatRequest {
 
 export interface ResearchCard {
   source_count?: number;
-  task_id?: string; plan_id?: string; report_id?: string; symbol?: string; status?: string;
+  task_id?: string; plan_id?: string; report_id?: string; symbol?: string; depth?: string; status?: string;
   stage?: string; section?: string; summary?: string; stop_reason?: string;
   cancel_requested_at?: string; version?: number; questions?: string[]; scope?: string[];
   as_of?: string; effective_budget?: Record<string,number>; items?: ResearchCard[];

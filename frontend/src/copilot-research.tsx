@@ -145,21 +145,29 @@ function TurnCard({ turn, busy, send, children }: { children?: React.ReactNode; 
   </li>;
 }
 
-export function ResearchPage({ api, active, briefRevision, openWatchlist, openStock, monitor, open, setChatTasks }: {
+export function ResearchPage({ api, active, briefRevision, openWatchlist, openStock, monitor, open, setChatTasks, pendingPrompt, onConsumePrompt }: {
   monitor: Monitor; open: (target?: Target) => void; setChatTasks: (ids: string[]) => void;
   api: CopilotApi; active: boolean; briefRevision: number; openWatchlist: () => void; openStock: () => void;
+  pendingPrompt?: { id: number; text: string } | null; onConsumePrompt?: () => void;
 }) {
   const [retry, setRetry] = useState(0);
   const requestKey = briefRevision + ':' + retry;
   const load = useCallback((signal: AbortSignal) => api.brief(signal), [api, requestKey]);
   const result = useCopilotLoad(active ? load : null);
   const [draft, setDraft] = useState('');
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const current = useRef<AbortController | null>(null);
   const sessionId = useRef<string | undefined>(undefined);
   const nextTurn = useRef(0);
   useEffect(() => () => current.current?.abort(), []);
+  useEffect(() => {
+    if (!pendingPrompt || !active) return;
+    setDraft(pendingPrompt.text);
+    onConsumePrompt?.();
+    composerRef.current?.focus();
+  }, [pendingPrompt, active, onConsumePrompt]);
 
   const [updates, setUpdates] = useState<ResearchCard[]>([]);
   const [historyError, setHistoryError] = useState(false);
@@ -246,13 +254,8 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   useEffect(() => {
     if (!notices.length) return;
     const ctrl = new AbortController();
-    const reconcile = () => void restore(ctrl.signal, false);
-    reconcile();
-    const timers = [1200, 4000, 10000].map((ms) => window.setTimeout(reconcile, ms));
-    return () => {
-      ctrl.abort();
-      timers.forEach(clearTimeout);
-    };
+    void restore(ctrl.signal, false);
+    return () => ctrl.abort();
   }, [restore, notices]);
 
   const cardsByTurn = turns.map((t) => t.card?.research?.items ?? (t.card?.research ? [t.card.research] : []));
@@ -286,33 +289,32 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   useEffect(() => {
     if (watching) watch(watching.split(','));
   }, [watching, watch]);
+  function cardKey(c?: ResearchCard) {
+    if (!c) return undefined;
+    return c.task_id ?? c.plan_id ?? (c.status === 'needs_confirmation' ? 'confirm:' + (c.symbol ?? '') : c.report_id);
+  }
   function panels(index: number) {
     const lifecycle = cards.filter(
       (c) =>
         cardsByTurn.findIndex((items) =>
-          items.some(
-            (x) =>
-              !localReport(x) &&
-              (c.task_id
-                ? x.task_id === c.task_id
-                : c.plan_id
-                  ? x.plan_id === c.plan_id
-                  : Boolean(c.report_id && x.report_id === c.report_id)),
-          ),
+          items.some((x) => !localReport(x) && Boolean(cardKey(c)) && cardKey(x) === cardKey(c)),
         ) === index,
     );
     const reports = cardsByTurn[index]?.filter(localReport) ?? [];
     return [...lifecycle, ...reports].map((c) => (
       <ResearchPanel
-        key={localReport(c) ? c.report_id + '/' + c.section : (c.task_id ?? c.plan_id)}
+        key={localReport(c) ? c.report_id + '/' + c.section : cardKey(c)}
         api={api}
         open={open}
         card={c}
         update={(next) => {
-          if (c.plan_id)
+          const k = cardKey(c);
+          if (c.status === 'needs_confirmation' || c.plan_id)
             setTurns((prev) =>
               prev.map((t) =>
-                t.card && t.card.research?.plan_id === c.plan_id ? { ...t, card: { ...t.card, research: next } } : t,
+                t.card && cardKey(t.card.research) === k
+                  ? { ...t, card: { ...t.card, research: next } }
+                  : t,
               ),
             );
           setUpdates((prev) => mergeResearchCards([...prev, next]));
@@ -406,6 +408,7 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
         >
           <label htmlFor="copilot-question">向搭子提问</label>
           <textarea
+            ref={composerRef}
             id="copilot-question"
             rows={2}
             value={draft}

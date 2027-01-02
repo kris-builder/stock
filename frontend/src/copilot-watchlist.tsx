@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createIdempotencyKeys } from './api';
-import { Chart } from './charts';
 import type { CopilotApi } from './copilot-api';
-import type { Breakdown, CacheStatus, SymbolListing, WatchlistResponse } from './copilot-contract';
+import type {
+  Breakdown,
+  CacheStatus,
+  SymbolListing,
+  WatchlistItem,
+  WatchlistPatch,
+  WatchlistResponse,
+} from './copilot-contract';
 import {
-  Change, Citations, errorMessage, MarketTime, percentagePoints, RESEARCH_DISCLAIMER, sourceLabel, useCopilotLoad,
+  Change,
+  Citations,
+  errorMessage,
+  MarketTime,
+  percentagePoints,
+  RESEARCH_DISCLAIMER,
+  sourceLabel,
+  useCopilotLoad,
 } from './copilot-ui';
 import { formatCurrency, formatPrice, formatRatio } from './format';
 import { Table } from './ui';
+
+const LazyChart = lazy(() => import('./charts').then((m) => ({ default: m.Chart })));
 
 const cacheLabels: Record<CacheStatus, string> = {
   fresh: '行情已更新', stale: '行情待更新', syncing: '行情更新中', empty: '暂无行情',
@@ -53,7 +68,107 @@ function ResearchButton({ item, open }: { item: Shortcut; open: OpenStock }) {
     : <button className="cp-button" disabled>首版仅支持 A 股个股研究</button>;
 }
 
-function SymbolDetail({ api, symbol, name, shortcut }: { api: CopilotApi; shortcut: React.ReactNode; symbol: string; name: string }) {
+function WatchAlertBar({
+  item,
+  onSave,
+}: {
+  item: WatchlistItem;
+  onSave: (symbol: string, patch: WatchlistPatch) => Promise<void>;
+}) {
+  const [focus, setFocus] = useState(item.watch_focus ?? '');
+  const [enabled, setEnabled] = useState(Boolean(item.alert_enabled));
+  const [quietStart, setQuietStart] = useState(item.quiet_start ?? '22:00');
+  const [quietEnd, setQuietEnd] = useState(item.quiet_end ?? '08:00');
+  const [dailyLimit, setDailyLimit] = useState(item.daily_limit ?? 3);
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState('');
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setSavedNotice('');
+    try {
+      await onSave(item.symbol, {
+        watch_focus: focus.trim(),
+        alert_enabled: enabled,
+        quiet_start: quietStart,
+        quiet_end: quietEnd,
+        daily_limit: Number(dailyLimit),
+      });
+      setSavedNotice('提醒设置已保存');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="cp-personal cp-stack" aria-label="关注与轻提醒设置" onSubmit={(e) => void submit(e)}>
+      <div className="cp-watch">
+        <label>
+          关注要点
+          <input
+            aria-label="关注要点"
+            value={focus}
+            maxLength={500}
+            placeholder="一句话写下关注要点，例如：毛利率、订单、现金流"
+            onChange={(e) => setFocus(e.target.value)}
+          />
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            aria-label="开启异动/公告提醒"
+            checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)}
+          />
+          开启异动/公告提醒
+        </label>
+      </div>
+      <details>
+        <summary>默认设置（静默时段与日上限）</summary>
+        <div className="cp-watch">
+          <label>
+            静默开始
+            <input type="time" value={quietStart} onChange={(e) => setQuietStart(e.target.value)} />
+          </label>
+          <label>
+            静默结束
+            <input type="time" value={quietEnd} onChange={(e) => setQuietEnd(e.target.value)} />
+          </label>
+          <label>
+            单日上限
+            <input
+              type="number"
+              min={0}
+              max={50}
+              value={dailyLimit}
+              onChange={(e) => setDailyLimit(Number(e.target.value))}
+            />
+          </label>
+        </div>
+      </details>
+      <div className="cp-actions">
+        <button className="cp-button cp-primary" disabled={saving}>
+          {saving ? '保存中…' : '保存关注设置'}
+        </button>
+        {savedNotice && <span className="cp-meta" role="status">{savedNotice}</span>}
+      </div>
+    </form>
+  );
+}
+
+function SymbolDetail({
+  api,
+  item,
+  shortcut,
+  onSaveWatch,
+}: {
+  api: CopilotApi;
+  item: WatchlistItem;
+  shortcut: React.ReactNode;
+  onSaveWatch: (symbol: string, patch: WatchlistPatch) => Promise<void>;
+}) {
+  const { symbol, name } = item;
   const [showReport, setShowReport] = useState(false);
   const [barRetry, setBarRetry] = useState(0);
   const [reportRetry, setReportRetry] = useState(0);
@@ -61,7 +176,8 @@ function SymbolDetail({ api, symbol, name, shortcut }: { api: CopilotApi; shortc
   const loadReport = useCallback((signal: AbortSignal) => api.breakdown(symbol, signal), [api, symbol, reportRetry]);
   const market = useCopilotLoad(loadBars);
   const report = useCopilotLoad(showReport ? loadReport : null);
-  return <section className="cp-paper cp-detail" aria-label={name + '详情'}>
+
+  return <section className="cp-paper cp-detail cp-stack" aria-label={name + '详情'}>
     <header className="cp-section-head">
       <div><h2>{name} <span className="cp-meta">{symbol}</span></h2><p className="cp-meta">前复权日 K · 近 120 日</p></div>
       {shortcut}
@@ -74,10 +190,13 @@ function SymbolDetail({ api, symbol, name, shortcut }: { api: CopilotApi; shortc
         <button className="cp-button" onClick={() => setBarRetry((n) => n + 1)}>重试行情</button>
       </div> : market.data && <>
         {market.data.bars.length > 0 ? <div className="cp-chart">
-          <Chart data={{ kind: 'candles', bars: market.data.bars }} label={name + '日 K 线'} />
+          <Suspense fallback={<p className="cp-meta" role="status">正在加载图表组件…</p>}>
+            <LazyChart data={{ kind: 'candles', bars: market.data.bars }} label={name + '日 K 线'} />
+          </Suspense>
         </div> : <p className="cp-empty">暂无日线行情。</p>}
         {market.data.as_of && <p className="cp-meta">行情截至 <MarketTime value={market.data.as_of} /> · {sourceLabel(market.data.source)}</p>}
       </>}
+    <WatchAlertBar key={item.symbol + ':' + String(item.alert_enabled)} item={item} onSave={onSaveWatch} />
     <section id="financial-breakdown" className="cp-report" hidden={!showReport} aria-label="财报拆解">
       {showReport && <>
         <h2>财报拆解</h2>
@@ -173,6 +292,18 @@ export function WatchlistPage({ api, onChanged, openStock }: { openStock: OpenSt
     });
   }
 
+  async function saveWatch(symbol: string, patch: WatchlistPatch) {
+    await mutate(async () => {
+      const updated = await api.patchWatch(symbol, patch);
+      setList((previous) =>
+        previous && {
+          ...previous,
+          items: previous.items.map((item) => (item.symbol === updated.symbol ? updated : item)),
+        },
+      );
+    });
+  }
+
   return <div className="cp-stack">
     <section className="cp-paper cp-search" aria-labelledby="symbol-query">
       <label htmlFor="symbol-query">搜索 A 股或 ETF</label>
@@ -213,7 +344,10 @@ export function WatchlistPage({ api, onChanged, openStock }: { openStock: OpenSt
               <strong>{item.name}</strong><span className="cp-meta">{item.symbol} · {assetLabels[item.asset_type]}</span>
             </button>,
             formatPrice(item.latest_close), <Change value={item.pct_chg} />,
-            item.is_anomaly ? <span className="cp-badge cp-anomaly">盘后异动</span> : '—',
+            <div className="cp-actions">
+              {item.is_anomaly ? <span className="cp-badge cp-anomaly">盘后异动</span> : '—'}
+              {item.alert_enabled && <span className="cp-badge">提醒已开</span>}
+            </div>,
             <div><span className="cp-badge" data-cache={item.cache_status}>{cacheLabels[item.cache_status]}</span>
               {item.trade_date && <p className="cp-meta"><MarketTime value={item.trade_date} /></p>}</div>,
             <div className="cp-actions"><ResearchButton item={item} open={openStock} />
@@ -222,6 +356,15 @@ export function WatchlistPage({ api, onChanged, openStock }: { openStock: OpenSt
           ],
         }))} />}
     </section>
-    {current && <SymbolDetail key={current.symbol} api={api} symbol={current.symbol} name={current.name} shortcut={<ResearchButton item={current} open={openStock} />} />}
+    {current && (
+      <SymbolDetail
+        key={current.symbol}
+        api={api}
+        item={current}
+        onSaveWatch={saveWatch}
+        shortcut={<ResearchButton item={current} open={openStock} />}
+      />
+    )}
   </div>;
 }
+export default WatchlistPage;

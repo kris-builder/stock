@@ -84,7 +84,7 @@ def test_two_limits_and_retry_balance(monkeypatch):
         "used": {"steps": 2},
         "remaining": {"steps": 1, "duration_seconds": 12},
     }
-    assert "research_run_step" in str(c.mock_calls) and "ledger" not in str(
+    assert "background_task" in str(c.mock_calls) and "ledger" not in str(
         c.mock_calls
     )
 
@@ -95,50 +95,44 @@ def test_reuse_and_refresh_start(service, monkeypatch):
     owner, symbol = "one", "300750.SZ"
     context = SimpleNamespace(conversation_id="main")
     request = {"symbol": symbol, "scope": [WEB], "depth": "deep"}
-    old = {"id": uuid4(), "conversation_id": None}
+    now_ts = datetime.now(UTC)
+    old = {
+        "id": uuid4(),
+        "status": "running",
+        "symbol": symbol,
+        "depth": "deep",
+        "as_of": now_ts,
+        "conversation_id": None,
+    }
     c.execute.return_value.fetchone.side_effect = [
-        {"ts": datetime.now(UTC)},
-        {"ts": datetime.now(UTC)},
+        {"ts": now_ts},
+        {"ts": now_ts},
         old,
     ]
     result = engine.change(c, owner, "create", None, request, context)
-    assert result == {"task_id": old["id"]}
+    assert result["task_id"] == old["id"] and result["reused"] is True
     sql, args = c.execute.call_args_list[2].args
-    assert (
-        args == (owner, symbol)
-        and "goal_id is null" in sql
-        and "cancel_requested_at is null" in sql
-    )
-    assert "('pending','running')" in sql and "succeeded" not in sql
+    low = " ".join(sql.lower().split())
+    assert args == (owner, symbol, "deep") and "cancel_requested_at is null" in low
+    assert "('pending','running')" in low and "succeeded" not in low
     assert c.execute.call_args.args[1] == ("main", old["id"])
     c.reset_mock()
-    plan = dict(
-        request,
-        id=uuid4(),
-        version=1,
-        owner_id=owner,
-        spec=specification(request),
-        as_of=datetime.now(UTC),
-    )
     c.execute.return_value.fetchone.side_effect = [
-        {"ts": plan["as_of"]},
-        {"ts": plan["as_of"]},
-        plan,
-        None,
-        plan,
+        {"ts": now_ts},
+        {"ts": now_ts},
     ]
     monkeypatch.delenv("COPILOT_RESEARCH_AUTO_ENABLED", raising=False)
-    engine.enqueue = Mock(return_value={"task_id": uuid4()})
+    engine.enqueue = Mock(return_value={"task_id": uuid4(), "reused": False})
     new = engine.change(
         c, owner, "create", None, dict(request, force_refresh=True), context
     )
     assert new != result and new == engine.enqueue.return_value
     engine.enqueue.assert_called_once()
     assert "research_budget_ledger" not in str(c.mock_calls)
-    assert engine.candidate(c, dict(plan, parent_report_id=uuid4())) is None
+    assert engine.candidate(c, {"owner_id": owner, "symbol": symbol, "spec": specification(request), "parent_report_id": uuid4()}) is None
     monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
-    c.execute.return_value.fetchone.side_effect = [None]
-    assert engine.start(c, plan, context)["status"] == "needs_confirmation"
+    c.execute.return_value.fetchone.side_effect = [{"ts": now_ts}, {"ts": now_ts}, None]
+    assert engine.start_in_tx(c, owner, request, context=context)["status"] == "needs_confirmation"
 
 
 def test_gather_limits_fanout_before_launch(monkeypatch):

@@ -4,12 +4,20 @@ import { useCopilotLoad } from './copilot-ui';
 import type { CopilotApi } from './copilot-api';
 import { label } from './copilot-research-model';
 
+export const personalTabs = {
+  memory: '个人记忆',
+  watches: '关注设置',
+  notifications: '轻提醒',
+  artifacts: '研究报告',
+} as const;
+export type Hub = keyof typeof personalTabs;
+
 export function message(e: unknown) {
   if (e instanceof ApiError) {
     if (e.status === 404) return '不存在或无权访问，请返回列表。';
     return label(
-      e.body.code.toLowerCase(),
-      e.status >= 500 ? '服务暂时不可用，请重试。' : '操作未完成，请检查标的、研究时点和预算后重试。',
+      e.body.code,
+      e.status >= 500 ? '服务暂时不可用，请重试。' : '操作未完成，请检查标的与研究参数后重试。',
     );
   }
   return '连接中断，请重试。';
@@ -26,6 +34,7 @@ export function useRequest<T>(api: CopilotApi, path?: string) {
   const result = useCopilotLoad(path ? load : null);
   return {
     data: result?.data,
+    reload: () => setRevision((n) => n + 1),
     feedback:
       path && !result ? (
         <p role="status">正在读取…</p>
@@ -69,19 +78,17 @@ export function useWrite() {
   };
 }
 export type Target = {
-  tab?: 'plans' | 'tasks' | 'reports' | 'new';
+  tab?: 'new' | 'tasks' | 'reports';
   task?: string;
   report?: string;
-  plan?: string;
   section?: string;
 };
 export type Props = { api: CopilotApi; open: (target?: Target) => void };
-export function researchUrl({ task, plan, report, section }: Target) {
+export function researchUrl({ task, report, section }: Target) {
   const params = new URLSearchParams({ view: 'stock-research' });
   if (report) {
     params.set('report', report);
     if (section) params.set('section', section);
   } else if (task) params.set('task', task);
-  else if (plan) params.set('plan', plan);
   return location.pathname + '?' + params;
 }

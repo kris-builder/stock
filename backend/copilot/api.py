@@ -19,7 +19,15 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    HttpUrl,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+)
 
 from backend.copilot.models import Adjustment, MarketError
 
@@ -52,31 +60,39 @@ class WatchlistRequest(BaseModel):
     group_name: DisplayText = "默认自选"
 
 
+class WatchlistPatchRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    watch_focus: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^[^\x00]*$")] | None = None
+    alert_enabled: StrictBool | None = None
+    quiet_start: Annotated[str, StringConstraints(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")] | None = None
+    quiet_end: Annotated[str, StringConstraints(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")] | None = None
+    daily_limit: Annotated[StrictInt, Field(ge=0, le=50)] | None = None
+    anomaly_pct_threshold: Annotated[float, Field(gt=0, le=100)] | None = None
+    volume_ratio_threshold: Annotated[float, Field(gt=0, le=100)] | None = None
+    group_name: DisplayText | None = None
+
+
 MemoryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
 
 
 class MemoryCreate(BaseModel):
-    kind: Literal["profile", "core", "daily"]
+    kind: Literal["profile", "core", "episode"]
     content: MemoryText
     category: DisplayText = "general"
     title: DisplayText | Literal[""] = ""
+    seq_ranges: list[list[StrictInt]] = []
+    day_date: date | None = None
 
 
 class MemoryVersion(BaseModel):
     expected_version: StrictInt | None = None
 
 
-class MemoryReject(BaseModel):
-    expected_version: StrictInt
-
-
 class MemoryPatch(MemoryVersion):
     content: MemoryText
-
-
-class MemoryConfirm(MemoryVersion):
-    expected_base_version: StrictInt | None = None
-    final_content: MemoryText | None = None
+    title: DisplayText | Literal[""] | None = None
+    category: DisplayText | None = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -168,7 +184,6 @@ class TaskRequest(BaseModel):
     model_config = {"extra": "forbid"}
     task_type: Literal["eod_brief"]
     payload: dict
-    goal_id: str | None = None
 
 
 Service = Annotated[CopilotService, Depends(get_service)]
@@ -186,14 +201,10 @@ def idempotency_key(value: str | None) -> str | None:
 def create_copilot_router() -> APIRouter:
     router = APIRouter(prefix="/api/copilot", route_class=CopilotRoute)
 
-    @router.get("/research/plans")
-    def research_plans(service: Service, owner: Owner, symbol: str | None = None,
-            limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1)):
-        return service.research.list(owner, "plans", limit, page, symbol)
-
-    @router.get("/research/plans/{id}")
-    def research_plans_detail(id: str, service: Service, owner: Owner):
-        return service.research.read(owner, "plans", id)
+    @router.post("/research/start", status_code=202)
+    def research_start_direct(service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.start(owner, payload or {}, key=idempotency_key(key))
 
     @router.get("/research/tasks")
     def research_tasks(service: Service, owner: Owner, symbol: str | None = None,
@@ -210,8 +221,12 @@ def create_copilot_router() -> APIRouter:
         return service.research.list(owner, "reports", limit, page, symbol, from_date=from_date, to_date=to_date)
 
     @router.post("/research/reports/{id}/watch", status_code=201)
-    def watch(id: str, payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.proactive.watch(owner, id, payload, idempotency_key(key))
+    def watch(id: str, payload: dict, service: Service, owner: Owner):
+        return service.proactive.watch_from_report(owner, id, payload)
+
+    @router.post("/research/reports/{id}/compare")
+    def research_compare(id: str, service: Service, owner: Owner):
+        return service.research.compare_with_previous(owner, id)
 
     @router.get("/research/reports/{id}")
     def research_reports_detail(id: str, service: Service, owner: Owner, section: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
@@ -222,21 +237,6 @@ def create_copilot_router() -> APIRouter:
         return Response(service.research.attachment(owner,id,document_id),media_type="application/pdf",
                         headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff",
                                  "Content-Disposition":'attachment; filename="disclosure.pdf"'})
-
-    @router.post("/research/plans", status_code=201)
-    def research_create(service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "create", None, payload or {}, idempotency_key(key))
-
-    @router.patch("/research/plans/{id}", status_code=200)
-    def research_edit(id: str, service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "edit", id, payload or {}, idempotency_key(key))
-
-    @router.post("/research/plans/{id}/start", status_code=202)
-    def research_start(id: str, service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "start", id, payload or {}, idempotency_key(key))
 
     @router.post("/research/tasks/{id}/cancel", status_code=200)
     def research_cancel(id: str, service: Service, owner: Owner, payload: dict | None = None,
@@ -253,10 +253,10 @@ def create_copilot_router() -> APIRouter:
             key: IdempotencyKey = None):
         return service.research.write(owner, "supplement", id, payload or {}, idempotency_key(key))
 
-    @router.post("/research/reports/{id}/continue", status_code=201)
+    @router.post("/research/reports/{id}/continue", status_code=202)
     def research_continue(id: str, service: Service, owner: Owner, payload: dict | None = None,
             key: IdempotencyKey = None):
-        return service.research.write(owner, "continue", id, payload or {}, idempotency_key(key))
+        return service.research.start(owner, payload or {}, key=idempotency_key(key), parent_id=id)
 
     @router.get("/symbols/search")
     def search(
@@ -282,6 +282,24 @@ def create_copilot_router() -> APIRouter:
             tasks.add_task(service.market.warm, listing)
         service.brief.invalidate()
         return result
+
+    @router.patch("/watchlist/{symbol}")
+    def update_watchlist_item(symbol: str, payload: WatchlistPatchRequest, service: Service):
+        result = service.watchlist.update_watch(
+            canonical_symbol(symbol), payload.model_dump(exclude_none=True)
+        )
+        service.brief.invalidate()
+        return result
+
+    @router.post("/watchlist/check")
+    def check_watchlist_alerts(
+        service: Service,
+        symbol: str | None = None,
+        sync: bool = True,
+    ):
+        if symbol is not None:
+            return service.proactive.check_symbol(canonical_symbol(symbol), sync=sync)
+        return service.proactive.poll(sync=sync)
 
     @router.delete("/watchlist/{symbol}")
     def remove_item(symbol: str, service: Service, key: IdempotencyKey = None):
@@ -333,10 +351,9 @@ def create_copilot_router() -> APIRouter:
     @router.get("/memory")
     def memories(
         service: Service, owner: Owner, q: Annotated[str, Query(max_length=500, pattern=r"^[^\x00]*$")] = "",
-        kind: Literal["profile", "core", "daily"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        kind: Literal["profile", "core", "episode"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
     ):
-        return service.memory_store.search(owner, query=q, kind=kind, category=category, limit=limit,
-                                           include_candidates=True)
+        return service.memory_store.search(owner, query=q, kind=kind, category=category, limit=limit)
 
     @router.post("/memory", status_code=201)
     def create_memory(payload: MemoryCreate, service: Service, owner: Owner, key: IdempotencyKey = None):
@@ -344,28 +361,21 @@ def create_copilot_router() -> APIRouter:
 
     @router.patch("/memory/{memory_id}")
     def update_memory(memory_id: str, payload: MemoryPatch, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.memory_store.write("update", payload.model_dump(), memory_id=memory_id,
+        return service.memory_store.write("update", payload.model_dump(exclude_none=True), memory_id=memory_id,
                                           owner=owner, key=idempotency_key(key))
 
-    @router.get("/memory/{memory_id}/merge-preview")
-    def preview_memory_merge(memory_id: str, service: Service, owner: Owner):
-        return service.memory_store.merge_preview(memory_id, owner)
+    @router.delete("/memory/{memory_id}")
+    def delete_memory(memory_id: str, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.memory_store.write("delete", {}, memory_id=memory_id, owner=owner, key=idempotency_key(key))
 
-    @router.post("/memory/{memory_id}/confirm")
-    def confirm_memory(memory_id: str, payload: MemoryConfirm, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.memory_store.write("confirm", payload.model_dump(), memory_id=memory_id,
-                                          owner=owner, key=idempotency_key(key))
-
-    @router.post("/memory/{memory_id}/reject")
-    def reject_memory(memory_id: str, payload: MemoryReject, service: Service, owner: Owner,
-                      key: IdempotencyKey = None):
-        return service.memory_store.write("reject", payload.model_dump(), memory_id=memory_id,
-                                          owner=owner, key=idempotency_key(key))
+    @router.post("/memory/{memory_id}/undo")
+    def undo_memory(memory_id: str, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.memory_store.undo(memory_id, owner=owner, key=idempotency_key(key))
 
     @router.post("/memory/{memory_id}/forget")
     def forget_memory(memory_id: str, service: Service, owner: Owner, payload: MemoryVersion | None = None,
                       key: IdempotencyKey = None):
-        return service.memory_store.write("forget", payload.model_dump() if payload else {},
+        return service.memory_store.write("delete", payload.model_dump(exclude_none=True) if payload else {},
                                           memory_id=memory_id, owner=owner, key=idempotency_key(key))
 
     @router.post("/memory/dreaming/run")
@@ -376,59 +386,42 @@ def create_copilot_router() -> APIRouter:
         conversation_id = conversation_for(owner, conversation_id)
         return service.memory_store.dreaming(conversation_id, force=force)
 
-    @router.post("/goals", status_code=201)
-    def create_goal(payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.goals.write(owner, payload, key=idempotency_key(key))
-
     @router.get("/notifications")
     def notifications(
-        service: Service, owner: Owner, status: str = "delivered", limit: int = Query(20, ge=1, le=100)
+        service: Service, status: str = "delivered", limit: int = Query(20, ge=1, le=100)
     ):
-        effective = status or "delivered"
-        with service.database.connect() as c:
-            items = c.execute(
-                """select * from proactive_notification where owner_id=%s and status='delivered'
-            and dismissed_at is null and (%s='delivered' or (%s='unread' and read_at is null))
-            order by delivered_at desc limit %s""",
-                (owner, effective, effective, limit),
-            ).fetchall()
-            unread = c.execute(
-                """select count(*) n from proactive_notification where owner_id=%s and status='delivered'
-            and dismissed_at is null and read_at is null""",
-                (owner,),
-            ).fetchone()["n"]
-            return {"items": items, "unread_count": unread}
+        from .notifications import list_notifications
 
-    @router.post("/notifications/{nid}/{op}")
-    def notification_action(nid: str, op: str, service: Service, owner: Owner):
-        from .notifications import action
+        return list_notifications(service.database, status=status, limit=limit)
 
-        return action(service, owner, nid, op)
+    @router.post("/notifications/{nid}/read")
+    def read_notification(nid: str, service: Service):
+        from .notifications import mark_read
+
+        return mark_read(service.database, nid)
+
+    @router.post("/notifications/{nid}/dismiss")
+    def dismiss_notification(nid: str, service: Service):
+        from .notifications import dismiss
+
+        return dismiss(service.database, nid)
+
+    @router.post("/notifications/{nid}/deep-research", status_code=202)
+    def deep_research_notification(nid: str, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.proactive.trigger_deep_research(nid, owner=owner, key=idempotency_key(key))
 
     @router.get("/artifacts")
     def artifacts(service: Service, owner: Owner, limit: int = Query(20, ge=1, le=100)):
         with service.database.connect() as c:
             return {
                 "items": c.execute(
-                    """select id as report_id,task_id,symbol,created_at,content->>'summary' summary,null artifact_id
+                    """select id as report_id,task_id,symbol,created_at,summary,null artifact_id
              from research_report where owner_id=%s union all
              select null,id,null,created_at,task_type,result_ref_json->>'artifact_id' from background_task
              where owner_id=%s and status='succeeded' and result_ref_json ? 'artifact_id' order by created_at desc limit %s""",
                     (owner, owner, limit),
                 ).fetchall()
             }
-
-    @router.get("/goals")
-    def goals(service: Service, owner: Owner):
-        return service.goals.read(owner)
-
-    @router.get("/goals/{gid}")
-    def goal(gid: str, service: Service, owner: Owner):
-        return service.goals.read(owner, gid)
-
-    @router.patch("/goals/{gid}")
-    def edit_goal(gid: str, payload: dict, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.goals.write(owner, payload, gid, idempotency_key(key))
 
     @router.post("/tasks", status_code=202)
     def dispatch(payload: TaskRequest, service: Service, owner: Owner, key: IdempotencyKey = None):
@@ -447,14 +440,6 @@ def create_copilot_router() -> APIRouter:
         task = service.tasks.read(owner, tid, "cancel")
         response.status_code = 202 if task["status"] == "running" else 200
         return task
-
-    @router.get("/tasks/{tid}/callbacks")
-    def callbacks(tid: str, service: Service, owner: Owner):
-        return service.tasks.read(owner, tid, "callbacks")
-
-    @router.post("/tasks/{tid}/callbacks/redrive", status_code=202)
-    def redrive(tid: str, service: Service, owner: Owner):
-        return service.tasks.read(owner, tid, "redrive")
 
     @router.get("/tasks/{tid}/artifact")
     def artifact(tid: str, service: Service, owner: Owner):

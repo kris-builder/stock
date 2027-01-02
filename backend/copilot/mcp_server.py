@@ -222,22 +222,19 @@ class CopilotToolbox:
                 data = jsonable_encoder(
                     self.service.research.tool(context, tool_name, args)
                 )
-            elif tool_name == "goal_list":
-                data = self.service.goals.read(context.owner_id)
-            elif tool_name in {"goal_create", "goal_update"}:
-                goal_id = args.pop("goal_id", None)
-                data = self.service.goals.write(context.owner_id, args, goal_id, context=context)
-            elif tool_name == "task_dispatch":
-                row = self.service.tasks.dispatch(context.owner_id, context=context, **args)
-                data = {"task_id": str(row["id"]), "status": row["status"]}
+            elif tool_name == "update_watchlist_alert":
+                from .runs import check_context
+
+                with self.service.database.connect() as conn:
+                    check_context(conn, context)
+                symbol = args.pop("symbol")
+                data = self.service.watchlist.update_watch(symbol, args)
             elif tool_name == "memory_search":
                 data = self.service.memory_store.search(context.owner_id, **args)
             else:
-                action = {"memory_write": "create", "memory_update": "update", "memory_forget": "forget"}[tool_name]
+                action = {"memory_write": "create", "memory_update": "update", "memory_forget": "delete"}[tool_name]
                 memory_id = args.pop("memory_id", None)
                 data = self.service.memory_store.write(action, args, memory_id=memory_id, context=context)
-                if data["status"] == "forgotten":
-                    data = {key: data[key] for key in ("id", "version", "status")}
         elif tool_name in HISTORY_TOOLS:
             if context is None:
                 raise ValueError("A server-bound conversation is required")

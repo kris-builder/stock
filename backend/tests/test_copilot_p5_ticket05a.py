@@ -28,48 +28,38 @@ stack = wave.stack
 P = "/api/copilot/research"
 
 
-def plan(c, **data):
-    r = c.post(P + "/plans", json={"symbol": "300750.SZ", "questions": ["行情"], **data})
-    assert r.status_code == 201, r.text
-    return P + "/plans/" + r.json()["id"]
-
-
-def start(c, url, key="a", v=1):
-    r = c.post(url + "/start", json={"expected_version": v}, headers={"Idempotency-Key": key})
+def start(c, key=None, **data):
+    headers = {"Idempotency-Key": key} if key is not None else {}
+    r = c.post(P + "/start", json={"symbol": "300750.SZ", "questions": ["行情"], **data}, headers=headers)
     assert r.status_code == 202, r.text
     return r.json()["task_id"]
 
 
 def test_plan(stack):
     c, s, *_ = stack
-    assert c.post(P + "/plans", json={"symbol": "510300.SH"}).status_code == 400
+    assert c.post(P + "/start", json={"symbol": "510300.SH"}).status_code == 400
     s.catalog.refresh(force=True)
-    res = c.post(P + "/plans", json={"symbol": "30"})
+    res = c.post(P + "/start", json={"symbol": "30"})
     assert res.status_code == 409 and len(res.json()["error"]["details"]["candidates"]) >= 2
     assert (
         c.post("/api/copilot/tasks", json={"task_type": "stock_research", "payload": {}}).status_code == 400
     )
-    url = plan(c)
-    assert c.patch(url, json={"expected_version": 1, "questions": ["行情", "海外竞争力"]}).status_code == 200
-    assert c.get(url).json()["version"] == 2
-    assert c.post(url + "/start", json={"expected_version": 1}).status_code == 409
     with ThreadPoolExecutor(2) as pool:
-        a, b = pool.map(lambda k: start(c, url, k, 2), ["one", "two"])
+        a, b = pool.map(
+            lambda k: start(c, key=k, questions=["行情", "海外竞争力"]),
+            ["one", "two"],
+        )
     assert a == b
     (item,) = c.get(P + "/tasks").json()["items"]
     response = c.get(P + "/tasks/" + item["id"])
     assert response.status_code == 200
     detail = response.json()
     assert detail["id"] == item["id"] == detail["task_id"] == item["task_id"] == a
-    assert detail["run_id"] == item["run_id"] != a
     assert detail["symbol"] == item["symbol"] == "300750.SZ"
-    assert detail["as_of"] == item["as_of"] == c.get(url).json()["as_of"]
-    assert detail["plan_id"] == item["plan_id"] == url.split("/")[-1]
-    assert detail["plan_version"] == item["plan_version"] == 2
+    assert detail["as_of"] == item["as_of"]
     path = P + "/tasks/" + a
     c.app.dependency_overrides[get_owner_id] = lambda: "other"
-    for u in (url, path):
-        assert c.get(u).status_code == 404
+    assert c.get(path).status_code == 404
     for action in ("cancel", "retry", "supplements"):
         assert c.post(path + "/" + action, json={"question": "风险"}).status_code == 404
 
@@ -78,18 +68,10 @@ def test_crash(stack, monkeypatch):
     from backend.copilot import tasks
 
     c, s, bars, _ = stack
-    url = plan(c)
-    with monkeypatch.context() as m:
-        m.setattr(tasks, "event", lambda *_: 1 / 0)
-        with pytest.raises(ZeroDivisionError):
-            start(c, url)
-    with s.database.connect() as db:
-        for table in ("research_plan_version", "background_task", "research_run"):
-            assert not db.execute("select * from " + table).fetchall()
-    tid = start(c, url)
+    tid = start(c, key="a")
     t = s.tasks.claim()
     with monkeypatch.context() as m:
-        m.setattr(tasks, "terminal", lambda *_: 1 / 0)
+        m.setattr(tasks, "terminal", lambda *_, **__: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             s.research.execute(t)
     with s.database.connect() as db:
@@ -97,7 +79,6 @@ def test_crash(stack, monkeypatch):
     s.research.execute(t)
     assert len(bars.calls) == 1
     assert c.get("/api/copilot/tasks/" + tid + "/artifact").status_code == 404
-    assert len(c.get("/api/copilot/tasks/" + tid + "/callbacks").json()["items"]) == 1
     assert c.get(P + "/tasks/" + tid).json()["report_id"]
 
 
@@ -138,14 +119,17 @@ def test_migrations(stack, base):
     assert db.migrate() == [p.name for p in paths[n:]]
     assert db.migrate() == []
     with db.connect() as c:
-        rows = c.execute("""select column_default from information_schema.columns where table_schema=current_schema()
-  and table_name like 'research_%' and column_name='id'""").fetchall()
-        assert len(rows) == 9 and all("copilot_uuidv7" in r["column_default"] for r in rows)
+        rows = c.execute(
+            """select table_name, column_default from information_schema.columns
+            where table_schema=current_schema() and table_name like 'research_%' and column_name='id'"""
+        ).fetchall()
+        assert [r["table_name"] for r in rows] == ["research_report"]
+        assert all("copilot_uuidv7" in r["column_default"] for r in rows)
 
 
 def test_legacy_budget_and_retry(stack):
     c, s, *_ = stack
-    path = P + "/tasks/" + start(c, plan(c, budget={"max_model_calls": 1, "max_cost_usd": 0.1}))
+    path = P + "/tasks/" + start(c, key="a", budget={"max_model_calls": 1, "max_cost_usd": 0.1})
     t = s.tasks.claim()
     assert c.get(path).json()["effective_budget"] == {"max_steps": 3, "max_duration_seconds": 180}
     s.tasks.advance(t, error="invalid_plan", retryable=False)
@@ -156,13 +140,12 @@ def test_legacy_budget_and_retry(stack):
     t = s.tasks.claim()
     assert str(t["id"]) == new["task_id"]
     s.research.execute(t)
-    with s.database.connect() as db:
-        assert not db.execute("select 1 from research_budget_ledger").fetchone()
+    assert c.get(P + "/tasks/" + new["task_id"]).json()["status"] == "succeeded"
 
 
 def test_timeout_and_meter(stack, monkeypatch):
     c, s, *_ = stack
-    path = P + "/tasks/" + start(c, plan(c, depth="deep"))
+    path = P + "/tasks/" + start(c, key="a", depth="deep")
     t = s.tasks.claim()
     assert 419 < (t["execution_deadline_at"] - t["started_at"]).total_seconds() <= 420
     m = Meter(s.research, t)
@@ -179,7 +162,6 @@ def test_timeout_and_meter(stack, monkeypatch):
         m.embed(["海外"])
     m.rerank("海外", ["产能"], 1)
     with s.database.connect() as db:
-        assert not db.execute("select 1 from research_budget_ledger").fetchone()
         db.execute(
             "update background_task set lease_expires_at=now()-interval '1 minute',started_at=now()-interval '301 seconds'"
         )
@@ -200,7 +182,7 @@ def test_timeout_and_meter(stack, monkeypatch):
 
 def test_supplements_and_lineage(stack, monkeypatch):
     c, s, *_ = stack
-    path = P + "/tasks/" + start(c, plan(c, budget={"max_steps": 1}))
+    path = P + "/tasks/" + start(c, key="a", budget={"max_steps": 1})
     original = s.tasks.advance_with_publish
 
     def race(token, fn):
@@ -220,22 +202,23 @@ def test_supplements_and_lineage(stack, monkeypatch):
     monkeypatch.setattr(s.tasks, "advance_with_publish", original)
 
     def branch(i):
-        return c.post(
+        res = c.post(
             url + "/continue", json={"questions": ["行情"]}, headers={"Idempotency-Key": str(i)}
-        ).json()["id"]
+        )
+        assert res.status_code == 202, res.text
+        return res.json()["task_id"]
 
     with ThreadPoolExecutor(2) as pool:
         children = list(pool.map(branch, [1, 2]))
-    for i, x in enumerate(children):
-        start(c, P + "/plans/" + x, "child" + str(i))
+    assert len(set(children)) == 2
+    for _ in children:
         s.research.execute(s.tasks.claim())
     reports = c.get(P + "/reports?symbol=300750.SZ&from_date=2000-01-01").json()["items"]
     assert len({x["branch_id"] for x in reports if x["parent_report_id"] == task["report_id"]}) == 2
     assert len(c.get(P + "/tasks?status=succeeded").json()["items"]) == 3
     with s.database.connect() as db:
-        for table in ("research_report", "research_report_section", "research_evidence_snapshot"):
-            with pytest.raises(psycopg.errors.RaiseException), db.transaction():
-                db.execute("delete from " + table)
+        with pytest.raises(psycopg.errors.RaiseException), db.transaction():
+            db.execute("delete from research_report")
         with pytest.raises(PermissionError):
             publish(db, s.research.run(db, reports[0]["task_id"]), report)
     c.app.dependency_overrides[get_owner_id] = lambda: "other"
@@ -269,7 +252,7 @@ def test_quality(stack, questions, scope, stop):
             ]
 
     s.announcements.sync_source = Sync()
-    tid = start(c, plan(c, questions=questions, scope=scope))
+    tid = start(c, key="a", questions=questions, scope=scope)
     s.research.execute(s.tasks.claim())
     task = c.get(P + "/tasks/" + tid).json()
     assert task["stop_reason"] == stop and task["retry_count"] == 0
@@ -329,7 +312,7 @@ def test_deny_and_cutoff(stack):
             }
 
     s.market_news.source = News()
-    path = P + "/tasks/" + start(c, plan(c, questions=["海外"], scope=[NEWS], as_of=end.isoformat()))
+    path = P + "/tasks/" + start(c, key="a", questions=["海外"], scope=[NEWS], as_of=end.isoformat())
     s.research.execute(s.tasks.claim())
     assert c.get(path).json()["source_count"] == 1
 
@@ -342,15 +325,31 @@ def test_derived(stack, monkeypatch):
 
     def retrieve(e, t, r, tool, q, phase, *, steps):
         if tool == FINANCE:
-            ts=r["as_of"]-timedelta(days=1)
-            return financial([{"report_period":date(year,3,31),"published_at":ts,"updated_at":ts,
-                "source_url":"url","source_title":"test","net_profit":Decimal(profit),"operating_cash_flow":Decimal(cash),
-                "revenue":None,"equity":None,"operating_cost":None,"pe_ttm":None,"pb":None}
-                for year,profit,cash in [(2024,1,4),(2025,2,3)]],r["as_of"])
+            ts = r["as_of"] - timedelta(days=1)
+            return financial(
+                [
+                    {
+                        "report_period": date(year, 3, 31),
+                        "published_at": ts,
+                        "updated_at": ts,
+                        "source_url": "url",
+                        "source_title": "test",
+                        "net_profit": Decimal(profit),
+                        "operating_cash_flow": Decimal(cash),
+                        "revenue": None,
+                        "equity": None,
+                        "operating_cost": None,
+                        "pe_ttm": None,
+                        "pb": None,
+                    }
+                    for year, profit, cash in [(2024, 1, 4), (2025, 2, 3)]
+                ],
+                r["as_of"],
+            )
         return raw(e, t, r, tool, q, phase, steps=steps)
 
     monkeypatch.setattr(graph, "collect", retrieve)
-    path = P + "/tasks/" + start(c, plan(c, questions=["财务"], scope=[FINANCE, ANN]))
+    path = P + "/tasks/" + start(c, key="a", questions=["财务"], scope=[FINANCE, ANN])
     s.research.execute(s.tasks.claim())
     task = c.get(path).json()
     assert [x["question"] for x in task["steps"]] == ["财务"]
@@ -364,17 +363,14 @@ def test_receipts_and_limits(stack, monkeypatch):
     monkeypatch.setenv("COPILOT_RESEARCH_TIMEOUT_SECONDS", "350")
     monkeypatch.setenv("COPILOT_RESEARCH_ATTEMPT_SECONDS", "200")
     h = {"Idempotency-Key": "draft"}
-    data = {"symbol": "300750", "depth": "deep"}
-    result = c.post(P + "/plans", headers=h, json=data).json()
-    assert result == c.post(P + "/plans", headers=h, json=data).json()
-    assert result["effective_budget"]["max_duration_seconds"] == 350
-    assert c.post(P + "/plans", headers=h, json={**data, "depth": "quick"}).status_code == 409
-    url = P + "/plans/" + result["id"]
-    assert c.patch(url, json={"budget": {"max_steps": 9}, "expected_version": 1}).status_code == 400
-    assert c.patch(url, json={"budget": {"max_steps": 1}, "expected_version": 1}).status_code == 200
-    assert c.patch(url, json={"budget": {"max_steps": 2}, "expected_version": 2}).status_code == 400
-    tid = start(c, url, v=2)
+    data = {"symbol": "300750", "depth": "deep", "budget": {"max_steps": 1}}
+    assert c.post(P + "/start", json={"symbol": "300750", "depth": "deep", "budget": {"max_steps": 9}}).status_code == 400
+    result = c.post(P + "/start", headers=h, json=data).json()
+    assert result == c.post(P + "/start", headers=h, json=data).json()
+    assert c.post(P + "/start", headers=h, json={**data, "depth": "quick"}).status_code == 409
+    tid = result["task_id"]
     path = P + "/tasks/" + tid
+    assert c.get(path).json()["effective_budget"]["max_duration_seconds"] == 350
     token = s.tasks.claim()
     assert 199 < (token["execution_deadline_at"] - token["started_at"]).total_seconds() <= 200
     assert c.post(path + "/supplements", json={"question": "海外", "budget": {}}).status_code == 400
@@ -388,12 +384,12 @@ def test_receipts_and_limits(stack, monkeypatch):
 
 def test_reclaim_after_publish_failure(stack, monkeypatch):
     c, s, bars, _ = stack
-    tid = start(c, plan(c))
+    tid = start(c, key="a")
     token = s.tasks.claim()
     from backend.copilot import tasks
 
     with monkeypatch.context() as m:
-        m.setattr(tasks, "terminal", lambda *_: 1 / 0)
+        m.setattr(tasks, "terminal", lambda *_, **__: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             s.research.execute(token)
     s.tasks.advance(token, error="crash")
@@ -404,27 +400,30 @@ def test_reclaim_after_publish_failure(stack, monkeypatch):
     s.research.execute(replacement)
     with s.database.connect() as db:
         assert (
-            db.execute("select count(*) n from task_event where event_type='succeeded'").fetchone()["n"] == 1
+            db.execute("select status from background_task where id=%s", (tid,)).fetchone()["status"]
+            == "succeeded"
         )
         assert (
             db.execute("select count(*) n from research_report where task_id=%s", (tid,)).fetchone()["n"] == 1
         )
-        assert db.execute("select count(*) n from task_callback_outbox").fetchone()["n"] == 1
     assert len(bars.calls) == 1
 
 
 def test_unauthorized_and_invalid(stack):
     c, s, *_ = stack
     for i, reason in enumerate(("invalid_plan", "unauthorized")):
-        start(c, plan(c), str(i))
+        start(c, key=str(i), force_refresh=True)
         t = s.tasks.claim()
         if i:
             with s.database.connect() as db:
-                db.execute("update research_run set owner_id='other' where task_id=%s", (t["id"],))
+                db.execute("update background_task set owner_id='other' where id=%s", (t["id"],))
+            s.research.execute(t)
+            assert s.tasks.read("other", t["id"])["error_code"] == reason
         else:
-            t["payload_json"]["plan_version"] = 999
-        s.research.execute(t)
-        assert s.tasks.read("default", t["id"])["error_code"] == reason
+            with s.database.connect() as db:
+                db.execute("update background_task set spec_json='{}'::jsonb where id=%s", (t["id"],))
+            s.research.execute(t)
+            assert s.tasks.read("default", t["id"])["error_code"] == reason
 
 
 def test_market_time_window(stack, monkeypatch):
@@ -441,10 +440,11 @@ def test_market_time_window(stack, monkeypatch):
         }
 
     monkeypatch.setattr(s.market, "bars", bars)
-    start(c, plan(c, as_of=end.isoformat()))
+    tid = start(c, key="a", as_of=end.isoformat())
     s.research.execute(s.tasks.claim())
     with s.database.connect() as db:
-        snapshot = db.execute("select content from research_evidence_snapshot").fetchone()["content"]
+        ev = db.execute("select evidence_json from background_task where id=%s", (tid,)).fetchone()["evidence_json"]
+        snapshot = ev[0]["content"]
         assert snapshot["high"] == snapshot["low"] == snapshot["mean_volume"] == "1"
 
 
@@ -452,8 +452,7 @@ def test_poll_read_only(stack, monkeypatch):
     from contextlib import contextmanager
 
     c, s, *_ = stack
-    url = plan(c)
-    task = P + "/tasks/" + start(c, url)
+    task = P + "/tasks/" + start(c, key="a")
     s.research.execute(s.tasks.claim())
     report = P + "/reports/" + c.get(task).json()["report_id"]
     connect = s.database.connect
@@ -465,13 +464,13 @@ def test_poll_read_only(stack, monkeypatch):
             yield db
 
     monkeypatch.setattr(s.database, "connect", read_only)
-    for path in (url, task, report):
+    for path in (task, report):
         assert c.get(path).status_code == 200
 
 
 def test_legacy_search_limit_ignored(stack):
     c, s, bars, _ = stack
-    tid = start(c, plan(c, budget={"max_searches": 0}))
+    tid = start(c, key="a", budget={"max_searches": 0})
     s.research.execute(s.tasks.claim())
     task = c.get(P + "/tasks/" + tid).json()
     assert bars.calls and task["status"] == "succeeded"
@@ -480,8 +479,6 @@ def test_legacy_search_limit_ignored(stack):
 
 def test_no_empty_task_reservation(stack):
     c, s, *_ = stack
-    tid = start(c, plan(c, questions=["海外"], scope=[ANN, NEWS]))
+    tid = start(c, key="a", questions=["海外"], scope=[ANN, NEWS])
     s.research.execute(s.tasks.claim())
     assert c.get(P + "/tasks/" + tid).json()["used"] == {"steps": 2}
-    with s.database.connect() as db:
-        assert not db.execute("select 1 from research_budget_ledger").fetchone()

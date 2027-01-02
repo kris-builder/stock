@@ -1,15 +1,37 @@
+import json
+import logging
 from datetime import datetime
 
+import httpx
 from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.copilot.models import MarketError
 
-from .goals import digest, missing, uid
-from .research_budget import Budget, balance, limits, research_owner_lock
+from .deadline import remaining, timeout_for
+from .llm_provider import OpenAICompatibleProvider
+from .research_budget import Budget, balance, hydrate_task, limits, research_owner_lock
 from .research_graph import execute_graph
 from .research_sources import SH, TOOLS
-from .tasks import event, now
+from .tasks import STAGE_TEXT, cfg, digest, missing, now, uid
+
+log = logging.getLogger(__name__)
+
+COMPARE_PROMPT = (
+    "你是严谨客观的投研对比分析员。严格依据输入的两版研报（previous 与 current）JSON，"
+    "输出一份简洁中文版本差异对比 JSON。严禁编造输入中未出现的数字或来源，严禁荐股或目标价。"
+    '返回 {"comparison_summary":"2-4句核心差异总结",'
+    '"conclusion_changes":["核心判断变化1"],'
+    '"metric_changes":["关键数字/证据变化1"]}。'
+)
+
+
+class _CompareResult(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    comparison_summary: str = Field(min_length=1)
+    conclusion_changes: list[str] = []
+    metric_changes: list[str] = []
 
 
 def invalid(code="INVALID_PLAN", status=400):
@@ -17,16 +39,12 @@ def invalid(code="INVALID_PLAN", status=400):
 
 
 def validate(p):
-    if (
-        set(p) != {"plan_id", "plan_version", "run_id"}
-        or type(p["plan_version"]) != int
-        or p["plan_version"] < 1
-    ):
+    if not isinstance(p, dict) or not p.get("symbol") or p.get("depth") not in ("quick", "deep", "custom"):
         invalid()
     return {
-        "plan_id": str(uid(p["plan_id"])),
-        "plan_version": p["plan_version"],
-        "run_id": str(uid(p["run_id"])),
+        "symbol": str(p["symbol"]),
+        "depth": p["depth"],
+        "objective": str(p.get("objective") or "全面研究"),
     }
 
 
@@ -79,11 +97,50 @@ def owned(c, table, owner, id, *, for_update: bool = False):
     )
 
 
-def view(p):
+def _deterministic_compare(previous: dict, current: dict, new_sources: list[dict]) -> dict:
+    prev_body = previous.get("report_json") or {}
+    curr_body = current.get("report_json") or {}
+    prev_summary = (previous.get("summary") or prev_body.get("summary") or "").strip()
+    curr_summary = (current.get("summary") or curr_body.get("summary") or "").strip()
+
+    conclusion_changes: list[str] = []
+    if prev_summary != curr_summary:
+        conclusion_changes.append(f"核心摘要更新：{curr_summary[:180]}")
+    else:
+        conclusion_changes.append("核心结论与上一版本保持一致。")
+
+    prev_stop = prev_body.get("stop_reason")
+    curr_stop = curr_body.get("stop_reason")
+    if prev_stop and curr_stop and prev_stop != curr_stop:
+        conclusion_changes.append(f"研究完成状态由 {prev_stop} 变为 {curr_stop}。")
+
+    prev_facts = {f.get("fact", "") for f in (prev_body.get("key_findings") or []) if f.get("fact")}
+    curr_facts = [f.get("fact", "") for f in (curr_body.get("key_findings") or []) if f.get("fact")]
+    added_facts = [fact for fact in curr_facts if fact not in prev_facts]
+    metric_changes = [f"新增证据要点：{fact[:160]}" for fact in added_facts[:4]]
+
+    prev_gaps = set(prev_body.get("gaps") or [])
+    curr_gaps = set(curr_body.get("gaps") or [])
+    resolved_gaps = sorted(prev_gaps - curr_gaps)
+    new_gaps = sorted(curr_gaps - prev_gaps)
+    if resolved_gaps:
+        metric_changes.append("已补齐缺口：" + "、".join(resolved_gaps[:3]))
+    if new_gaps:
+        metric_changes.append("新增待核实项：" + "、".join(new_gaps[:3]))
+
+    parts = [
+        f"对比 {previous['as_of'].astimezone(SH).date().isoformat()} 与 {current['as_of'].astimezone(SH).date().isoformat()} 两版研报：",
+    ]
+    if added_facts:
+        parts.append(f"新增 {len(added_facts)} 条关键证据要点，重点包括：{added_facts[0][:100]}。")
+    else:
+        parts.append("核心证据要点较上一版本无显著新增。")
+    if new_sources:
+        parts.append(f"新增 {len(new_sources)} 份参考来源（如《{new_sources[0]['title'][:40]}》）。")
     return {
-        **{k: v for k, v in p.items() if k != "spec"},
-        **{k: v for k, v in p["spec"].items() if not k.startswith("_")},
-        "effective_budget": p["spec"]["budget"],
+        "comparison_summary": "".join(parts),
+        "conclusion_changes": conclusion_changes,
+        "metric_changes": metric_changes,
     }
 
 
@@ -96,14 +153,9 @@ class Research(Budget):
 
     def execute(self, t):
         try:
-            payload = validate(t["payload_json"])
             with self.db.connect() as c:
                 r = self.run(c, t["id"])
-                if not r or payload != {
-                    "plan_id": str(r["plan_id"]),
-                    "plan_version": r["plan_version"],
-                    "run_id": str(r["id"]),
-                }:
+                if not r or not r.get("symbol") or not (r.get("spec") or {}).get("scope"):
                     invalid()
         except (MarketError, TypeError, ValueError):
             self.tasks.advance(t, error="invalid_plan", retryable=False)
@@ -115,9 +167,10 @@ class Research(Budget):
 
         with self.db.connect() as c:
             report = owned(c, "research_report", owner, report_id)
+            refs = report.get("evidence_refs_json") or (report.get("report_json") or {}).get("evidence_refs") or []
             if not any(
                 ref.get("document_id") == document_id and (ref.get("cell") or ref.get("page_number"))
-                for ref in report["content"]["evidence_refs"]
+                for ref in refs
             ):
                 missing()
             doc = c.execute(
@@ -127,170 +180,210 @@ class Research(Budget):
             ).fetchone()
         return read_pdf(doc) or missing()
 
-    def write(self, owner, action, id, data, key, *, context=None):
+    def _resolve_start_input(self, owner, data, *, parent_id=None):
+        data = dict(data or {})
+        editable = {"questions", "scope", "budget", "objective", "focus_areas"}
+        allowed = editable | {"symbol", "depth", "parent_report_id", "as_of", "force_refresh"}
+        if data.keys() - allowed:
+            invalid()
+        refresh = data.get("force_refresh", False)
+        if type(refresh) is not bool:
+            invalid()
+
+        parent = parent_id if parent_id is not None else data.get("parent_report_id")
+        origin_report_id = None
+        if parent is not None:
+            with self.db.connect() as c:
+                base = owned(c, "research_report", owner, parent)
+                if digest(base["report_json"]) != base["content_sha256"]:
+                    missing()
+            if data.get("symbol", base["symbol"]) != base["symbol"]:
+                invalid()
+            origin_report_id = base["origin_report_id"] or base["id"]
+            data = {
+                "as_of": base["as_of"].isoformat(),
+                **data,
+                "symbol": base["symbol"],
+                "parent_report_id": str(base["id"]),
+            }
+
+        q = texts([data.get("symbol")])[0]
+        items = self.service.catalog.search(q, 30)["items"]
+        if len(items) > 1:
+            raise MarketError(
+                409, "AMBIGUOUS_SYMBOL", "Select a security", {"candidates": items}
+            )
+        if not items or items[0]["asset_type"] != "stock":
+            invalid("INVALID_SYMBOL")
+        data["symbol"] = items[0]["symbol"]
+        if origin_report_id is not None:
+            data["_origin_report_id"] = origin_report_id
+        return data
+
+    def _idem_replay(self, c, owner, key, fingerprint):
+        cache_key = f"idem:research:{owner}:{key}"
+        row = c.execute(
+            """SELECT value_json FROM kv_cache
+            WHERE key=%s AND (expires_at IS NULL OR expires_at > clock_timestamp())""",
+            (cache_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        saved = row["value_json"] or {}
+        if saved.get("fingerprint") != fingerprint:
+            invalid("IDEMPOTENCY_CONFLICT", 409)
+        return saved.get("response")
+
+    def _idem_store(self, c, owner, key, fingerprint, response):
+        cache_key = f"idem:research:{owner}:{key}"
+        c.execute(
+            """INSERT INTO kv_cache (key, value_json, expires_at, updated_at)
+            VALUES (%s, %s, clock_timestamp() + interval '24 hours', clock_timestamp())
+            ON CONFLICT (key) DO UPDATE
+            SET value_json = EXCLUDED.value_json,
+                expires_at = EXCLUDED.expires_at,
+                updated_at = EXCLUDED.updated_at""",
+            (cache_key, Jsonb({"fingerprint": fingerprint, "response": jsonable_encoder(response)})),
+        )
+
+    def start(self, owner, data, *, key=None, context=None, notification_id=None, parent_id=None):
+        """One-click research start: validate -> reuse in-flight if eligible -> insert background_task."""
+        action = "continue" if parent_id is not None else "start"
+        return self.write(
+            owner, action, parent_id, data or {}, key, context=context, notification_id=notification_id
+        )
+
+    def start_in_tx(
+        self,
+        c,
+        owner,
+        resolved_data,
+        *,
+        context=None,
+        notification_id=None,
+    ):
+        """Insert or reuse a research task inside an existing transaction (caller holds research_owner_lock)."""
+        data = dict(resolved_data)
+        origin_report_id = data.pop("_origin_report_id", None)
+        refresh = data.get("force_refresh", False)
+        if type(refresh) is not bool:
+            invalid()
+        try:
+            cut = datetime.fromisoformat(data["as_of"]) if "as_of" in data else now(c)
+        except (ValueError, TypeError):
+            invalid()
+        if not cut.tzinfo or cut > now(c):
+            invalid()
+        spec = specification(data)
+        spec["as_of_mode"] = "explicit" if "as_of" in data else "default"
+        if refresh:
+            spec["_refresh"] = True
+        if context:
+            spec["_origin_conversation_id"] = context.conversation_id
+
+        parent_report_id = uid(data["parent_report_id"]) if data.get("parent_report_id") else None
+        request = {
+            "owner_id": owner,
+            "symbol": data["symbol"],
+            "spec": spec,
+            "parent_report_id": parent_report_id,
+        }
+        if matched := self.candidate(c, request):
+            return matched
+
+        policy = self.policy(owner)
+        if context and not policy.enabled:
+            return {
+                "status": "needs_confirmation",
+                "symbol": data["symbol"],
+                "as_of": cut.astimezone(SH),
+                "depth": spec["depth"],
+                "effective_budget": spec["budget"],
+                "questions": spec["questions"],
+                "scope": spec["scope"],
+            }
+        if context and spec["depth"] not in {
+            "quick": {"quick"},
+            "deep": {"quick", "deep"},
+            "custom": {"quick", "deep", "custom"},
+        }.get(policy.max_depth, set()):
+            invalid("DEPTH_NOT_ALLOWED", 409)
+
+        spec = {**spec, "budget": limits(spec["depth"], {}, spec["budget"])}
+        return self.enqueue(
+            c,
+            owner,
+            data["symbol"],
+            cut.astimezone(SH),
+            spec,
+            parent_report_id=parent_report_id,
+            origin_report_id=origin_report_id,
+            context=context,
+            notification_id=notification_id,
+        )
+
+    def write(self, owner, action, id, data, key=None, *, context=None, notification_id=None):
         from .runs import check_context
 
         if key and key.startswith("~") and not context:
             invalid("INVALID_REQUEST")
         if context and (context.owner_id != owner or not context.tool_call_id):
             missing()
-        # Resolve outside the transaction. Planning is local and never sends a model request.
-        fingerprint = digest([action, id, data])
 
-        def replay(c):
-            prior = c.execute(
-                "select * from research_receipt where owner_id=%s and key=%s",
-                (owner, key),
-            ).fetchone()
-            if prior and prior["fingerprint"] != fingerprint:
-                invalid("IDEMPOTENCY_CONFLICT", 409)
-            return prior and prior["response"]
+        data = dict(data or {})
+        fingerprint = digest([action, id, data])
 
         if key:
             with self.db.connect() as c:
-                if result := replay(c):
+                if result := self._idem_replay(c, owner, key, fingerprint):
                     if context:
                         check_context(c, context)
                     return result
-        if action in ("create", "continue"):
-            parent = id if action == "continue" else data.get("parent_report_id")
-            if parent is not None:
-                with self.db.connect() as c:
-                    base = owned(c, "research_report", owner, parent)
-                    if digest(base["content"]) != base["content_sha256"]:
-                        missing()
-                if data.get("symbol", base["symbol"]) != base["symbol"]:
-                    invalid()
-                data = {
-                    "as_of": base["as_of"].isoformat(),
-                    **data,
-                    "symbol": base["symbol"],
-                    "parent_report_id": parent,
-                }
-            q = texts([data.get("symbol")])[0]
-            items = self.service.catalog.search(q, 30)["items"]
-            if len(items) > 1:
-                raise MarketError(
-                    409, "AMBIGUOUS_SYMBOL", "Select a security", {"candidates": items}
-                )
-            if not items or items[0]["asset_type"] != "stock":
-                invalid("INVALID_SYMBOL")
-            data = {**data, "symbol": items[0]["symbol"]}
-        with self.db.connect() as c:
-            from .goals import lock
 
-            lock(c, owner)
+        resolved = None
+        if action in ("start", "create", "continue"):
+            parent = id if action == "continue" else data.get("parent_report_id")
+            resolved = self._resolve_start_input(owner, data, parent_id=parent)
+
+        with self.db.connect() as c:
             research_owner_lock(c, owner)
             if context:
-                # Keep the server-bound turn and ownership checks independent of message text.
                 if not c.execute(
-                    """select 1 from chat_entry e join chat_run_lease l using(conversation_id,turn_id)
-                       where e.conversation_id=%s and e.turn_id=%s and l.owner_id=%s
-                       and e.entry_type='user_message'""",
-                    (context.conversation_id, context.turn_id, owner),
+                    """SELECT 1 FROM chat_entry
+                    WHERE conversation_id=%s AND turn_id=%s AND entry_type='user_message'
+                    LIMIT 1""",
+                    (context.conversation_id, context.turn_id),
                 ).fetchone():
                     missing()
                 check_context(c, context)
-            if key and (result := replay(c)):
+            if key and (result := self._idem_replay(c, owner, key, fingerprint)):
                 return result
-            result = self.change(c, owner, action, id, data, context)
+            result = self.change(
+                c,
+                owner,
+                action,
+                id,
+                resolved if resolved is not None else data,
+                context,
+                notification_id=notification_id,
+            )
             if context:
                 check_context(c, context)
             if key:
-                c.execute(
-                    "insert into research_receipt(owner_id,key,fingerprint,response) values(%s,%s,%s,%s)",
-                    (owner, key, fingerprint, Jsonb(jsonable_encoder(result))),
-                )
-            return result
+                self._idem_store(c, owner, key, fingerprint, result)
+        if isinstance(result, dict) and result.get("task_id") and not result.get("reused"):
+            self.tasks.wake()
+        return result
 
-    def change(self, c, owner, action, id, data, context=None):
-        editable = {"questions", "scope", "budget", "objective", "focus_areas"}
-        if action in ("create", "continue"):
-            refresh = data.get("force_refresh", False)
-            if type(refresh) is not bool:
-                invalid()
-            if (
-                data.keys()
-                - editable
-                - {"symbol", "depth", "parent_report_id", "as_of", "force_refresh"}
-            ):
-                invalid()
-            try:
-                cut = (
-                    datetime.fromisoformat(data["as_of"]) if "as_of" in data else now(c)
-                )
-            except (ValueError, TypeError):
-                invalid()
-            if not cut.tzinfo or cut > now(c):
-                invalid()
-            spec = specification(data)
-            spec["as_of_mode"] = "explicit" if "as_of" in data else "default"
-            if refresh:
-                spec["_refresh"] = True
-            if context:
-                spec["_origin_conversation_id"] = context.conversation_id
-                # Reuse before creating a new chat draft, including when daily limits are exhausted.
-                request = {
-                    "owner_id": owner,
-                    "symbol": data["symbol"],
-                    "spec": spec,
-                    "parent_report_id": data.get("parent_report_id"),
-                }
-                if matched := self.candidate(c, request):
-                    return matched
-            p = c.execute(
-                """insert into research_plan(owner_id,symbol,as_of,parent_report_id,spec,source_channel)
-    values(%s,%s,%s,%s,%s,%s) returning *""",
-                (
-                    owner,
-                    data["symbol"],
-                    cut.astimezone(SH),
-                    data.get("parent_report_id"),
-                    Jsonb(spec),
-                    "agent" if context else "http",
-                ),
-            ).fetchone()
-            if context:
-                return self.start(c, p, context)
-            return view(p)
-        if action in ("edit", "start"):
-            p = owned(c, "research_plan", owner, id, for_update=action == "edit")
-            v = p["version"]
-            if (
-                type(data.get("expected_version")) != int
-                or data["expected_version"] != v
-            ):
-                invalid("VERSION_CONFLICT", 409)
-            if p["spec"].get("_watch"):
-                invalid("WATCH_SCOPE_LOCKED", 409)
-            if action == "edit":
-                if data.keys() - editable - {"expected_version"}:
-                    invalid()
-                spec = {**p["spec"], **specification(data, p["spec"])}
-                return view(
-                    c.execute(
-                        "update research_plan set version=version+1,spec=%s where id=%s returning *",
-                        (Jsonb(spec), p["id"]),
-                    ).fetchone()
-                )
-            if set(data) != {"expected_version"}:
-                invalid()
-            return self.start(c, p)
-        candidate = owned(c, "background_task", owner, id)
-        if candidate["goal_id"]:
-            from .proactive import guard
-
-            if not guard(c, candidate, retry=action == "retry"):
-                invalid("WATCH_SCOPE_LOCKED", 409)
-            if (
-                action == "supplement"
-                and data.get("question") not in self.run(c, candidate["id"])["spec"]["questions"]
-            ):
-                invalid("WATCH_SCOPE_LOCKED", 409)
+    def change(self, c, owner, action, id, data, context=None, *, notification_id=None):
+        if action in ("start", "create", "continue"):
+            return self.start_in_tx(
+                c, owner, data, context=context, notification_id=notification_id
+            )
         t = owned(c, "background_task", owner, id, for_update=True)
-        r = self.run(c, t["id"], for_update=True) or missing()
-        if r["owner_id"] != owner:
+        if t["task_type"] != "stock_research":
             missing()
+        r = hydrate_task(t)
         if action == "cancel":
             if data:
                 invalid()
@@ -301,190 +394,159 @@ class Research(Budget):
             if data:
                 invalid()
             if prior := c.execute(
-                "select task_id from research_run where retry_of_task_id=%s", (t["id"],)
+                """SELECT id AS task_id, status, symbol, depth, as_of
+                FROM background_task WHERE retry_of_task_id=%s""",
+                (t["id"],),
             ).fetchone():
-                return prior
+                return {**prior, "reused": True}
             left = balance(c, r)["remaining"]
             if min(left.values()) <= 0:
                 invalid("BUDGET_EXHAUSTED", 409)
-            watch = None
-            if t["goal_id"]:
-                watch = c.execute(
-                    "select * from proactive_event_log where id=%s", (t["event_log_id"],)
-                ).fetchone()
-            result = self.enqueue(
+            return self.enqueue(
                 c,
-                owned(c, "research_plan", owner, r["plan_id"], for_update=True),
-                r["plan_version"],
-                r,
-                watch=watch,
+                owner,
+                r["symbol"],
+                r["as_of"],
+                r["spec"],
+                parent_report_id=r.get("parent_report_id"),
+                origin_report_id=r.get("origin_report_id"),
+                prior=r,
+                notification_id=r.get("notification_id"),
             )
-            if watch:
-                c.execute(
-                    "update proactive_event_log set task_id=%s,status='dispatched',attempts=attempts+1 where id=%s",
-                    (result["task_id"], watch["id"]),
+        if action == "supplement":
+            if t["status"] not in ("pending", "running") or t["cancel_requested_at"]:
+                raise MarketError(
+                    409, "TASK_ALREADY_FINISHED", "Use /reports/{id}/continue"
                 )
-            return result
-        if t["status"] not in ("pending", "running") or t["cancel_requested_at"]:
-            raise MarketError(
-                409, "TASK_ALREADY_FINISHED", "Use /reports/{id}/continue"
-            )
-        if set(data) != {"question"}:
-            invalid()
-        event(c, t, "supplement")
-        return c.execute(
-            "update research_run set supplements=supplements||%s,supplement_version=supplement_version+1 where id=%s returning supplement_version",
-            (Jsonb(texts([data["question"]])), r["id"]),
-        ).fetchone()
+            if set(data) != {"question"}:
+                invalid()
+            return c.execute(
+                """UPDATE background_task
+                SET supplements_json = supplements_json || %s,
+                    supplement_version = supplement_version + 1,
+                    updated_at = clock_timestamp()
+                WHERE id = %s
+                RETURNING supplement_version""",
+                (Jsonb(texts([data["question"]])), t["id"]),
+            ).fetchone()
+        invalid("INVALID_REQUEST")
 
     def candidate(self, c, p):
         if p["spec"].get("_refresh") or p.get("parent_report_id"):
-            return
+            return None
         task = c.execute(
-            """select t.id, t.conversation_id from background_task t join research_run r on r.task_id=t.id
-            where t.owner_id=%s and r.owner_id=t.owner_id and r.symbol=%s and t.task_type='stock_research'
-            and t.goal_id is null and t.status in ('pending','running') and t.cancel_requested_at is null
-            order by t.created_at desc limit 1 for update of t""",
-            (p["owner_id"], p["symbol"]),
+            """SELECT id, status, stage, progress, progress_text, symbol, depth, as_of,
+                      published_report_id, conversation_id
+            FROM background_task
+            WHERE owner_id=%s
+              AND symbol=%s
+              AND task_type='stock_research'
+              AND status IN ('pending','running')
+              AND cancel_requested_at IS NULL
+              AND (%s <> 'deep' OR depth = 'deep')
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE""",
+            (p["owner_id"], p["symbol"], p["spec"].get("depth", "quick")),
         ).fetchone()
         if task:
             conversation = p["spec"].get("_origin_conversation_id")
             if conversation and not task["conversation_id"]:
                 c.execute(
-                    "update background_task set conversation_id=%s where id=%s",
+                    "UPDATE background_task SET conversation_id=%s WHERE id=%s",
                     (conversation, task["id"]),
                 )
-            return {"task_id": task["id"]}
+            return {
+                "task_id": task["id"],
+                "status": task["status"],
+                "symbol": task["symbol"],
+                "depth": task["depth"],
+                "as_of": task["as_of"],
+                "reused": True,
+            }
+        return None
 
-    def start(self, c, p, context=None):
-        owner, v, spec = p["owner_id"], p["version"], p["spec"]
-        key = f"~plan_start~:{p['id']}:{v}"
-        prior = c.execute(
-            "select response from research_receipt where owner_id=%s and key=%s",
-            (owner, key),
-        ).fetchone()
-        if prior:
-            return prior["response"]
-        result = None
-        if not context:
-            result = c.execute(
-                "select task_id from research_run where plan_id=%s and plan_version=%s and is_initial_start",
-                (p["id"], v),
-            ).fetchone() or self.candidate(c, p)
-        if not result:
-            policy = self.policy(owner)
-            if context and not policy.enabled:
-                return {
-                    "status": "needs_confirmation",
-                    "plan_id": p["id"],
-                    "version": v,
-                    "symbol": p["symbol"],
-                    "as_of": p["as_of"],
-                    "effective_budget": spec["budget"],
-                    "questions": spec["questions"],
-                    "scope": spec["scope"],
-                }
-            if context and spec["depth"] not in {
-                "quick": {"quick"},
-                "deep": {"quick", "deep"},
-                "custom": {"quick", "deep", "custom"},
-            }.get(policy.max_depth, set()):
-                invalid("DEPTH_NOT_ALLOWED", 409)
-            spec = {**spec, "budget": limits(spec["depth"], {}, spec["budget"])}
-            owned(c, "research_plan", owner, p["id"], for_update=True)
-            c.execute(
-                "insert into research_plan_version(plan_id,version,spec) values(%s,%s,%s)",
-                (p["id"], v, Jsonb(spec)),
-            )
-            result = self.enqueue(c, p, v, context=context)
-        c.execute(
-            "insert into research_receipt(owner_id,key,fingerprint,response) values(%s,%s,%s,%s)",
-            (owner, key, digest(key), Jsonb(jsonable_encoder(result))),
+    def enqueue(
+        self,
+        c,
+        owner,
+        symbol,
+        as_of,
+        spec,
+        *,
+        parent_report_id=None,
+        origin_report_id=None,
+        prior=None,
+        context=None,
+        notification_id=None,
+    ):
+        instant = self.check_daily(c, owner)
+        tid = c.execute("SELECT copilot_uuidv7() AS id").fetchone()["id"]
+        channel = "agent" if context else "http"
+        trigger = {"scheduler": "scheduled", "event": "event"}.get(channel, "once")
+        payload = validate(
+            {"symbol": symbol, "depth": spec["depth"], "objective": spec["objective"]}
         )
-        return result
-
-    def incremental(self, c, g, e):
-        p = g["task_payload_json"]
-        detail = e["detail_json"]
-        question = "本次公告披露" if detail["kind"] == "announcement" else "本次收盘行情"
-        spec = specification({**p, "questions": list(dict.fromkeys([question, *p["questions"]]))})
-        from .notifications import identity
-
-        parent = owned(c, "research_report", g["owner_id"], g["latest_report_id"])
-        prior = [identity(ref) for ref in parent["content"]["evidence_refs"]]
-        spec.update(
-            as_of_mode="explicit",
-            _watch={
-                "prior": prior,
-                "event_id": str(e["id"]),
-                "question": question,
-                "detail": detail,
-                "hypotheses": p["hypotheses"],
-                "counter_conditions": p["counter_conditions"],
-                "watch_items": p["watch_items"],
-                "origin_report_id": p["origin_report_id"],
-            },
-        )
-        channel = "scheduler" if e["event_type"] == "schedule" else "event"
-        plan = c.execute(
-            """insert into research_plan(owner_id,symbol,as_of,parent_report_id,spec,source_channel)
-            values(%s,%s,%s,%s,%s,%s) returning *""",
-            (g["owner_id"], p["symbol"], now(c), g["latest_report_id"], Jsonb(spec), channel),
-        ).fetchone()
-        c.execute(
-            "insert into research_plan_version(plan_id,version,spec) values(%s,1,%s)",
-            (plan["id"], Jsonb(spec)),
-        )
-        result = self.enqueue(c, plan, 1, watch=e)
-        c.execute(
-            """update proactive_event_log set task_id=%s,status='dispatched',attempts=attempts+1,updated_at=now()
-            where id=%s""",
-            (result["task_id"], e["id"]),
-        )
-
-    def enqueue(self, c, p, v, prior=None, context=None, watch=None):
-        instant = self.check_daily(c, p["owner_id"])
-        run = c.execute("select copilot_uuidv7() id").fetchone()["id"]
-        payload = validate({"plan_id": p["id"], "plan_version": v, "run_id": run})
-        channel = p["source_channel"] if watch else "agent" if context else "http"
-        t = self.tasks._insert(
-            c,
-            p["owner_id"],
-            "stock_research",
-            payload,
-            watch["goal_id"] if watch else None,
-            None,
-            channel,
-            digest([None, "stock_research", payload, channel]),
-            context,
-            p["spec"].get("_origin_conversation_id"),
-            instant,
-        )
-        if watch:
-            c.execute(
-                "update background_task set goal_version=%s,event_log_id=%s where id=%s",
-                (watch["goal_version"], watch["id"], t["id"]),
-            )
         old = prior or {}
-        return c.execute(
-            """insert into research_run(id,owner_id,symbol,task_id,plan_id,plan_version,is_initial_start,retry_of_task_id,budget_id,as_of,total_deadline_at,supplement_version,supplements)
-  values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning task_id""",
+        budget_id = old.get("budget_id") or tid
+        conversation_id = (
+            context.conversation_id
+            if context
+            else spec.get("_origin_conversation_id") or old.get("conversation_id")
+        )
+        row = c.execute(
+            """INSERT INTO background_task(
+                id, owner_id, source_channel, trigger_type, conversation_id, turn_id,
+                task_type, idempotency_key, request_hash, payload_json, payload_summary,
+                max_retries, symbol, depth, as_of, spec_json,
+                steps_json, evidence_json, supplements_json, supplement_version,
+                parent_report_id, origin_report_id, retry_of_task_id, budget_id,
+                total_deadline_at, progress_text, notification_id, created_at
+            )
+            VALUES(
+                %s,%s,%s,%s,%s,%s,
+                'stock_research',NULL,%s,%s,%s,
+                %s,%s,%s,%s,%s,
+                '[]'::jsonb,'[]'::jsonb,%s,%s,
+                %s,%s,%s,%s,
+                %s,%s,%s,%s
+            )
+            RETURNING id AS task_id, status, symbol, depth, as_of""",
             (
-                run,
-                p["owner_id"],
-                p["symbol"],
-                t["id"],
-                p["id"],
-                v,
-                not prior,
-                old.get("task_id"),
-                old.get("budget_id", t["id"]),
-                p["as_of"],
-                old.get("total_deadline_at"),
-                old.get("supplement_version", 0),
+                tid,
+                owner,
+                channel,
+                trigger,
+                conversation_id,
+                context.turn_id if context else None,
+                digest([None, "stock_research", payload, channel]),
+                Jsonb(payload),
+                json.dumps(payload, ensure_ascii=False, default=str),
+                cfg("DEFAULT_MAX_RETRIES", 3),
+                symbol,
+                spec["depth"],
+                as_of,
+                Jsonb(spec),
                 Jsonb(old.get("supplements", [])),
+                old.get("supplement_version", 0),
+                parent_report_id,
+                origin_report_id,
+                old.get("id"),
+                budget_id,
+                old.get("total_deadline_at"),
+                STAGE_TEXT["queued"],
+                notification_id,
+                instant,
             ),
         ).fetchone()
+        if notification_id is not None:
+            c.execute(
+                """UPDATE proactive_notification
+                SET payload_json = jsonb_set(COALESCE(payload_json, '{}'::jsonb), '{task_id}', to_jsonb(%s::text), true)
+                WHERE id = %s""",
+                (str(tid), notification_id),
+            )
+        return {**row, "reused": False}
 
     def list(
         self,
@@ -497,23 +559,25 @@ class Research(Budget):
         from_date=None,
         to_date=None,
     ):
-        table = {
-            "plans": "research_plan",
-            "reports": "research_report",
-            "tasks": "research_run r join background_task t on t.id=r.task_id and t.owner_id=r.owner_id",
-        }[kind]
-        alias = "r" if kind == "tasks" else table
-        fields = {
-            "tasks": """t.id as id, r.id as run_id, r.task_id, r.owner_id, r.symbol, r.as_of,
-                r.plan_id, r.plan_version, r.is_initial_start, r.retry_of_task_id, r.budget_id,
-                r.total_deadline_at, r.supplement_version, r.supplements, r.stop_reason,
-                r.published_report_id, r.published_report_id as report_id, t.status, t.stage,
-                t.progress, t.cancel_requested_at, t.created_at,t.source_channel""",
-            "plans": "*",
-            "reports": "id,task_id,symbol,as_of,parent_report_id,branch_id,delivery_status,created_at,content->>'summary' as summary",
-        }[kind]
+        if kind == "tasks":
+            table = "background_task"
+            fields = """id, id AS task_id, owner_id, symbol, depth, as_of,
+                parent_report_id, origin_report_id, retry_of_task_id, budget_id,
+                total_deadline_at, supplement_version, supplements_json AS supplements,
+                stop_reason, published_report_id, published_report_id AS report_id,
+                status, stage, progress, progress_text, error_code, error_message,
+                cancel_requested_at, created_at, source_channel"""
+            extra_where = " AND task_type = 'stock_research'"
+        elif kind == "reports":
+            table = "research_report"
+            fields = """id, task_id, symbol, as_of, parent_report_id, origin_report_id,
+                branch_id, status, delivery_status, summary, created_at"""
+            extra_where = ""
+        else:
+            invalid("INVALID_REQUEST")
+
         args = [owner]
-        sql = f"select {fields} from {table} where {alias}.owner_id=%s"
+        sql = f"SELECT {fields} FROM {table} WHERE owner_id=%s{extra_where}"
         for field, value in (
             ("symbol=", symbol),
             ("status=", status),
@@ -521,94 +585,232 @@ class Research(Budget):
             ("(created_at at time zone 'Asia/Shanghai')::date<=", to_date),
         ):
             if value is not None:
-                sql += " and " + field + "%s"
+                sql += " AND " + field + "%s"
                 args.append(value)
         with self.db.connect() as c:
             rows = c.execute(
-                sql + " order by created_at desc," + alias + ".id limit %s offset %s",
+                sql + " ORDER BY created_at DESC, id LIMIT %s OFFSET %s",
                 (*args, limit, (page - 1) * limit),
             ).fetchall()
-            return {"items": [view(x) for x in rows] if kind == "plans" else rows}
+            return {"items": rows}
 
     def read(self, owner, kind, id, section=None, page=1, page_size=20):
         with self.db.connect() as c:
-            if kind == "plans":
-                return view(owned(c, "research_plan", owner, id, for_update=False))
             if kind == "tasks":
                 t = owned(c, "background_task", owner, id, for_update=False)
-                r = self.run(c, t["id"], for_update=False) or missing()
-                if r["owner_id"] != owner:
+                if t["task_type"] != "stock_research":
                     missing()
-                steps = c.execute(
-                    "select * from research_run_step where run_id=%s order by id",
-                    (r["id"],),
-                ).fetchall()
-                count = c.execute(
-                    "select count(distinct content->>'source_url') n from research_evidence_snapshot where run_id=%s",
-                    (r["id"],),
-                ).fetchone()["n"]
-                questions = (
-                    r["spec"]["questions"] + r["spec"]["focus_areas"] + r["supplements"]
+                r = hydrate_task(t)
+                steps = list(r.get("steps_json") or [])
+                evidences = list(r.get("evidence_json") or [])
+                count = len(
+                    {
+                        (e.get("content") or {}).get("source_url")
+                        for e in evidences
+                        if (e.get("content") or {}).get("source_url")
+                    }
                 )
-                remaining = [
+                questions = (
+                    r["spec"].get("questions", [])
+                    + r["spec"].get("focus_areas", [])
+                    + r["supplements"]
+                )
+                remaining_qs = [
                     q
                     for q in questions
                     if not any(
-                        x["question"] == q and x["status"] == "succeeded" for x in steps
+                        x.get("question") == q and x.get("status") == "succeeded" for x in steps
                     )
                 ]
                 if r["published_report_id"]:
-                    remaining = c.execute(
-                        "select content->'open_questions' as questions from research_report where id=%s and owner_id=%s",
+                    row = c.execute(
+                        "SELECT report_json->'open_questions' AS questions FROM research_report WHERE id=%s AND owner_id=%s",
                         (r["published_report_id"], owner),
-                    ).fetchone()["questions"]
+                    ).fetchone()
+                    if row and row["questions"] is not None:
+                        remaining_qs = row["questions"]
                 return {
                     **t,
-                    "task_id": r["task_id"],
-                    "run_id": r["id"],
+                    "task_id": r["id"],
                     "symbol": r["symbol"],
+                    "depth": r["depth"],
                     "as_of": r["as_of"],
-                    "plan_id": r["plan_id"],
-                    "plan_version": r["plan_version"],
                     **balance(c, r),
                     "report_id": r["published_report_id"],
                     "stop_reason": r["stop_reason"],
                     "steps": steps,
                     "source_count": count,
-                    "remaining_questions": remaining,
+                    "remaining_questions": remaining_qs,
                     "supplement_version": r["supplement_version"],
-                    "effective_budget": r["spec"]["budget"],
+                    "supplements": r["supplements"],
+                    "effective_budget": r["spec"].get("budget"),
                     "total_deadline_at": r["total_deadline_at"],
                 }
+            if kind != "reports":
+                invalid("INVALID_REQUEST")
             report = owned(c, "research_report", owner, id, for_update=False)
-            sections = c.execute(
-                """select * from research_report_section where report_id=%s and (%s::text is null or section=%s)
-    order by id limit %s offset %s""",
-                (report["id"], section, section, page_size, (page - 1) * page_size),
-            ).fetchall()
-            content = report.pop("content")
+            body = report.get("report_json") or {}
+            section_names = ("summary", "key_findings", "questions", "gaps", "evidence_refs")
+            all_sections = [
+                {
+                    "report_id": report["id"],
+                    "section": name,
+                    "content": body.get(name),
+                    "content_sha256": digest(body.get(name)),
+                }
+                for name in section_names
+                if name in body
+            ]
             if section is not None:
-                return {**report, "sections": sections}
-            return {**report, **content, "sections": sections}
+                filtered = [s for s in all_sections if s["section"] == section]
+                start = (page - 1) * page_size
+                return {
+                    **{k: v for k, v in report.items() if k != "report_json"},
+                    "sections": filtered[start : start + page_size],
+                }
+            start = (page - 1) * page_size
+            return {
+                **{k: v for k, v in report.items() if k != "report_json"},
+                **body,
+                "markdown_report": report.get("markdown_report") or body.get("markdown_report", ""),
+                "evidence_refs": report.get("evidence_refs_json") or body.get("evidence_refs", []),
+                "sections": all_sections[start : start + page_size],
+            }
+
+    def compare_with_previous(self, owner, report_id):
+        """Compare a published report with its parent or most recent earlier report for the same symbol."""
+        with self.db.connect() as c:
+            current = owned(c, "research_report", owner, report_id, for_update=False)
+            previous = None
+            if current.get("parent_report_id"):
+                previous = c.execute(
+                    "SELECT * FROM research_report WHERE owner_id=%s AND id=%s",
+                    (owner, current["parent_report_id"]),
+                ).fetchone()
+            if previous is None:
+                previous = c.execute(
+                    """SELECT * FROM research_report
+                    WHERE owner_id=%s
+                      AND symbol=%s
+                      AND id<>%s
+                      AND (created_at < %s OR (created_at = %s AND id < %s))
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1""",
+                    (
+                        owner,
+                        current["symbol"],
+                        current["id"],
+                        current["created_at"],
+                        current["created_at"],
+                        current["id"],
+                    ),
+                ).fetchone()
+
+        if previous is None:
+            return {
+                "has_previous": False,
+                "current_report_id": str(current["id"]),
+                "previous_report_id": None,
+                "symbol": current["symbol"],
+                "comparison_summary": "这是该标的的首份研报，暂无历史版本可供对比。",
+                "conclusion_changes": [],
+                "metric_changes": [],
+                "new_sources": [],
+                "mode": "none",
+            }
+
+        prev_refs = previous.get("evidence_refs_json") or (previous.get("report_json") or {}).get("evidence_refs") or []
+        curr_refs = current.get("evidence_refs_json") or (current.get("report_json") or {}).get("evidence_refs") or []
+        prev_urls = {r.get("source_url") for r in prev_refs if r.get("source_url")}
+        new_sources = [
+            {
+                "title": r.get("title", ""),
+                "source_url": r.get("source_url", ""),
+                "published_at": r.get("published_at"),
+            }
+            for r in curr_refs
+            if r.get("source_url") and r.get("source_url") not in prev_urls
+        ]
+
+        llm = getattr(self.service, "research_llm", None)
+        mode = "deterministic"
+        diff = None
+        if llm is not None or OpenAICompatibleProvider.is_configured():
+            payload = {
+                "symbol": current["symbol"],
+                "previous": {
+                    "as_of": previous["as_of"].isoformat(),
+                    "summary": previous.get("summary") or (previous.get("report_json") or {}).get("summary", ""),
+                    "key_findings": (previous.get("report_json") or {}).get("key_findings", [])[:8],
+                    "gaps": (previous.get("report_json") or {}).get("gaps", [])[:5],
+                },
+                "current": {
+                    "as_of": current["as_of"].isoformat(),
+                    "summary": current.get("summary") or (current.get("report_json") or {}).get("summary", ""),
+                    "key_findings": (current.get("report_json") or {}).get("key_findings", [])[:8],
+                    "gaps": (current.get("report_json") or {}).get("gaps", [])[:5],
+                },
+                "new_sources": new_sources[:8],
+            }
+            user = json.dumps(payload, ensure_ascii=False, default=str)
+            try:
+                if llm is not None:
+                    resp = llm.complete(None, system=COMPARE_PROMPT, user=user)
+                else:
+                    cap = remaining(timeout_for("external"))
+                    with httpx.Client(timeout=cap) as client:
+                        resp = OpenAICompatibleProvider(client, max_tokens=1024).complete(
+                            None, system=COMPARE_PROMPT, user=user
+                        )
+                text = (resp.content or "").strip()
+                if text.startswith("```") and text.endswith("```"):
+                    text = text[3:-3].removeprefix("json").strip()
+                parsed = _CompareResult.model_validate_json(text)
+                diff = parsed.model_dump()
+                mode = "llm"
+            except Exception:
+                log.warning("LLM report comparison failed; falling back to deterministic diff", exc_info=True)
+
+        if diff is None:
+            diff = _deterministic_compare(previous, current, new_sources)
+
+        return {
+            "has_previous": True,
+            "current_report_id": str(current["id"]),
+            "previous_report_id": str(previous["id"]),
+            "symbol": current["symbol"],
+            "current_as_of": current["as_of"].isoformat(),
+            "previous_as_of": previous["as_of"].isoformat(),
+            **diff,
+            "new_sources": new_sources,
+            "mode": mode,
+        }
 
     def callback(self, c, t):
         from .chat_store import ChatEntry
 
         store = self.service.chat_store
-        conv = t["conversation_id"]
+        conv = t.get("conversation_id")
+        if not conv:
+            return
+        turn_id = "research_callback:" + str(t["id"])
         store._lock(c, conv)
-        r = self.run(c, t["id"])
+        if c.execute(
+            "SELECT 1 FROM chat_entry WHERE conversation_id=%s AND turn_id=%s LIMIT 1",
+            (conv, turn_id),
+        ).fetchone():
+            return
         card = self.task_card(
             {
                 **t,
                 "task_id": t["id"],
-                "symbol": r["symbol"],
-                "as_of": r["as_of"],
-                "report_id": r["published_report_id"],
-                "stop_reason": r["stop_reason"],
+                "symbol": t.get("symbol"),
+                "as_of": t.get("as_of"),
+                "report_id": t.get("published_report_id"),
+                "stop_reason": t.get("stop_reason"),
             }
         )
-        card["summary"] = (t["result_summary_json"] or {}).get("summary", "")[
+        card["summary"] = (t.get("result_summary_json") or {}).get("summary", "")[
             : self.policy(t["owner_id"]).callback_max_chars
         ]
         entry = ChatEntry(
@@ -619,7 +821,7 @@ class Research(Budget):
         store._insert(
             c,
             conv,
-            "research_callback:" + str(t["id"]),
+            turn_id,
             store._latest_seq(c, conv) + 1,
             entry,
             now(c),
@@ -632,10 +834,12 @@ class Research(Budget):
             for k in (
                 "task_id",
                 "symbol",
+                "depth",
                 "as_of",
                 "report_id",
                 "status",
                 "stage",
+                "progress_text",
                 "stop_reason",
                 "source_count",
                 "cancel_requested_at",
@@ -685,11 +889,9 @@ class Research(Budget):
         return result
 
     def report_page(self, owner, report_id, section=None, page=1, page_size=5):
-        import json
-
         with self.db.connect() as c:
             report = owned(c, "research_report", owner, report_id)
-        body = report["content"]
+        body = report["report_json"]
         if digest(body) != report["content_sha256"]:
             missing()
         data = {k: report[k] for k in ("symbol", "task_id", "as_of", "delivery_status")}
@@ -704,7 +906,6 @@ class Research(Budget):
                     "questions",
                     "gaps",
                     "evidence_refs",
-                    "hypothesis_updates",
                 ],
             )
         values = [body["summary"]] if section == "summary" else body.get(section, [])
@@ -720,7 +921,7 @@ class Research(Budget):
             ids = []
             if section in ("key_findings", "evidence_refs"):
                 ids = [item["evidence_id"]]
-            elif section in ("questions", "hypothesis_updates"):
+            elif section == "questions":
                 ids = item["evidence_ids"][:5]
                 item = {**item, "evidence_ids": ids}
             elif section == "summary":

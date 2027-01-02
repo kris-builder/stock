@@ -1,21 +1,20 @@
-import { WatchPanel, Updates } from './copilot-personal';
 import { useEffect, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { WatchPanel } from './copilot-personal';
 import { RESEARCH_DISCLAIMER } from './copilot-ui';
-import { researchUrl, useRequest, useWrite, type Props } from './copilot-research-common';
+import { useRequest, useWrite, type Props } from './copilot-research-common';
 import {
-  branches,
-  compareReports,
   external,
   facts,
-  followQuestion,
   gapText,
   label,
   sections,
   shanghai,
+  type CompareResult,
   type Evidence,
   type Report,
 } from './copilot-research-model';
-import type { Follow } from './copilot-research-editor';
 
 export function Stamp({ report: r }: { report: Report }) {
   return (
@@ -24,7 +23,8 @@ export function Stamp({ report: r }: { report: Report }) {
     </p>
   );
 }
-function Lines({ items, empty = '本版未提供' }: { items?: string[]; empty?: string }) {
+
+function Lines({ items, empty = '暂无' }: { items?: string[]; empty?: string }) {
   return items?.length ? (
     <ul>
       {items.map((v, i) => (
@@ -35,10 +35,12 @@ function Lines({ items, empty = '本版未提供' }: { items?: string[]; empty?:
     <p className="cp-meta">{empty}</p>
   );
 }
-function Reference({ api, r, e }: Pick<Props, 'api'> & { r: Report; e: Evidence }) {
-  const c = e.cell,
-    url = external(e.source_url);
+
+function Reference({ api, r, e, index }: Pick<Props, 'api'> & { r: Report; e: Evidence; index: number }) {
+  const c = e.cell;
+  const url = external(e.source_url);
   const { busy, run, say, feedback } = useWrite();
+
   async function download() {
     try {
       const blob = await api.archive(r.id, e.document_id!);
@@ -51,10 +53,11 @@ function Reference({ api, r, e }: Pick<Props, 'api'> & { r: Report; e: Evidence 
       say('归档原件不可用，请稍后重试或查阅原始来源。');
     }
   }
+
   return (
     <article id={'ref-' + e.evidence_id}>
       <h3>
-        {r.evidence_refs.indexOf(e) + 1}.{' '}
+        {index + 1}.{' '}
         {url ? (
           <a href={url} target="_blank" rel="noopener noreferrer">
             {e.title} ↗
@@ -63,7 +66,7 @@ function Reference({ api, r, e }: Pick<Props, 'api'> & { r: Report; e: Evidence 
           e.title
         )}
       </h3>
-      <p>
+      <p className="cp-meta">
         {e.source_url?.startsWith('/api/copilot/market/bars/')
           ? '站内行情凭证 · 只读'
           : label(e.source_category, '公开资料')}
@@ -78,12 +81,14 @@ function Reference({ api, r, e }: Pick<Props, 'api'> & { r: Report; e: Evidence 
         )}
         {e.retrieved_at && <> · 获取 {shanghai(e.retrieved_at)}</>}
       </p>
-      <p>
-        {e.report_period && '报告期 ' + e.report_period + ' '}
-        {c?.header_page && '表头第 ' + c.header_page + ' 页 '}
-        {e.page_number != null && '物理第 ' + e.page_number + ' 页 '}
-        {e.paragraph_index != null && '段落 ' + e.paragraph_index}
-      </p>
+      {(e.report_period || c?.header_page != null || e.page_number != null || e.paragraph_index != null) && (
+        <p className="cp-meta">
+          {e.report_period && '报告期 ' + e.report_period + ' '}
+          {c?.header_page != null && '表头第 ' + c.header_page + ' 页 '}
+          {e.page_number != null && '物理第 ' + e.page_number + ' 页 '}
+          {e.paragraph_index != null && '段落 ' + e.paragraph_index}
+        </p>
+      )}
       {c && (
         <div className="sr-note">
           <strong>
@@ -95,113 +100,63 @@ function Reference({ api, r, e }: Pick<Props, 'api'> & { r: Report; e: Evidence 
           <p>
             {c.columns[1]}（上期） {c.prior} {c.unit}
           </p>
-          {e.document_id && (
-            <button disabled={busy} onClick={() => run(download)}>
-              下载归档 PDF 原件
-            </button>
-          )}
-          {feedback}
         </div>
       )}
+      {e.document_id && (
+        <div className="cp-actions">
+          <button disabled={busy} onClick={() => run(download)}>
+            下载归档 PDF 原件
+          </button>
+        </div>
+      )}
+      {feedback}
     </article>
   );
 }
-function Comparison({ parent, current }: { parent: Report; current: Report }) {
-  const diff = compareReports(parent, current);
-  return (
-    <div className="sr-note">
-      {(!parent.scope || !current.scope) && (
-        <p className="cp-meta">报告未附完整授权清单，来源范围按已记录的问题授权和证据类别核对。</p>
-      )}
-      {diff.different && <p className="sr-alert">两版截止时点、报告期间或来源口径存在差异，请分别核对。</p>}
-      <h3>结论变化 · 可比原值</h3>
-      <Lines items={diff.changes} empty="未发现可对齐的原值变化" />
-      <h3>来源更新</h3>
-      <Lines items={diff.sources} empty="未发现已配对来源变化" />
-      {diff.left.length + diff.right.length > 0 && (
-        <div className="sr-pair">
-          <div>
-            父版未配对原文
-            <Lines items={diff.left} />
-          </div>
-          <div>
-            本版未配对原文
-            <Lines items={diff.right} />
-          </div>
-        </div>
-      )}
-      <h3>逐问题对照</h3>
-      <Lines items={diff.questions} />
-    </div>
-  );
-}
+
 export function Reader({
   api,
   open,
   id,
   section,
-  follow,
-}: Props & { id: string; section?: string; follow: (v: Follow) => void }) {
+  onChatWithReport,
+}: Props & { id: string; section?: string; onChatWithReport?: (report: Report) => void }) {
   const { data: r, feedback } = useRequest<Report>(api, 'reports/' + encodeURIComponent(id));
-  const parent = useRequest<Report>(
+  const history = useRequest<{ items: Report[] }>(
     api,
-    r?.parent_report_id ? 'reports/' + encodeURIComponent(r.parent_report_id) : undefined,
+    r ? 'reports?symbol=' + encodeURIComponent(r.symbol) + '&limit=10' : undefined,
   );
-  const related = useRequest<{ items: Report[] }>(
-    api,
-    r ? 'reports?symbol=' + encodeURIComponent(r.symbol) + '&limit=100' : undefined,
-  );
-  const [copied, setCopied] = useState<{ key: string; message: string }>();
+  const compareAction = useWrite();
+  const [comparison, setComparison] = useState<CompareResult | null>(null);
+
   useEffect(() => {
-    if (r && section && Object.hasOwn(sections, section))
+    setComparison(null);
+  }, [id]);
+
+  useEffect(() => {
+    if (r && section && Object.hasOwn(sections, section)) {
       document.getElementById(section)?.scrollIntoView?.();
+    }
   }, [r, section]);
+
   if (!r) return feedback;
-  const all = facts(r);
-  function start(key: string, selected: string, ref?: Evidence, question?: string) {
-    follow({
-      id,
-      symbol: r!.symbol,
-      section: sections[key],
-      selected,
-      as_of: r!.as_of,
-      question: followQuestion(r!, ref, question),
-    });
-  }
-  function head(key: string) {
-    const target = { report: id, section: key };
-    return (
-      <div className="cp-section-head">
-        <h2>{sections[key]}</h2>
-        <div className="cp-actions">
-          <button
-            onClick={async () => {
-              const url = location.origin + researchUrl(target);
-              try {
-                await navigator.clipboard.writeText(url);
-                setCopied({ key, message: '已复制 ' + sections[key] });
-              } catch {
-                setCopied({ key, message: url });
-              }
-            }}
-          >
-            复制本章节稳定链接
-          </button>
-          <button
-            onClick={() => {
-              const q = key === 'gaps' ? r!.questions.find((q) => q.status !== 'answered') : r!.questions[0];
-              const ref =
-                key === 'questions' || key === 'gaps' ? undefined : r!.evidence_refs.find((e) => e.cell);
-              start(key, ref?.title ?? q?.question ?? sections[key], ref, q?.question);
-            }}
-          >
-            基于此章节继续研究
-          </button>
-        </div>
-        {copied?.key === key && <small role="status">{copied.message}</small>}
-      </div>
-    );
-  }
+
+  const allFacts = facts(r);
+  const metricFacts = allFacts.filter((f) => {
+    const ref = r.evidence_refs.find((e) => e.evidence_id === f.evidence_id);
+    return Boolean(f.inputs?.length || ref?.cell);
+  });
+  const hasMarkdown = Boolean(r.markdown_report?.trim());
+  const riskItems = [
+    ...new Set([
+      ...(r.gaps ?? []).map(gapText),
+      ...(r.unavailable_sources ?? []).map(gapText),
+      ...(r.open_questions ?? []),
+      ...(r.hypotheses ?? []),
+    ]),
+  ];
+  const otherReports = (history.data?.items ?? []).filter((item) => item.id !== r.id);
+
   function anchor(eid: string) {
     const index = r!.evidence_refs.findIndex((x) => x.evidence_id === eid);
     return (
@@ -212,147 +167,209 @@ export function Reader({
       )
     );
   }
+
+  async function runCompare() {
+    const result = await api.writeResearch<CompareResult>(
+      'reports/' + encodeURIComponent(id) + '/compare',
+      {},
+    );
+    setComparison(result);
+  }
+
   return (
     <>
-      <section className="cp-paper cp-brief">
-        <h2>
-          {r.symbol} · {label(r.delivery_status)}
-        </h2>
-        <Stamp report={r} />
-        <WatchPanel api={api} report={r} />
-        <p>结束原因 · {label(r.stop_reason)}</p>
-        <div className="cp-actions">
-          {Object.entries(sections)
-            .filter(([key]) => key !== 'hypothesis_updates' || r.hypothesis_updates?.length)
-            .map(([key, title]) => (
-              <button
-                key={key}
-                aria-pressed={key === section}
-                onClick={() => open({ report: id, section: key })}
-              >
-                {title}
-              </button>
-            ))}
+      {/* 1. 一句话核心判断 + 操作入口 */}
+      <section className="cp-paper cp-brief" id="summary">
+        <div className="cp-section-head">
+          <h2>
+            {r.symbol} · {label(r.delivery_status)}
+          </h2>
+          {onChatWithReport && (
+            <button className="cp-primary" onClick={() => onChatWithReport(r)}>
+              带本报告回主对话继续聊
+            </button>
+          )}
         </div>
-      </section>
-      <section className="cp-paper" id="summary">
-        {head('summary')}
+        <Stamp report={r} />
         <p>{r.summary}</p>
+        {r.stop_reason && <p className="cp-meta">完成状态 · {label(r.stop_reason)}</p>}
+        <WatchPanel api={api} report={r} />
       </section>
-      {!!r.hypothesis_updates?.length && (
-        <section className="cp-paper" id="hypothesis_updates">
-          {head('hypothesis_updates')}
-          <Updates items={r.hypothesis_updates} />
-          {[...new Set(r.hypothesis_updates.flatMap((u) => u.evidence_ids ?? []))].map((eid) => (
-            <div key={eid}>{anchor(eid)}</div>
+
+      {/* 2. 关键行情/财务硬指标卡（如有） */}
+      {metricFacts.length > 0 && (
+        <section className="cp-paper" id="key_findings">
+          <h2>关键行情与财务指标</h2>
+          {metricFacts.map((f, i) => (
+            <article key={i}>
+              <p>{f.fact}</p>
+              {anchor(f.evidence_id)}
+              {!!f.inputs?.length && (
+                <details>
+                  <summary>财务计算输入</summary>
+                  {f.inputs.map((x, j) => (
+                    <div key={j}>
+                      <p className="cp-meta">
+                        报告期 {x.period} · 观察 {shanghai(x.observed_at)}{' '}
+                        {x.valuation_date && '估值日 ' + x.valuation_date}
+                      </p>
+                      {Object.entries(x.values).map(([k, v]) => (
+                        <p key={k}>
+                          {label(k)} {v}
+                        </p>
+                      ))}
+                    </div>
+                  ))}
+                </details>
+              )}
+            </article>
           ))}
         </section>
       )}
-      <section className="cp-paper" id="key_findings">
-        {head('key_findings')}
-        {all.map((f, i) => (
-          <article key={i}>
-            <p>{f.fact}</p>
-            {anchor(f.evidence_id)}
-            <button
-              onClick={() =>
-                start(
-                  'key_findings',
-                  f.fact,
-                  r.evidence_refs.find((e) => e.evidence_id === f.evidence_id),
-                  r.questions.find((q) => q.evidence_ids?.includes(f.evidence_id))?.question,
-                )
-              }
-            >
-              追查此事实
-            </button>
-            {f.excerpt && <blockquote>{f.excerpt}</blockquote>}
-            {!!f.inputs?.length && (
-              <details>
-                <summary>财务计算输入</summary>
-                {f.inputs.map((x, j) => (
-                  <div key={j}>
-                    <p>
-                      报告期 {x.period} · 观察 {shanghai(x.observed_at)}{' '}
-                      {x.valuation_date && '估值日 ' + x.valuation_date}
+
+      {/* 3. 高熵减研报正文（优先 Markdown，旧报告优雅降级） */}
+      <section className="cp-paper" id={metricFacts.length ? 'report-body' : 'key_findings'}>
+        <h2>研报正文</h2>
+        {hasMarkdown ? (
+          <div className="cp-stream-text cp-markdown">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{r.markdown_report!}</ReactMarkdown>
+          </div>
+        ) : (
+          <div className="cp-stack">
+            {allFacts.length > 0 ? (
+              allFacts.map((f, i) => (
+                <article key={i}>
+                  <p>{f.fact}</p>
+                  {anchor(f.evidence_id)}
+                  {f.excerpt && <blockquote>{f.excerpt}</blockquote>}
+                </article>
+              ))
+            ) : (
+              <p>{r.summary}</p>
+            )}
+            {!!r.interpretations?.length && (
+              <div>
+                <h3>核心解读</h3>
+                <Lines items={r.interpretations} />
+              </div>
+            )}
+            {!!r.questions?.length && (
+              <div id="questions">
+                <h3>逐问题核查</h3>
+                {r.questions.map((q, i) => (
+                  <article key={i} className={q.status === 'conflicted' ? 'sr-alert' : ''}>
+                    <h3>{q.question}</h3>
+                    <p className="cp-meta">
+                      {label(q.status)}
+                      {q.crosscheck && ' · 交叉核验 ' + label(q.crosscheck)}
                     </p>
-                    {Object.entries(x.values).map(([k, v]) => (
-                      <p key={k}>
-                        {label(k)} {v}
-                      </p>
-                    ))}
-                  </div>
+                    {q.evidence_ids?.map(anchor)}
+                  </article>
                 ))}
-              </details>
+              </div>
             )}
-          </article>
-        ))}
-        <div className="sr-pair">
-          <div>
-            <h3>解释</h3>
-            <Lines items={r.interpretations} />
           </div>
-          <div>
-            <h3>待验证假设</h3>
-            <Lines items={r.hypotheses} />
-          </div>
-        </div>
-      </section>
-      <section className="cp-paper" id="questions">
-        {head('questions')}
-        {r.questions.map((q, i) => (
-          <article
-            key={i}
-            className={q.status === 'conflicted' || q.crosscheck === 'conflicted' ? 'sr-alert' : ''}
-          >
-            <h3>{q.question}</h3>
-            <p>
-              {label(q.status)} · 交叉核验 {label(q.crosscheck)}
-            </p>
-            {q.evidence_ids?.map(anchor)}
-            {q.status !== 'answered' && (
-              <button onClick={() => start('questions', q.question, undefined, q.question)}>
-                追查此问题
-              </button>
-            )}
-          </article>
-        ))}
-      </section>
-      <section className="cp-paper" id="gaps">
-        {head('gaps')}
-        <Lines
-          items={[...(r.gaps ?? []), ...(r.unavailable_sources ?? [])].map(gapText)}
-          empty="未列出缺口"
-        />
-      </section>
-      <section className="cp-paper" id="evidence_refs">
-        {head('evidence_refs')}
-        {r.evidence_refs.map((e) => (
-          <Reference key={e.evidence_id} api={api} r={r} e={e} />
-        ))}
-      </section>
-      <section className="cp-paper">
-        <h2>版本对照</h2>
-        {parent.feedback}
-        {parent.data && (
-          <>
-            <button onClick={() => open({ report: parent.data!.id })}>查看父报告</button>
-            <Stamp report={parent.data} />
-            <Comparison current={r} parent={parent.data} />
-          </>
         )}
-        {related.feedback}
-        {related.data &&
-          branches(r, related.data.items).map((x) => (
-            <article key={x.id}>
-              <button onClick={() => open({ report: x.id })}>
-                {x.parent_report_id === id ? '查看子报告' : '查看同源分支'}
-              </button>
-              <Stamp report={x} />
-            </article>
-          ))}
-        {related.data?.items.length === 100 && <p>仅基于最近 100 份同标的报告匹配，不代表完整版本树</p>}
       </section>
+
+      {/* 4. 关键风险与待核对点 */}
+      <section className="cp-paper" id="gaps">
+        <h2>关键风险与待核对点</h2>
+        <Lines items={riskItems} empty="本版暂未列出额外缺口或风险项" />
+      </section>
+
+      {/* 5. 编号来源清单（含统一 PDF 归档原件下载） */}
+      <section className="cp-paper" id="evidence_refs">
+        <h2>编号来源清单（{r.evidence_refs.length}）</h2>
+        {r.evidence_refs.length > 0 ? (
+          r.evidence_refs.map((e, i) => <Reference key={e.evidence_id} api={api} r={r} e={e} index={i} />)
+        ) : (
+          <p className="cp-meta">本版未附来源记录</p>
+        )}
+      </section>
+
+      {/* 历史报告与按需 AI 对比 */}
+      <section className="cp-paper cp-stack">
+        <div className="cp-section-head">
+          <h2>历史版本与变化对比</h2>
+          <button disabled={compareAction.busy} onClick={() => compareAction.run(runCompare)}>
+            {compareAction.busy ? '正在对比…' : '让 AI 对比上一版变化'}
+          </button>
+        </div>
+        {compareAction.feedback}
+        {comparison && (
+          <div className="sr-note cp-stack">
+            <p>
+              <strong>对比结论</strong>：{comparison.comparison_summary}
+            </p>
+            {comparison.has_previous && (
+              <>
+                {comparison.conclusion_changes.length > 0 && (
+                  <div>
+                    <h3>判断变化</h3>
+                    <Lines items={comparison.conclusion_changes} />
+                  </div>
+                )}
+                {comparison.metric_changes.length > 0 && (
+                  <div>
+                    <h3>关键数字与证据变化</h3>
+                    <Lines items={comparison.metric_changes} />
+                  </div>
+                )}
+                {comparison.new_sources.length > 0 && (
+                  <div>
+                    <h3>新增参考来源</h3>
+                    <ul>
+                      {comparison.new_sources.map((s, i) => {
+                        const href = external(s.source_url);
+                        return (
+                          <li key={i}>
+                            {href ? (
+                              <a href={href} target="_blank" rel="noopener noreferrer">
+                                {s.title || href} ↗
+                              </a>
+                            ) : (
+                              s.title
+                            )}
+                            {s.published_at && <span className="cp-meta"> · {shanghai(s.published_at)}</span>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+                {comparison.previous_report_id && (
+                  <div>
+                    <button onClick={() => open({ report: comparison.previous_report_id! })}>
+                      查看上一版报告
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {history.feedback}
+        {otherReports.length > 0 ? (
+          <div>
+            <h3>该标的历史报告</h3>
+            {otherReports.map((item) => (
+              <article key={item.id}>
+                <div className="cp-section-head">
+                  <strong>
+                    {shanghai(item.created_at)} · {label(item.delivery_status)}
+                  </strong>
+                  <button onClick={() => open({ report: item.id })}>阅读此版本</button>
+                </div>
+                <p className="cp-meta">{item.summary}</p>
+              </article>
+            ))}
+          </div>
+        ) : (
+          history.data && <p className="cp-meta">暂无该标的更早历史报告。</p>
+        )}
+      </section>
+
       <p className="cp-disclaimer">{RESEARCH_DISCLAIMER}</p>
     </>
   );

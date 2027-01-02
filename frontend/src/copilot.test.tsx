@@ -89,6 +89,9 @@ function button(label: string, container: ParentNode = host) {
 
 async function click(label: string) {
   await act(async () => button(label).click());
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
 }
 
 async function type(selector: string, value: string) {
@@ -421,7 +424,7 @@ describe('主聊研究回执', () => {
     expect(host.textContent).not.toContain('停止研究');
     expect(host.querySelectorAll('.sr-notice')).toHaveLength(0);
   });
-  it('updates immediately from monitor and reconciles delayed delivery', async () => {
+  it('updates immediately from monitor and reconciles callback in single channel', async () => {
     vi.useFakeTimers();
     let delivered = false;
     await mount(async (path) =>
@@ -429,19 +432,16 @@ describe('主聊研究回执', () => {
         ? history(pending, delivered)
         : path.endsWith('/eod')
           ? json(brief)
-          : json({ items: [terminal] }),
+          : path === '/api/copilot/research/tasks/task'
+            ? (delivered = true, json(terminal))
+            : json({ items: [] }),
     );
     expect(button('停止研究')).toBeTruthy();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5100);
+      await vi.advanceTimersByTimeAsync(3100);
     });
     expect(button('打开报告')).toBeTruthy();
     expect(host.textContent).toContain('已完成');
-    expect(host.textContent).not.toMatch(/方案待确认|确认并启动|前往编辑|终态摘要/);
-    delivered = true;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
     expect(host.textContent).toContain('终态摘要');
     expect(host.querySelectorAll('[aria-label="个股研究"]')).toHaveLength(1);
     expect(host.querySelectorAll('.sr-notice')).toHaveLength(0);
@@ -462,22 +462,25 @@ describe('主聊研究回执', () => {
     );
     if (status !== 'running') expect(host.textContent).not.toContain('正在停止中');
   });
-  it('starts the confirmed version and monitors its task', async () => {
+  it('starts a needs_confirmation card via /research/start and monitors its task', async () => {
     vi.useFakeTimers();
-    const draft = { plan_id: 'p', status: 'needs_confirmation', version: 2, questions: ['海外风险'] };
+    let finished = false;
+    const draft = { symbol: '300750.SZ', status: 'needs_confirmation', depth: 'quick', questions: ['海外风险'] };
     await mount(async (path, init) => {
       if (path.endsWith('/messages')) return history(draft);
       if (path.endsWith('/eod')) return json(brief);
-      if (path.endsWith('/plans/p/start')) {
-        expect(JSON.parse(String(init?.body))).toEqual({ expected_version: 2 });
+      if (path.endsWith('/research/start')) {
+        expect(JSON.parse(String(init?.body))).toMatchObject({ symbol: '300750.SZ', depth: 'quick', questions: ['海外风险'] });
         return json({ task_id: 'task' });
       }
-      return json({ items: [terminal] });
+      if (path === '/api/copilot/research/tasks/task') return json(finished ? terminal : pending);
+      return json({ items: [] });
     });
     await click('确认并启动');
     expect(button('停止研究')).toBeTruthy();
+    finished = true;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5100);
+      await vi.advanceTimersByTimeAsync(3100);
     });
     expect(button('打开报告')).toBeTruthy();
     expect(host.textContent).not.toContain('确认并启动');
@@ -511,35 +514,16 @@ describe('主聊研究回执', () => {
         sending = true;
         return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } });
       }
-      return json({ items: [terminal] });
+      if (path === '/api/copilot/research/tasks/task') return json(terminal);
+      return json({ items: [] });
     });
     await click(brief.prompt_chips[0]);
     expect(sending).toBe(true);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(6700);
+      await vi.advanceTimersByTimeAsync(3200);
     });
     expect(button('打开报告')).toBeTruthy();
     expect(host.querySelectorAll('.cp-turn')).toHaveLength(2);
-  });
-  it('requires new confirmation after an edit', async () => {
-    const draft = {
-      plan_id: 'p',
-      status: 'needs_confirmation',
-      version: 1,
-      questions: ['海外风险'],
-      scope: ['get_market_snapshot'],
-      effective_budget: { max_steps: 4 },
-    };
-    await mount(async (path) =>
-      path.endsWith('/messages')
-        ? history(draft)
-        : path.endsWith('/eod')
-          ? json(brief)
-          : json({ code: 'VERSION_CONFLICT' }, 409),
-    );
-    await click('确认并启动');
-    expect(host.textContent).toContain('重新确认');
-    expect(button('确认并启动').disabled).toBe(true);
   });
 });
 
