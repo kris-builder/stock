@@ -236,28 +236,31 @@ class Watchlist:
         with self.database.connect() as conn:
             if key is None:
                 return write(conn), True
+            cache_key = f"idem:{ACTOR_SCOPE}:{key}"
             fingerprint = hashlib.sha256(json.dumps([method, payload], sort_keys=True).encode()).hexdigest()
-            claimed = conn.execute(
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (cache_key,))
+            existing = conn.execute(
                 """
-                INSERT INTO operation_receipt (actor_scope, idempotency_key, request_hash)
-                VALUES (%s, %s, %s) ON CONFLICT (actor_scope, idempotency_key) DO NOTHING RETURNING id
+                SELECT value_json FROM kv_cache
+                WHERE key = %s AND (expires_at IS NULL OR expires_at > clock_timestamp())
                 """,
-                (ACTOR_SCOPE, key, fingerprint),
+                (cache_key,),
             ).fetchone()
-            if claimed is None:
-                receipt = conn.execute(
-                    """
-                    SELECT request_hash, response_body FROM operation_receipt
-                    WHERE actor_scope = %s AND idempotency_key = %s
-                    """,
-                    (ACTOR_SCOPE, key),
-                ).fetchone()
-                if receipt["request_hash"] != fingerprint:
+            if existing is not None:
+                saved = existing["value_json"] or {}
+                if saved.get("request_hash") != fingerprint:
                     raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different request")
-                return receipt["response_body"], False
+                return saved.get("response_body"), False
             response = write(conn)
             conn.execute(
-                "UPDATE operation_receipt SET response_body = %s WHERE id = %s",
-                (Jsonb(response), claimed["id"]),
+                """
+                INSERT INTO kv_cache (key, value_json, expires_at, updated_at)
+                VALUES (%s, %s, clock_timestamp() + interval '24 hours', clock_timestamp())
+                ON CONFLICT (key) DO UPDATE
+                SET value_json = EXCLUDED.value_json,
+                    expires_at = EXCLUDED.expires_at,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (cache_key, Jsonb({"request_hash": fingerprint, "response_body": response})),
             )
             return response, True

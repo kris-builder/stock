@@ -265,3 +265,260 @@ CREATE INDEX IF NOT EXISTS proactive_notification_delivered_idx
 CREATE INDEX IF NOT EXISTS proactive_notification_quota_idx
     ON proactive_notification (delivered_at DESC)
     WHERE delivered_at IS NOT NULL;
+
+-- Section 3: Consolidate research/task/announcement tables to <= 14 core tables & drop 14 retired tables
+
+-- 3.1 Remove announcement_parent FK dependency from announcement_chunk before dropping announcement_parent.
+DO $$
+DECLARE
+    con RECORD;
+BEGIN
+    IF to_regclass(format('%I.announcement_chunk', current_schema())) IS NOT NULL THEN
+        FOR con IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_class rt ON rt.oid = c.confrelid
+            WHERE t.relname = 'announcement_chunk'
+              AND n.nspname = current_schema()
+              AND c.contype = 'f'
+              AND rt.relname = 'announcement_parent'
+        LOOP
+            EXECUTE format('ALTER TABLE announcement_chunk DROP CONSTRAINT IF EXISTS %I', con.conname);
+        END LOOP;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'announcement_chunk'
+              AND column_name = 'parent_id'
+        ) THEN
+            UPDATE announcement_chunk SET parent_id = NULL WHERE parent_id IS NOT NULL;
+        END IF;
+    END IF;
+END $$;
+
+DROP INDEX IF EXISTS announcement_chunk_parent_idx;
+
+-- 3.2 Consolidate research_report into a single self-contained report table (preserve data across 011->012 upgrade).
+DROP TRIGGER IF EXISTS immutable ON research_report;
+
+DO $$
+DECLARE
+    con RECORD;
+BEGIN
+    FOR con IN
+        SELECT c.conname
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_class rt ON rt.oid = c.confrelid
+        WHERE t.relname = 'research_report'
+          AND n.nspname = current_schema()
+          AND c.contype = 'f'
+          AND rt.relname = 'research_run'
+    LOOP
+        EXECUTE format('ALTER TABLE research_report DROP CONSTRAINT IF EXISTS %I', con.conname);
+    END LOOP;
+END $$;
+
+ALTER TABLE research_report
+    ADD COLUMN IF NOT EXISTS origin_report_id UUID REFERENCES research_report(id),
+    ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'complete',
+    ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS markdown_report TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS evidence_refs_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE t.relname = 'research_report'
+          AND n.nspname = current_schema()
+          AND c.conname = 'research_report_status_check'
+    ) THEN
+        ALTER TABLE research_report
+            ADD CONSTRAINT research_report_status_check CHECK (status IN ('complete', 'partial'));
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'research_report'
+          AND column_name = 'content'
+    ) THEN
+        UPDATE research_report
+        SET status = CASE WHEN delivery_status IN ('complete', 'partial') THEN delivery_status ELSE 'complete' END,
+            summary = COALESCE(content->>'summary', ''),
+            markdown_report = COALESCE(content->>'markdown_report', ''),
+            report_json = COALESCE(content, '{}'::jsonb),
+            evidence_refs_json = COALESCE(content->'evidence_refs', '[]'::jsonb)
+        WHERE report_json = '{}'::jsonb AND content IS NOT NULL;
+    END IF;
+END $$;
+
+ALTER TABLE research_report
+    DROP COLUMN IF EXISTS run_id,
+    DROP COLUMN IF EXISTS content;
+
+CREATE INDEX IF NOT EXISTS research_report_symbol_created_idx
+    ON research_report (owner_id, symbol, created_at DESC, id DESC);
+
+CREATE TRIGGER immutable
+    BEFORE UPDATE OR DELETE ON research_report
+    FOR EACH ROW EXECUTE FUNCTION research_immutable();
+
+-- 3.3 Consolidate research task state directly into background_task (absorb research_plan / research_run / steps / evidence).
+ALTER TABLE background_task
+    ADD COLUMN IF NOT EXISTS symbol TEXT,
+    ADD COLUMN IF NOT EXISTS depth TEXT,
+    ADD COLUMN IF NOT EXISTS as_of TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS spec_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS steps_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS evidence_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS supplements_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS supplement_version INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS parent_report_id UUID REFERENCES research_report(id),
+    ADD COLUMN IF NOT EXISTS origin_report_id UUID REFERENCES research_report(id),
+    ADD COLUMN IF NOT EXISTS published_report_id UUID REFERENCES research_report(id),
+    ADD COLUMN IF NOT EXISTS retry_of_task_id UUID UNIQUE REFERENCES background_task(id),
+    ADD COLUMN IF NOT EXISTS budget_id UUID REFERENCES background_task(id),
+    ADD COLUMN IF NOT EXISTS total_deadline_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS stop_reason TEXT,
+    ADD COLUMN IF NOT EXISTS progress_text TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS notification_id UUID REFERENCES proactive_notification(id) ON DELETE SET NULL;
+
+-- Backfill existing research_run / plan / step / evidence rows during 011->012 upgrade before dropping retired tables.
+DO $$
+BEGIN
+    IF to_regclass(format('%I.research_run', current_schema())) IS NOT NULL THEN
+        UPDATE background_task t
+        SET symbol = COALESCE(t.symbol, r.symbol),
+            depth = COALESCE(t.depth, v.spec->>'depth', 'quick'),
+            as_of = COALESCE(t.as_of, r.as_of),
+            spec_json = CASE WHEN t.spec_json = '{}'::jsonb THEN COALESCE(v.spec, '{}'::jsonb) ELSE t.spec_json END,
+            supplements_json = CASE WHEN t.supplements_json = '[]'::jsonb THEN COALESCE(r.supplements, '[]'::jsonb) ELSE t.supplements_json END,
+            supplement_version = GREATEST(t.supplement_version, r.supplement_version),
+            parent_report_id = COALESCE(t.parent_report_id, p.parent_report_id),
+            published_report_id = COALESCE(t.published_report_id, r.published_report_id),
+            retry_of_task_id = COALESCE(t.retry_of_task_id, r.retry_of_task_id),
+            budget_id = COALESCE(t.budget_id, r.budget_id),
+            total_deadline_at = COALESCE(t.total_deadline_at, r.total_deadline_at),
+            stop_reason = COALESCE(t.stop_reason, r.stop_reason)
+        FROM research_run r
+        LEFT JOIN research_plan_version v ON v.plan_id = r.plan_id AND v.version = r.plan_version
+        LEFT JOIN research_plan p ON p.id = r.plan_id
+        WHERE t.id = r.task_id;
+
+        IF to_regclass(format('%I.research_run_step', current_schema())) IS NOT NULL THEN
+            UPDATE background_task t
+            SET steps_json = sub.steps
+            FROM (
+                SELECT r.task_id,
+                       COALESCE(
+                           jsonb_agg(
+                               jsonb_build_object(
+                                   'id', s.id::text,
+                                   'step_key', s.step_key,
+                                   'phase', s.phase,
+                                   'question', s.question,
+                                   'source_scope', s.source_scope,
+                                   'input_version', s.input_version,
+                                   'attempt_no', s.attempt_no,
+                                   'lease_epoch', s.lease_epoch,
+                                   'status', s.status,
+                                   'detail', s.detail,
+                                   'created_at', s.created_at
+                               ) ORDER BY s.id
+                           ),
+                           '[]'::jsonb
+                       ) AS steps
+                FROM research_run r
+                JOIN research_run_step s ON s.run_id = r.id
+                GROUP BY r.task_id
+            ) sub
+            WHERE t.id = sub.task_id
+              AND t.steps_json = '[]'::jsonb;
+        END IF;
+
+        IF to_regclass(format('%I.research_evidence_snapshot', current_schema())) IS NOT NULL THEN
+            UPDATE background_task t
+            SET evidence_json = sub.items
+            FROM (
+                SELECT r.task_id,
+                       COALESCE(
+                           jsonb_agg(
+                               jsonb_build_object(
+                                   'id', e.id::text,
+                                   'task_id', r.task_id::text,
+                                   'owner_id', e.owner_id,
+                                   'step_id', e.step_id::text,
+                                   'question', COALESCE(s.question, ''),
+                                   'phase', COALESCE(s.phase, 'gather'),
+                                   'source_scope', COALESCE(s.source_scope, ''),
+                                   'symbol', e.symbol,
+                                   'published_at', e.published_at,
+                                   'published_precision',
+                                       CASE
+                                           WHEN e.published_precision = 'unknown'
+                                                AND e.content->>'published_precision' = 'retrieved_at'
+                                           THEN 'retrieved_at'
+                                           ELSE e.published_precision
+                                       END,
+                                   'report_period', e.report_period,
+                                   'retrieved_at', e.retrieved_at,
+                                   'content', e.content,
+                                   'content_sha256', e.content_sha256
+                               ) ORDER BY e.id
+                           ),
+                           '[]'::jsonb
+                       ) AS items
+                FROM research_run r
+                JOIN research_evidence_snapshot e ON e.run_id = r.id
+                LEFT JOIN research_run_step s ON s.id = e.step_id
+                GROUP BY r.task_id
+            ) sub
+            WHERE t.id = sub.task_id
+              AND t.evidence_json = '[]'::jsonb;
+        END IF;
+    END IF;
+END $$;
+
+DROP INDEX IF EXISTS task_goal;
+ALTER TABLE background_task
+    DROP COLUMN IF EXISTS goal_id,
+    DROP COLUMN IF EXISTS heartbeat_at;
+
+CREATE INDEX IF NOT EXISTS background_task_symbol_active_idx
+    ON background_task (owner_id, symbol, created_at DESC)
+    WHERE task_type = 'stock_research' AND status IN ('pending', 'running') AND cancel_requested_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS background_task_budget_idx
+    ON background_task (budget_id)
+    WHERE budget_id IS NOT NULL;
+
+-- 3.4 Drop all 14 retired tables cleanly (total 22 tables dropped from 35-table peak -> 14 core tables remaining).
+DO $$
+BEGIN
+    EXECUTE format('DROP TABLE IF EXISTS %I.announcement_parent CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.operation_receipt CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_receipt CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_budget_ledger CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_report_section CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_evidence_snapshot CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_run_step CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_run CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_plan_version CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.research_plan CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.task_callback_receipt CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.task_callback_outbox CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.task_event CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.chat_run_lease CASCADE', current_schema());
+END $$;

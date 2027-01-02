@@ -521,17 +521,19 @@ class MemoryStore:
                 from .runs import check_context
                 check_context(conn, context)
             if key:
+                cache_key = f"idem:{scope}:{key}"
                 receipt = conn.execute(
                     """
-                    SELECT request_hash, response_body FROM operation_receipt
-                    WHERE actor_scope=%s AND idempotency_key=%s
+                    SELECT value_json FROM kv_cache
+                    WHERE key=%s AND (expires_at IS NULL OR expires_at > clock_timestamp())
                     """,
-                    (scope, key),
+                    (cache_key,),
                 ).fetchone()
                 if receipt:
-                    if receipt["request_hash"] != request_hash:
+                    saved = receipt["value_json"] or {}
+                    if saved.get("request_hash") != request_hash:
                         raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key reused with a different request")
-                    return receipt["response_body"]
+                    return saved.get("response_body")
             conversation = context.conversation_id if context else None
             source = None
             if context and action != "delete":
@@ -559,10 +561,14 @@ class MemoryStore:
             if key:
                 conn.execute(
                     """
-                    INSERT INTO operation_receipt (actor_scope, idempotency_key, request_hash, response_body)
-                    VALUES (%s,%s,%s,%s)
+                    INSERT INTO kv_cache (key, value_json, expires_at, updated_at)
+                    VALUES (%s, %s, clock_timestamp() + interval '24 hours', clock_timestamp())
+                    ON CONFLICT (key) DO UPDATE
+                    SET value_json = EXCLUDED.value_json,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = EXCLUDED.updated_at
                     """,
-                    (scope, key, request_hash, Jsonb(result)),
+                    (f"idem:{scope}:{key}", Jsonb({"request_hash": request_hash, "response_body": result})),
                 )
             return result
 
@@ -591,17 +597,19 @@ class MemoryStore:
         with self.database.connect() as conn:
             self.lock(conn, owner)
             if key:
+                cache_key = f"idem:{scope}:{key}"
                 receipt = conn.execute(
                     """
-                    SELECT request_hash, response_body FROM operation_receipt
-                    WHERE actor_scope=%s AND idempotency_key=%s
+                    SELECT value_json FROM kv_cache
+                    WHERE key=%s AND (expires_at IS NULL OR expires_at > clock_timestamp())
                     """,
-                    (scope, key),
+                    (cache_key,),
                 ).fetchone()
                 if receipt:
-                    if receipt["request_hash"] != request_hash:
+                    saved = receipt["value_json"] or {}
+                    if saved.get("request_hash") != request_hash:
                         raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key reused with a different request")
-                    return receipt["response_body"]
+                    return saved.get("response_body")
             previous = self._get(conn, owner, memory_id)
             if previous["prev_content"] is None:
                 raise MarketError(409, "NOTHING_TO_UNDO", "Memory has no previous version to restore")
@@ -630,10 +638,14 @@ class MemoryStore:
             if key:
                 conn.execute(
                     """
-                    INSERT INTO operation_receipt (actor_scope, idempotency_key, request_hash, response_body)
-                    VALUES (%s,%s,%s,%s)
+                    INSERT INTO kv_cache (key, value_json, expires_at, updated_at)
+                    VALUES (%s, %s, clock_timestamp() + interval '24 hours', clock_timestamp())
+                    ON CONFLICT (key) DO UPDATE
+                    SET value_json = EXCLUDED.value_json,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = EXCLUDED.updated_at
                     """,
-                    (scope, key, request_hash, Jsonb(result)),
+                    (f"idem:{scope}:{key}", Jsonb({"request_hash": request_hash, "response_body": result})),
                 )
             return result
 

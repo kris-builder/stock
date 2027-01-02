@@ -227,12 +227,13 @@ class ChatEntryStore:
     @staticmethod
     def recent_research(conn, owner, conversation):
         return conn.execute(
-            """select r.task_id,r.published_report_id as report_id,r.symbol,t.status,r.as_of
-            from background_task t join research_run r on r.task_id=t.id
+            """select t.id as task_id,t.published_report_id as report_id,t.symbol,t.status,t.as_of
+            from background_task t
             left join lateral (select max(created_at) ts from chat_entry
                 where conversation_id=%s and entry_type='assistant_final'
                 and payload_json #>> '{card,research,task_id}'=t.id::text) linked on true
-            where t.owner_id=%s and (t.conversation_id=%s or linked.ts is not null)
+            where t.owner_id=%s and t.task_type='stock_research'
+              and (t.conversation_id=%s or linked.ts is not null)
             order by greatest(t.created_at,linked.ts) desc limit 3""",
             (conversation, owner, conversation),
         ).fetchall()
@@ -730,22 +731,6 @@ class ChatEntryStore:
                    ORDER BY seq DESC LIMIT %s""",
                 (conversation_id, before_seq, before_seq, limit + 1),
             ).fetchall()
-            # A plan confirmed from another page must restore as its actual task.
-            for row in rows[:limit]:
-                research = (row["card"] or {}).get("research") or {}
-                if research.get("status") != "needs_confirmation":
-                    continue
-                task = conn.execute(
-                    """select t.id task_id,t.status,t.stage,t.cancel_requested_at,r.symbol,r.as_of,
-                    r.published_report_id report_id,r.stop_reason from research_plan p
-                    join research_receipt x on x.owner_id=p.owner_id and x.key=concat('~plan_start~:',p.id,':',p.version)
-                    join background_task t on t.id::text=x.response->>'task_id' and t.owner_id=p.owner_id
-                    join research_run r on r.task_id=t.id
-                    where p.id=%s and p.spec->>'_origin_conversation_id'=%s""",
-                    (research["plan_id"], conversation_id),
-                ).fetchone()
-                if task:
-                    row["card"]["research"] = task
         items = list(reversed(rows[:limit]))
         has_more = len(rows) > limit
         return {

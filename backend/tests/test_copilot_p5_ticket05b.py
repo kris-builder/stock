@@ -56,7 +56,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
     paths = sorted(Path("backend/copilot/migrations").glob("*.sql"))
     with db.connect() as c:
         c.execute("create table copilot_schema_migration(version text primary key)")
-        for p in paths[:-3]:
+        for p in paths[:-4]:
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
@@ -64,7 +64,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
     assert db.migrate() == [
-        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql"
+        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"
     ]
     assert db.migrate() == []
     with db.connect() as c:
@@ -98,7 +98,6 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
                 "select content_markdown from announcement_chunk where document_id is not null order by content_version"
             )
         ] == ["first", "second"]
-        assert not c.execute("select 1 from announcement_parent where document_id is not null").fetchone()
         docs = c.execute("select file_path from announcement_document order by content_version")
         assert [Path(d["file_path"]).read_bytes() for d in docs] == [b"first", b"second"]
 

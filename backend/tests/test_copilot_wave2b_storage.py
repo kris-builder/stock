@@ -112,7 +112,7 @@ def test_original_page_and_cash_cell(directory, monkeypatch):
 def test_attachment_requires_owned_reference_and_valid_local_file(directory, monkeypatch):
     doc_id = str(uuid4())
     ref = {"document_id": doc_id, "page_number": 2}
-    report = {"content": {"evidence_refs": [ref]}}
+    report = {"report_json": {"evidence_refs": [ref]}}
     monkeypatch.setattr(research, "owned", lambda *_: report)
     doc = {"file_path": disclosures.save_pdf(RAW, SHA), "content_sha256": SHA}
     db = MagicMock()
@@ -127,9 +127,9 @@ def test_attachment_requires_owned_reference_and_valid_local_file(directory, mon
         assert error.value.status == 404
 
     assert read() == RAW
-    report["content"]["evidence_refs"] = []
+    report["report_json"]["evidence_refs"] = []
     denied()
-    report["content"]["evidence_refs"] = [ref]
+    report["report_json"]["evidence_refs"] = [ref]
     path = Path(doc["file_path"])
     path.write_bytes(b"corrupt")
     denied()
@@ -177,12 +177,13 @@ def test_service_embedding_opt_in(monkeypatch):
             service.close()
 
     assert configured() is None
-    factory.assert_not_called()
+    assert factory.call_count == 1  # memory_store only; announcement RAG remains opt-in
     monkeypatch.setenv("COPILOT_ANNOUNCEMENT_RAG_ENABLED", "1")
     assert configured() is factory.return_value
+    assert factory.call_count == 3  # memory_store + announcements
     injected = Mock()
     assert configured(embeddings=injected) is injected
-    factory.assert_called_once_with()
+    assert factory.call_count == 3  # injected embeddings reused without calling factory
 
 
 def test_late_sync_keeps_publication_and_close_cutoffs():

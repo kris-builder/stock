@@ -35,7 +35,7 @@ def run(monkeypatch):
     return {
         "owner_id": "one",
         "symbol": "300750.SZ",
-        "id": "run",
+        "id": "task",
         "task_id": "task",
         "parent_report_id": None,
         "as_of": END,
@@ -100,11 +100,16 @@ class Model:
 class Harness:
     def __init__(self, run, monkeypatch, model=None):
         self.run = run
-        self.rows = []
+        self.run.setdefault("steps_json", [])
+        self.run.setdefault("evidence_json", [])
+        self.rows = self.run["evidence_json"]
         self.queries = []
         self.reports = []
         self.deadlines = []
-        self.task = {"owner_id": "one", "retry_count": 0, "lease_epoch": 1}
+        self._saw_ts = False
+        self._step_seq = 0
+        self._ev_seq = 0
+        self.task = {"id": run["task_id"], "owner_id": "one", "retry_count": 0, "lease_epoch": 1}
         self.engine = MagicMock()
         self.engine.service.research_llm = model
         self.engine.lock_run.side_effect = lambda *_: deepcopy(self.run)
@@ -114,18 +119,29 @@ class Harness:
         self.db.execute.side_effect = self.execute
         monkeypatch.setattr(graph, "collect", self.collect)
 
-    def execute(self, sql, args):
+    def execute(self, sql, args=None):
         result = MagicMock()
-        if "select e.*" in sql:
-            result.fetchall.return_value = deepcopy(self.rows)
-        elif "insert into research_run_step" in sql:
-            result.fetchone.return_value = {"id": args[3]}
-        elif "insert into research_evidence_snapshot" in sql:
-            item = row(self.run, args[2], len(self.rows) + 1)
-            item.update(published_at=args[4], published_precision=args[5], content=args[7].obj)
-            self.rows.append(item)
-        elif "insert into research_report(" in sql:
-            self.reports.append(args[7].obj)
+        low = " ".join(sql.lower().split())
+        if "select evidence_json from background_task" in low:
+            result.fetchone.return_value = {"evidence_json": deepcopy(self.rows)}
+        elif "select copilot_uuidv7()" in low:
+            if self._saw_ts:
+                self._ev_seq += 1
+                result.fetchone.return_value = {"id": str(self._ev_seq)}
+            else:
+                self._step_seq += 1
+                result.fetchone.return_value = {"id": f"step-{self._step_seq}"}
+        elif "select clock_timestamp()" in low:
+            self._saw_ts = True
+            result.fetchone.return_value = {"ts": END}
+        elif "update background_task set steps_json=" in low:
+            self._saw_ts = False
+            self.run["steps_json"] = deepcopy(args[0].obj)
+            self.run["evidence_json"] = deepcopy(args[1].obj)
+            self.rows = self.run["evidence_json"]
+            result.fetchone.return_value = None
+        elif "insert into research_report(" in low:
+            self.reports.append(args[10].obj)
             result.fetchone.return_value = {"id": "report"}
         else:
             result.fetchone.return_value = None
@@ -165,7 +181,6 @@ def test_compiled_graph_reflects_retrieves_and_publishes(run, monkeypatch):
     assert finding["evidence_id"] == "2" and "[2]" in report["markdown_report"]
     assert finding["fact_id"] == graph.digest(["2", finding["fact"]])
     assert {
-        "hypothesis_updates",
         "new_evidence",
         "delivery_status",
         "stop_reason",
@@ -195,13 +210,13 @@ def test_no_key_or_invalid_json_falls_back(run, monkeypatch, invalid):
 
 
 @pytest.mark.parametrize(
-    "field", ["evidence_id", "title", "source_url", "published_at", "owner_id", "symbol", "run_id"]
+    "field", ["evidence_id", "title", "source_url", "published_at", "owner_id", "symbol", "task_id"]
 )
 def test_publish_rejects_forgery(run, monkeypatch, field):
     h = Harness(run, monkeypatch)
     graph.execute_graph(h.engine, h.task)
     body = deepcopy(h.reports[0])
-    if field in ("owner_id", "symbol", "run_id"):
+    if field in ("owner_id", "symbol", "task_id"):
         h.rows[0][field] = "other"
     elif field == "evidence_id":
         body["key_findings"][0][field] = "invented"

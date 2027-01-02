@@ -21,12 +21,12 @@ def test_task_dispatch_and_owner_boundary(stack):
     assert c.post(P + "/tasks", json={**TASK, "payload": {"trade_date": None}}, headers=h).status_code == 409
     path = P + "/tasks/" + t.json()["id"]
     c.app.dependency_overrides[get_owner_id] = lambda: "other"
-    for u in [path, path + "/callbacks", path + "/artifact"]:
+    for u in [path, path + "/artifact"]:
         assert c.get(u).status_code == 404
     assert c.post(path + "/cancel").status_code == 404
     c.app.dependency_overrides.clear()
     assert c.post(path + "/cancel").status_code == 200
-    assert len(c.get(path + "/callbacks").json()["items"]) == 1
+    assert c.get(path + "/callbacks").status_code == 404
 
 
 def test_upgrade_and_conflict(stack):
@@ -86,7 +86,6 @@ def test_timeout_fence_and_retries(stack, monkeypatch):
     assert not s.tasks.advance(job, result=({}, {}))
     s.tasks.advance(new, error="network")
     assert s.tasks.read("a", job["id"])["status"] == "failed"
-    assert len(s.tasks.read("a", job["id"], "callbacks")["items"]) == 1
 
 
 def test_outbox_and_artifact(stack, monkeypatch, tmp_path):
@@ -95,7 +94,6 @@ def test_outbox_and_artifact(stack, monkeypatch, tmp_path):
     c, s, *_ = stack
     s.ready()
     s.artifact_store.root = tmp_path / "art"
-    monkeypatch.setenv("COPILOT_TASK_CALLBACK_MAX_ATTEMPTS", "1")
     t = s.tasks.dispatch("default", **TASK)
     s.tasks.execute(s.tasks.claim())
     url = P + "/tasks/" + str(t["id"])
@@ -105,22 +103,6 @@ def test_outbox_and_artifact(stack, monkeypatch, tmp_path):
     os.utime(s.artifact_store._path(art), (1, 1))
     assert s.artifact_store.cleanup_expired() == 0
     with s.database.connect() as db:
-        row = db.execute("SELECT * FROM task_callback_outbox").fetchone()
-        s.tasks.consume(db, row)
-        db.execute(
-            "UPDATE task_callback_outbox SET delivery_status='delivering',attempts=1,lease_expires_at=now()"
-        )
-    s.tasks.deliver()
-    assert c.get(url + "/callbacks").json()["items"][0]["delivery_status"] == "dead"
-    assert c.post(url + "/callbacks/redrive").status_code == 202
-    s.tasks.deliver()
-    with s.database.connect() as db:
-        assert (
-            db.execute("SELECT count(*) n FROM task_event WHERE event_type='callback_processed'").fetchone()[
-                "n"
-            ]
-            == 1
-        )
         db.execute("UPDATE background_task SET finished_at=now()-interval '31 days'")
     assert s.artifact_store.cleanup_expired() == 1
     assert c.get(url + "/artifact").status_code == 404
@@ -141,21 +123,15 @@ def test_atomic_rollback_and_recovery(stack, monkeypatch):
         with pytest.raises(RuntimeError):
             s.agent.stream_chat("broken")
     with s.database.connect() as db:
-        for table in ("chat_run_lease", "chat_entry"):
-            assert db.execute(f"SELECT count(*) n FROM {table}").fetchone()["n"] == 0
+        assert db.execute("SELECT count(*) n FROM chat_entry").fetchone()["n"] == 0
     stream = s.agent.stream_chat("ok", request_id="once")
+    run_id = next(iter(s.runs.local))
     with pytest.raises(MarketError, match="busy"):
         s.agent.stream_chat("busy")
     with pytest.raises(MarketError, match="already"):
         s.agent.stream_chat("dup", request_id="once")
     s.runs.recover()
-    with s.database.connect() as db:
-        assert (
-            db.execute(
-                "UPDATE chat_run_lease SET lease_expires_at=now()-interval '1 minute' WHERE status='running'"
-            ).rowcount
-            == 1
-        )
+    s.runs.local[run_id].deadline = time.monotonic() - 1
     s.runs.recover()
     s.runs.recover()
     stream.close()
@@ -380,8 +356,6 @@ def test_concurrent_terminal_and_late_tool_fencing(stack):
         success, request = pool.submit(complete), pool.submit(cancel)
         assert success.result() == (request.result()["status"] == "succeeded")
     assert not s.tasks.advance(token, error="late")
-    assert s.tasks.deliver()
-    assert not s.tasks.deliver()
     stream = s.agent.stream_chat("close", conversation_id="late")
     run = next(iter(s.runs.local))
     stream.close()
@@ -399,11 +373,10 @@ def test_concurrent_terminal_and_late_tool_fencing(stack):
     with s.database.connect() as db:
         assert (
             db.execute(
-                "SELECT count(*) n FROM task_event WHERE event_type IN ('cancelled','succeeded')"
-            ).fetchone()["n"]
-            == 1
+                "SELECT status FROM background_task WHERE id=%s", (t["id"],)
+            ).fetchone()["status"]
+            in ("cancelled", "succeeded")
         )
-        assert db.execute("SELECT count(*) n FROM task_callback_receipt").fetchone()["n"] == 1
 
 
 def test_failed_network_retry_and_user_boundary(stack, monkeypatch):
@@ -434,23 +407,20 @@ def test_recovery_on_service_start_and_before_new_turn(stack):
     s.ready()
     first = s.agent.stream_chat("orphan", conversation_id="restart")
     run = next(iter(s.runs.local))
-    with s.database.connect() as db:
-        db.execute("UPDATE chat_run_lease SET execution_deadline_at=now()-interval '1 minute'")
+    s.runs.local[run].deadline = time.monotonic() - 1
     remote = RunRegistry(s)
     remote.recover()
-    deadline = time.monotonic() + 4
-    while run in s.runs.local and time.monotonic() < deadline:
-        time.sleep(0.05)
     assert run not in s.runs.local
     first.close()
     stale = s.agent.stream_chat("orphan", conversation_id="restart")
-    with s.database.connect() as db:
-        db.execute(
-            "UPDATE chat_run_lease SET lease_expires_at=now()-interval '1 minute' WHERE status='running'"
-        )
+    run2 = next(iter(s.runs.local))
+    s.runs.local[run2].deadline = time.monotonic() - 1
     s.agent.stream_chat("next", conversation_id="restart").close()
     stale.close()
     with s.database.connect() as db:
         assert (
-            db.execute("SELECT count(*) n FROM chat_run_lease WHERE status='recovered'").fetchone()["n"] == 2
+            db.execute(
+                "SELECT count(*) n FROM chat_entry WHERE conversation_id='restart' AND entry_type='turn_failed' AND payload_json->>'error'='RUN_RECOVERED'"
+            ).fetchone()["n"]
+            == 2
         )

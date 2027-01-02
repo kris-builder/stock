@@ -294,41 +294,70 @@ def trigger_deep_research(
     owner: str = "default",
     key: str | None = None,
 ) -> dict:
-    """Escalate one light notification card into a single deep stock-research task."""
+    """Escalate one light notification card into a single deep stock-research task atomically."""
+    from .research_budget import research_owner_lock
+
     parsed_id = uid(nid)
     with service.database.connect() as conn:
-        row = conn.execute(
+        preview = conn.execute(
             "SELECT * FROM proactive_notification WHERE id = %s",
+            (parsed_id,),
+        ).fetchone()
+        if preview is None:
+            missing()
+        watch = conn.execute(
+            "SELECT watch_focus FROM watchlist_item WHERE symbol = %s",
+            (preview["symbol"],),
+        ).fetchone()
+
+    symbol = preview["symbol"]
+    preview_payload = dict(preview["payload_json"] or {})
+    focus = ((watch and watch["watch_focus"]) or preview_payload.get("watch_focus") or "").strip()
+    objective = f"深度研判 {symbol} 动态：{preview['title']}"[:500]
+    questions = [f"核验「{preview['title']}」的核心事实与影响"[:500]]
+    if focus:
+        questions.append(f"围绕关注要点评估：{focus}"[:500])
+    questions.append("近期行情、财务表现与主要风险")
+
+    # Resolve symbol outside the write transaction to keep DB lock hold time minimal.
+    resolved = service.research._resolve_start_input(
+        owner,
+        {
+            "symbol": symbol,
+            "objective": objective,
+            "questions": questions,
+            "depth": "deep",
+        },
+    )
+
+    reused_or_existing = True
+    with service.database.connect() as conn:
+        research_owner_lock(conn, owner)
+        row = conn.execute(
+            "SELECT * FROM proactive_notification WHERE id = %s FOR UPDATE",
             (parsed_id,),
         ).fetchone()
         if row is None:
             missing()
-        watch = conn.execute(
-            "SELECT watch_focus FROM watchlist_item WHERE symbol = %s",
-            (row["symbol"],),
-        ).fetchone()
 
-    symbol = row["symbol"]
-    payload = dict(row["payload_json"] or {})
-    existing_task_id = payload.get("task_id")
+        payload = dict(row["payload_json"] or {})
+        existing_task_id = payload.get("task_id")
 
-    if row["report_id"] is not None:
-        return {
-            "notification_id": str(row["id"]),
-            "symbol": symbol,
-            "task_id": existing_task_id,
-            "report_id": str(row["report_id"]),
-            "status": "completed",
-        }
+        if row["report_id"] is not None:
+            return {
+                "notification_id": str(row["id"]),
+                "symbol": symbol,
+                "task_id": existing_task_id,
+                "report_id": str(row["report_id"]),
+                "status": "completed",
+            }
 
-    if existing_task_id:
-        with service.database.connect() as conn:
+        if existing_task_id:
             task = conn.execute(
                 """
-                SELECT t.id, t.status, r.published_report_id
-                FROM background_task t
-                LEFT JOIN research_run r ON r.task_id = t.id
-                WHERE t.id = %s AND t.owner_id = %s
+                SELECT id, status, published_report_id
+                FROM background_task
+                WHERE id = %s AND owner_id = %s
                 """,
                 (uid(existing_task_id), owner),
             ).fetchone()
@@ -354,43 +383,22 @@ def trigger_deep_research(
                         "status": task["status"],
                     }
 
-    focus = ((watch and watch["watch_focus"]) or payload.get("watch_focus") or "").strip()
-    objective = f"深度研判 {symbol} 动态：{row['title']}"[:500]
-    questions = [f"核验「{row['title']}」的核心事实与影响"[:500]]
-    if focus:
-        questions.append(f"围绕关注要点评估：{focus}"[:500])
-    questions.append("近期行情、财务表现与主要风险")
-
-    base_key = key or f"notif:{row['id']}"
-    plan = service.research.write(
-        owner,
-        "create",
-        None,
-        {
-            "symbol": symbol,
-            "objective": objective,
-            "questions": questions,
-            "depth": "deep",
-        },
-        key=f"notif-plan:{base_key}",
-    )
-    started = service.research.write(
-        owner,
-        "start",
-        str(plan["id"]),
-        {"expected_version": plan["version"]},
-        key=f"notif-start:{base_key}",
-    )
-    task_id = str(started["task_id"])
-
-    with service.database.connect() as conn:
-        run = conn.execute(
-            "SELECT published_report_id FROM research_run WHERE task_id = %s",
+        # Atomically create/reuse background_task (carrying notification_id) AND bind payload_json.task_id
+        # before commit so concurrent clicks never double-dispatch and fast completion never misses backfill.
+        started = service.research.start_in_tx(
+            conn,
+            owner,
+            resolved,
+            notification_id=parsed_id,
+        )
+        task_id = str(started["task_id"])
+        reused_or_existing = bool(started.get("reused"))
+        task_row = conn.execute(
+            "SELECT published_report_id FROM background_task WHERE id = %s",
             (uid(task_id),),
         ).fetchone()
-        report_id = run["published_report_id"] if run else None
+        report_id = task_row["published_report_id"] if task_row else None
         payload["task_id"] = task_id
-        payload["plan_id"] = str(plan["id"])
         conn.execute(
             """
             UPDATE proactive_notification
@@ -401,8 +409,11 @@ def trigger_deep_research(
             (report_id, Jsonb(payload), parsed_id),
         )
 
+    if not reused_or_existing:
+        service.tasks.wake()
+
     return {
-        "notification_id": str(row["id"]),
+        "notification_id": str(parsed_id),
         "symbol": symbol,
         "task_id": task_id,
         "report_id": str(report_id) if report_id else None,

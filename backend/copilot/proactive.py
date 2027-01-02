@@ -61,6 +61,51 @@ def _fallback_summary(watch: dict, event: dict) -> str:
     return s1 + s2
 
 
+def _collect_baseline(conn, watch: dict, ts: datetime) -> dict:
+    """Capture current announcements and latest trading bar as initial observation baseline."""
+    symbol = watch["symbol"]
+    observed: dict[str, str] = {}
+
+    ann_rows = conn.execute(
+        """
+        SELECT id, title, detail_url, attachment_url, external_id, metadata_json
+        FROM announcement_directory
+        WHERE symbol = %s
+          AND published_at <= %s
+        ORDER BY published_at DESC, id DESC
+        LIMIT 20
+        """,
+        (symbol, ts),
+    ).fetchall()
+    for row in ann_rows:
+        external = row["external_id"] or row["detail_url"] or str(row["id"])
+        obs_key = f"ann:{external}"
+        meta = row["metadata_json"] or {}
+        version = digest([row["title"], row["attachment_url"], meta.get("adjunctSize")])
+        observed[obs_key] = f"ann:{digest([external, version])}"
+
+    local_date = ts.astimezone(SHANGHAI).date()
+    for adjust in ("raw", "qfq"):
+        latest = conn.execute(
+            """
+            SELECT trade_date
+            FROM market_bar_cache
+            WHERE symbol = %s
+              AND adjust = %s
+              AND close > 0
+              AND trade_date <= %s
+            ORDER BY trade_date DESC
+            LIMIT 1
+            """,
+            (symbol, adjust, local_date),
+        ).fetchone()
+        if latest is not None:
+            observed["bar"] = f"bar:{latest['trade_date'].isoformat()}"
+            break
+
+    return observed
+
+
 def _detect_events(conn, watch: dict, ts: datetime) -> list[dict]:
     symbol = watch["symbol"]
     name = watch.get("name") or symbol
@@ -255,6 +300,7 @@ class Proactive:
         *,
         instant: datetime | None = None,
         sync: bool = True,
+        baseline_on_first_scan: bool = True,
     ) -> dict:
         canon = canonical_symbol(symbol)
         with self.db.connect() as conn:
@@ -272,6 +318,37 @@ class Proactive:
             watch = conn.execute("SELECT * FROM watchlist_item WHERE symbol = %s", (canon,)).fetchone()
             if watch is None or not watch["alert_enabled"]:
                 return {"symbol": canon, "checked": False, "created": [], "reason": "alert_disabled"}
+            if (
+                baseline_on_first_scan
+                and watch.get("last_checked_at") is None
+                and not (watch.get("observed_json") or {})
+            ):
+                locked = conn.execute(
+                    "SELECT * FROM watchlist_item WHERE symbol = %s FOR UPDATE",
+                    (canon,),
+                ).fetchone()
+                if locked is None or not locked["alert_enabled"]:
+                    return {"symbol": canon, "checked": False, "created": [], "reason": "alert_disabled"}
+                if locked.get("last_checked_at") is None and not (locked.get("observed_json") or {}):
+                    write_ts = instant or now(conn)
+                    baseline = _collect_baseline(conn, locked, write_ts)
+                    conn.execute(
+                        """
+                        UPDATE watchlist_item
+                        SET observed_json = %s,
+                            last_checked_at = %s,
+                            updated_at = clock_timestamp()
+                        WHERE symbol = %s
+                        """,
+                        (Jsonb(baseline), write_ts, canon),
+                    )
+                    return {
+                        "symbol": canon,
+                        "checked": True,
+                        "baseline_initialized": True,
+                        "created": [],
+                    }
+                watch = locked
             events = _detect_events(conn, watch, ts)
 
         summaries = [self.summarize_event(watch, ev) for ev in events]
@@ -304,7 +381,13 @@ class Proactive:
             )
         return {"symbol": canon, "checked": True, "created": created}
 
-    def poll(self, *, instant: datetime | None = None, sync: bool = True) -> dict:
+    def poll(
+        self,
+        *,
+        instant: datetime | None = None,
+        sync: bool = True,
+        baseline_on_first_scan: bool = True,
+    ) -> dict:
         released = self.release_deferred(instant)
         with self.db.connect() as conn:
             rows = conn.execute(
@@ -314,7 +397,12 @@ class Proactive:
         created: list[dict] = []
         for row in rows:
             try:
-                outcome = self.check_symbol(row["symbol"], instant=instant, sync=sync)
+                outcome = self.check_symbol(
+                    row["symbol"],
+                    instant=instant,
+                    sync=sync,
+                    baseline_on_first_scan=baseline_on_first_scan,
+                )
                 if outcome.get("checked"):
                     checked_symbols.append(row["symbol"])
                     created.extend(outcome.get("created") or [])

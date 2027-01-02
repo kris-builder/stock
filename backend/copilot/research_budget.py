@@ -22,6 +22,19 @@ class Lost(Exception):
     pass
 
 
+def hydrate_task(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    spec = row.get("spec_json") or row.get("spec") or {}
+    supplements = row.get("supplements_json") if "supplements_json" in row else row.get("supplements", [])
+    return {
+        **row,
+        "task_id": row["id"],
+        "spec": spec,
+        "supplements": list(supplements or []),
+    }
+
+
 def limits(depth, changes, previous=None):
     deep = depth in ("deep", "custom")
     result = {
@@ -41,17 +54,24 @@ def limits(depth, changes, previous=None):
     return result
 
 
-def balance(c, r):
-    # Manual retries inherit the original deadline and all already executed steps.
-    used = c.execute(
-        """select count(*) steps from research_run_step s join research_run r on r.id=s.run_id
-        where r.budget_id=%s and s.phase <> 'event'""",
-        (r["budget_id"],),
-    ).fetchone()["steps"]
-    budget = r["spec"]["budget"]
+def balance(c, t):
+    # Manual retries inherit the original deadline and all already executed steps across the budget_id chain.
+    budget_id = t.get("budget_id") or t.get("id")
+    if budget_id is not None:
+        row = c.execute(
+            """SELECT COALESCE(SUM(jsonb_array_length(steps_json)), 0) AS steps
+            FROM background_task
+            WHERE budget_id = %s OR id = %s""",
+            (budget_id, budget_id),
+        ).fetchone()
+        used = int(row["steps"]) if row else 0
+    else:
+        used = len(t.get("steps_json") or [])
+    spec = t.get("spec_json") or t.get("spec") or {}
+    budget = spec["budget"]
     seconds = budget["max_duration_seconds"]
-    if r["total_deadline_at"]:
-        seconds = max(0, (r["total_deadline_at"] - now(c)).total_seconds())
+    if t.get("total_deadline_at"):
+        seconds = max(0, (t["total_deadline_at"] - now(c)).total_seconds())
     return {
         "used": {"steps": used},
         "remaining": {"steps": max(0, budget["max_steps"] - used), "duration_seconds": seconds},
@@ -71,7 +91,7 @@ class ResearchAutonomyPolicy:
     max_depth: str = "deep"
     daily_max_tasks: int = 20
     callback_max_chars: int = 400
-    tasks: InitVar[int | None] = None  # Legacy proactive policy override.
+    tasks: InitVar[int | None] = None  # Legacy policy override.
 
     def __post_init__(self, tasks):
         if tasks is not None:
@@ -122,22 +142,21 @@ class Budget:
         )
 
     def run(self, c, tid, *, for_update: bool = False):
-        return c.execute(
-            """select r.*,v.spec,p.parent_report_id from research_run r join research_plan_version v
-  on v.plan_id=r.plan_id and v.version=r.plan_version join research_plan p on p.id=r.plan_id
-  where r.task_id=%s"""
-            + (" FOR UPDATE OF r" if for_update else ""),
+        row = c.execute(
+            "SELECT * FROM background_task WHERE id=%s AND task_type='stock_research'"
+            + (" FOR UPDATE" if for_update else ""),
             (tid,),
         ).fetchone()
+        return hydrate_task(row)
 
     def deadline(self, c, tid):
         r = self.run(c, tid, for_update=True)
-        if not r:
+        if not r or not (r.get("spec") or {}).get("budget"):
             return None
         duration = timedelta(seconds=r["spec"]["budget"]["max_duration_seconds"])
         total = r["total_deadline_at"] or now(c) + duration
         c.execute(
-            "update research_run set total_deadline_at=%s where task_id=%s",
+            "UPDATE background_task SET total_deadline_at=%s WHERE id=%s",
             (total, tid),
         )
         return min(
@@ -165,9 +184,10 @@ class Budget:
 
     def lock_run(self, c, token, *, guarded=False):
         t = c.execute(
-            "select * from background_task where id=%s for update", (token["id"],)
+            "SELECT * FROM background_task WHERE id=%s AND task_type='stock_research' FOR UPDATE",
+            (token["id"],),
         ).fetchone()
-        r = self.run(c, t["id"], for_update=True)
+        r = hydrate_task(t)
         self.check(c, t, r, token)
         return r
 

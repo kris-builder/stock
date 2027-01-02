@@ -68,7 +68,7 @@ def test_live_tokens_reuse_graph_and_keep_model_text():
 
     class Model:
         async def achat_stream(self, messages, tools):
-            assert len(tools) == 21
+            assert len(tools) == len(TOOL_REGISTRY)
             yield {"type": "delta", "delta": chunks[0]}
             await gate.wait()
             for chunk in chunks[1:]:

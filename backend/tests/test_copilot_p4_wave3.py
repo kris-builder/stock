@@ -205,10 +205,7 @@ def test_toolbox_five_tools_discovery_execution_and_truncation(stack):
         "memory_write",
         "memory_update",
         "memory_forget",
-        "goal_create",
-        "goal_update",
-        "goal_list",
-        "task_dispatch",
+        "update_watchlist_alert",
         "start_stock_research",
         "get_research_status",
         "read_research_report",
@@ -217,7 +214,7 @@ def test_toolbox_five_tools_discovery_execution_and_truncation(stack):
     sym_res = toolbox.execute("search_symbol", {"query": "600519", "limit": 5})
     mkt_res = toolbox.execute("get_market_snapshot", {"symbol": "600519.SH", "days": 30})
     fin_res = toolbox.execute("get_financial_metrics", {"symbol": "600519.SH", "periods": 4})
-    ann_res = toolbox.execute("search_announcements", {"symbol": "600519.SH", "query": "业务收入", "top_k": 5})
+    ann_res = toolbox.execute("search_announcements", {"symbol": "600519.SH", "query": "业务收入", "top_k": 15})
     brief_res = toolbox.execute("get_watchlist_brief", {"trade_date": None})
 
     sym_json = json.loads(sym_res.text)

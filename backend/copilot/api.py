@@ -201,14 +201,10 @@ def idempotency_key(value: str | None) -> str | None:
 def create_copilot_router() -> APIRouter:
     router = APIRouter(prefix="/api/copilot", route_class=CopilotRoute)
 
-    @router.get("/research/plans")
-    def research_plans(service: Service, owner: Owner, symbol: str | None = None,
-            limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1)):
-        return service.research.list(owner, "plans", limit, page, symbol)
-
-    @router.get("/research/plans/{id}")
-    def research_plans_detail(id: str, service: Service, owner: Owner):
-        return service.research.read(owner, "plans", id)
+    @router.post("/research/start", status_code=202)
+    def research_start_direct(service: Service, owner: Owner, payload: dict | None = None,
+            key: IdempotencyKey = None):
+        return service.research.start(owner, payload or {}, key=idempotency_key(key))
 
     @router.get("/research/tasks")
     def research_tasks(service: Service, owner: Owner, symbol: str | None = None,
@@ -228,6 +224,10 @@ def create_copilot_router() -> APIRouter:
     def watch(id: str, payload: dict, service: Service, owner: Owner):
         return service.proactive.watch_from_report(owner, id, payload)
 
+    @router.post("/research/reports/{id}/compare")
+    def research_compare(id: str, service: Service, owner: Owner):
+        return service.research.compare_with_previous(owner, id)
+
     @router.get("/research/reports/{id}")
     def research_reports_detail(id: str, service: Service, owner: Owner, section: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
         return service.research.read(owner, "reports", id, section, page, page_size)
@@ -237,21 +237,6 @@ def create_copilot_router() -> APIRouter:
         return Response(service.research.attachment(owner,id,document_id),media_type="application/pdf",
                         headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff",
                                  "Content-Disposition":'attachment; filename="disclosure.pdf"'})
-
-    @router.post("/research/plans", status_code=201)
-    def research_create(service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "create", None, payload or {}, idempotency_key(key))
-
-    @router.patch("/research/plans/{id}", status_code=200)
-    def research_edit(id: str, service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "edit", id, payload or {}, idempotency_key(key))
-
-    @router.post("/research/plans/{id}/start", status_code=202)
-    def research_start(id: str, service: Service, owner: Owner, payload: dict | None = None,
-            key: IdempotencyKey = None):
-        return service.research.write(owner, "start", id, payload or {}, idempotency_key(key))
 
     @router.post("/research/tasks/{id}/cancel", status_code=200)
     def research_cancel(id: str, service: Service, owner: Owner, payload: dict | None = None,
@@ -268,10 +253,10 @@ def create_copilot_router() -> APIRouter:
             key: IdempotencyKey = None):
         return service.research.write(owner, "supplement", id, payload or {}, idempotency_key(key))
 
-    @router.post("/research/reports/{id}/continue", status_code=201)
+    @router.post("/research/reports/{id}/continue", status_code=202)
     def research_continue(id: str, service: Service, owner: Owner, payload: dict | None = None,
             key: IdempotencyKey = None):
-        return service.research.write(owner, "continue", id, payload or {}, idempotency_key(key))
+        return service.research.start(owner, payload or {}, key=idempotency_key(key), parent_id=id)
 
     @router.get("/symbols/search")
     def search(
@@ -430,7 +415,7 @@ def create_copilot_router() -> APIRouter:
         with service.database.connect() as c:
             return {
                 "items": c.execute(
-                    """select id as report_id,task_id,symbol,created_at,content->>'summary' summary,null artifact_id
+                    """select id as report_id,task_id,symbol,created_at,summary,null artifact_id
              from research_report where owner_id=%s union all
              select null,id,null,created_at,task_type,result_ref_json->>'artifact_id' from background_task
              where owner_id=%s and status='succeeded' and result_ref_json ? 'artifact_id' order by created_at desc limit %s""",
@@ -455,14 +440,6 @@ def create_copilot_router() -> APIRouter:
         task = service.tasks.read(owner, tid, "cancel")
         response.status_code = 202 if task["status"] == "running" else 200
         return task
-
-    @router.get("/tasks/{tid}/callbacks")
-    def callbacks(tid: str, service: Service, owner: Owner):
-        return service.tasks.read(owner, tid, "callbacks")
-
-    @router.post("/tasks/{tid}/callbacks/redrive", status_code=202)
-    def redrive(tid: str, service: Service, owner: Owner):
-        return service.tasks.read(owner, tid, "redrive")
 
     @router.get("/tasks/{tid}/artifact")
     def artifact(tid: str, service: Service, owner: Owner):

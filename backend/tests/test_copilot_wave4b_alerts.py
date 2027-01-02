@@ -268,7 +268,9 @@ def test_announcement_and_price_anomaly_llm_and_fallback_no_auto_research(env_st
     _insert_announcement(service, "300750.SZ", "匈牙利工厂投产进展公告", "ann-hu", ts=daytime - timedelta(hours=1))
     _insert_bars(service, "300750.SZ", latest_day=date(2026, 12, 15), pct_chg="3.85", latest_vol=2200, prior_vol=1000)
 
-    outcome = service.proactive.check_symbol("300750.SZ", instant=daytime, sync=False)
+    outcome = service.proactive.check_symbol(
+        "300750.SZ", instant=daytime, sync=False, baseline_on_first_scan=False
+    )
     assert outcome["checked"] is True
     assert len(outcome["created"]) == 2
     assert len(prompts) == 2
@@ -328,7 +330,9 @@ def test_dedup_quiet_hours_release_quota_and_read_dismiss(env_stack, monkeypatch
     # 1. Quiet hours defer -> release after 08:00.
     night = datetime(2026, 12, 15, 23, 10, tzinfo=SHANGHAI)
     _insert_announcement(service, "300750.SZ", "晚间公告A", "ann-night", ts=night - timedelta(minutes=5))
-    res_night = service.proactive.check_symbol("300750.SZ", instant=night, sync=False)
+    res_night = service.proactive.check_symbol(
+        "300750.SZ", instant=night, sync=False, baseline_on_first_scan=False
+    )
     assert len(res_night["created"]) == 1
     assert res_night["created"][0]["status"] == "deferred"
     assert client.get(f"{BASE}/notifications").json()["items"] == []
@@ -403,7 +407,9 @@ def test_deep_research_escalation_backfills_report_id(env_stack):
     _insert_announcement(service, "300750.SZ", "海外储能大单公告", "ann-deep", ts=daytime - timedelta(minutes=10))
     _insert_bars(service, "300750.SZ", latest_day=date(2026, 12, 15), pct_chg="1.20", latest_vol=1000, prior_vol=1000)
 
-    created = service.proactive.check_symbol("300750.SZ", instant=daytime, sync=False)["created"]
+    created = service.proactive.check_symbol(
+        "300750.SZ", instant=daytime, sync=False, baseline_on_first_scan=False
+    )["created"]
     assert len(created) == 1
     nid = created[0]["id"]
 
@@ -427,7 +433,7 @@ def test_deep_research_escalation_backfills_report_id(env_stack):
 
     with service.database.connect() as conn:
         notif = conn.execute("SELECT report_id FROM proactive_notification WHERE id = %s", (nid,)).fetchone()
-        run = conn.execute("SELECT published_report_id FROM research_run WHERE task_id = %s", (task["id"],)).fetchone()
+        run = conn.execute("SELECT published_report_id FROM background_task WHERE id = %s", (task["id"],)).fetchone()
     assert run["published_report_id"] is not None
     assert notif["report_id"] == run["published_report_id"]
 

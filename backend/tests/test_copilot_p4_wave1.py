@@ -96,7 +96,7 @@ def test_postgres_migration_is_incremental_and_idempotent(stack):
         "005_copilot_p5_runtime.sql",
         "006_personal_memory.sql",
         "007_goals_and_tasks.sql",
-        "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql",
+        "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql",
     ]) == 1
     assert applied.count([]) == 2
     with service.database.connect() as conn:
@@ -113,7 +113,7 @@ def test_postgres_migration_is_incremental_and_idempotent(stack):
         assert columns["market_bar_cache", "trade_date"] == "date"
         assert columns["financial_metric_snapshot", "net_profit"] == "numeric(20,6)"
         assert columns["watchlist_item", "created_at"] == "timestamp with time zone"
-        for table in ("watchlist_item", "financial_metric_snapshot", "announcement_chunk", "operation_receipt"):
+        for table in ("watchlist_item", "financial_metric_snapshot", "announcement_chunk"):
             assert columns[table, "id"] == "uuid"
         indexes = conn.execute("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()").fetchall()
         assert any("USING hnsw (embedding vector_cosine_ops)" in row["indexdef"] for row in indexes)
@@ -167,9 +167,11 @@ def test_watchlist_search_bars_and_receipts(stack):
         assert client.delete(PREFIX + f"/watchlist/{symbol}").status_code == 404
 
     with service.database.connect() as conn:
-        receipts = conn.execute("SELECT idempotency_key, response_body FROM operation_receipt").fetchall()
+        receipts = conn.execute(
+            "SELECT key, value_json FROM kv_cache WHERE key LIKE 'idem:personal-copilot:watchlist:%'"
+        ).fetchall()
         amount = conn.execute("SELECT amount FROM market_bar_cache LIMIT 1").fetchone()["amount"]
-    assert len(receipts) == 6 and all(row["response_body"] for row in receipts)
+    assert len(receipts) == 6 and all((row["value_json"] or {}).get("response_body") for row in receipts)
     assert amount == Decimal("37241520.001122")
     assert primary.calls == [(symbol, "etf" if symbol.startswith("5") else "stock", "qfq") for symbol in SYMBOLS[:3]]
     assert not fallback.calls
@@ -220,7 +222,9 @@ def test_concurrent_idempotency_claim_is_atomic(stack):
         responses = list(pool.map(post, range(4)))
     assert all(response.status_code == 201 and response.json() == responses[0].json() for response in responses)
     with service.database.connect() as conn:
-        assert conn.execute("SELECT count(*) FROM operation_receipt").fetchone()["count"] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM kv_cache WHERE key LIKE 'idem:personal-copilot:watchlist:%'"
+        ).fetchone()["count"] == 1
         assert conn.execute("SELECT count(*) FROM watchlist_item").fetchone()["count"] == 1
 
 

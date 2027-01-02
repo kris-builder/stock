@@ -83,13 +83,14 @@ def test_memo_2plus1_direct_write_sensitive_words_undo_and_delete(stack):
     assert core["prev_content"] is None
 
     # Agent writes with sensitive terms also take effect immediately.
-    close_turn(service, "memo", "t1", "记一下我的持仓仓位和风控底线")
+    service.chat_store.begin_turn("memo", "t1", "记一下我的持仓仓位和风控底线", None, None)
     agent_ctx = ToolExecutionContext("memo", "t1", 0, tool_call_id="call-1")
     agent_row = service.memory_store.write(
         "create",
         {"kind": "core", "category": "risk", "content": "单行业持仓不超过 40%，避免高杠杆亏损"},
         context=agent_ctx,
     )
+    service.chat_store.append("memo", "t1", "assistant_final", "收到")
     assert agent_row["status"] == "confirmed"
     assert agent_row["source_channel"] == "agent"
 

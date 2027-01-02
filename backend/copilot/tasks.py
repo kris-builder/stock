@@ -15,6 +15,20 @@ from .deadline import deadline_scope, remaining
 
 log = logging.getLogger(__name__)
 
+STAGE_TEXT = {
+    "queued": "排队等待执行",
+    "started": "任务已启动",
+    "collect": "正在采集盘后简报数据",
+    "gather": "正在收集公告、行情与公开信息",
+    "reflect": "正在交叉核验与反思信息缺口",
+    "report": "正在撰写结构化研报",
+    "publish": "正在生成结果",
+    "retry": "准备重试执行",
+    "succeeded": "任务已完成",
+    "failed": "任务执行失败",
+    "cancelled": "任务已取消",
+}
+
 
 def missing():
     raise MarketError(404, "NOT_FOUND", "Resource not found")
@@ -64,63 +78,55 @@ def now(c):
     return c.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
 
 
-def event(c, t, kind):
-    c.execute(
-        """INSERT INTO task_event(task_id,owner_id,lease_epoch,event_type,stage,progress,detail_json)
-     VALUES(%s,%s,%s,%s,%s,%s,%s)""",
-        (
-            t["id"],
-            t["owner_id"],
-            t["lease_epoch"],
-            kind,
-            t["stage"],
-            t["progress"],
-            Jsonb({"error": t["error_code"]}),
-        ),
-    )
-
-
-def terminal(c, t, status, error=None, ref=None, summary=None):
-    if t["task_type"] == "stock_research":
-        c.execute(
-            "update research_run set stop_reason=coalesce(stop_reason,%s) where task_id=%s",
-            (error or status, t["id"]),
-        )
+def terminal(c, t, status, error=None, ref=None, summary=None, *, on_terminal=None):
+    stop_reason = (error or status) if t["task_type"] == "stock_research" else None
+    text = STAGE_TEXT.get(status, status)
     row = c.execute(
-        """UPDATE background_task SET status=%s,stage=%s,finished_at=clock_timestamp(),updated_at=clock_timestamp(),
-     progress=CASE WHEN %s='succeeded' THEN 100 ELSE progress END,error_code=%s,error_message=%s,
-     result_ref_json=%s,result_summary_json=%s WHERE id=%s RETURNING *""",
-        (status, status, status, error, error, Jsonb(ref), Jsonb(summary), t["id"]),
+        """UPDATE background_task
+        SET status=%s,
+            stage=%s,
+            progress_text=%s,
+            finished_at=clock_timestamp(),
+            updated_at=clock_timestamp(),
+            progress=CASE WHEN %s='succeeded' THEN 100 ELSE progress END,
+            error_code=%s,
+            error_message=%s,
+            stop_reason=CASE WHEN task_type='stock_research' THEN COALESCE(stop_reason, %s) ELSE stop_reason END,
+            result_ref_json=%s,
+            result_summary_json=%s
+        WHERE id=%s RETURNING *""",
+        (status, status, text, status, error, error, stop_reason, Jsonb(ref), Jsonb(summary), t["id"]),
     ).fetchone()
-    event(c, row, status)
-    c.execute(
-        """INSERT INTO task_callback_outbox(task_id,owner_id,consumer_name,terminal_status,payload_json,max_attempts)
-     VALUES(%s,%s,'local_history',%s,%s,%s)""",
-        (
-            t["id"],
-            t["owner_id"],
-            status,
-            Jsonb({"status": status, "result": summary}),
-            cfg("CALLBACK_MAX_ATTEMPTS", 5),
-        ),
-    )
+    if (
+        on_terminal is not None
+        and row is not None
+        and row["task_type"] == "stock_research"
+        and row.get("conversation_id")
+    ):
+        on_terminal(c, row)
     return row
 
 
-def retry(c, t, error):
+def retry(c, t, error, *, on_terminal=None):
     if t["cancel_requested_at"]:
-        return terminal(c, t, "cancelled")
+        return terminal(c, t, "cancelled", on_terminal=on_terminal)
     if t["retry_count"] >= t["max_retries"]:
-        return terminal(c, t, "failed", error)
+        return terminal(c, t, "failed", error, on_terminal=on_terminal)
     delay = min(cfg("RETRY_MAX_SECONDS", 300), cfg("RETRY_BASE_SECONDS", 5) * 2 ** t["retry_count"])
-    row = c.execute(
-        """UPDATE background_task SET status='pending',stage='retry',retry_count=retry_count+1,
-     next_retry_at=clock_timestamp()+%s,worker_id=NULL,error_code=%s,error_message=%s,updated_at=now()
-     WHERE id=%s RETURNING *""",
-        (timedelta(seconds=delay), error, error, t["id"]),
+    return c.execute(
+        """UPDATE background_task
+        SET status='pending',
+            stage='retry',
+            progress_text=%s,
+            retry_count=retry_count+1,
+            next_retry_at=clock_timestamp()+%s,
+            worker_id=NULL,
+            error_code=%s,
+            error_message=%s,
+            updated_at=now()
+        WHERE id=%s RETURNING *""",
+        (STAGE_TEXT["retry"], timedelta(seconds=delay), error, error, t["id"]),
     ).fetchone()
-    event(c, row, "retry")
-    return row
 
 
 class Tasks:
@@ -132,8 +138,16 @@ class Tasks:
         self._signals = {}
         self._signal_lock = threading.Lock()
         self.stop = threading.Event()
+        self._wake = threading.Event()
         self.validators = {"eod_brief": payload}
         self.handlers = {"eod_brief": self.brief}
+
+    def wake(self):
+        self._wake.set()
+
+    def _on_terminal(self):
+        research = getattr(self.service, "research", None)
+        return research.callback if research is not None else None
 
     def dispatch(self, owner, task_type, payload, key=None, channel="http", context=None):
         if (
@@ -195,10 +209,10 @@ class Tasks:
         created_at=None,
     ):
         trigger = {"scheduler": "scheduled", "event": "event"}.get(channel, "once")
-        t = c.execute(
+        return c.execute(
             """INSERT INTO background_task(owner_id,source_channel,trigger_type,conversation_id,turn_id,
-         task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries,created_at)
-         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now())) RETURNING *""",
+         task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries,progress_text,created_at)
+         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now())) RETURNING *""",
             (
                 owner,
                 channel,
@@ -209,13 +223,12 @@ class Tasks:
                 key,
                 fingerprint,
                 Jsonb(p),
-                json.dumps(p),
+                json.dumps(p, ensure_ascii=False, default=str),
                 cfg("DEFAULT_MAX_RETRIES", 3),
+                STAGE_TEXT["queued"],
                 created_at,
             ),
         ).fetchone()
-        event(c, t, "pending")
-        return t
 
     def read(self, owner, tid=None, action=None):
         with self.db.connect() as c:
@@ -233,18 +246,6 @@ class Tasks:
             )
             if action == "cancel":
                 return self._cancel(c, t)
-            if action == "redrive":
-                c.execute(
-                    """UPDATE task_callback_outbox SET attempts=0,next_attempt_at=now(),delivery_status='pending'
-                 WHERE task_id=%s AND delivery_status='dead'""",
-                    (t["id"],),
-                )
-            if action in ("callbacks", "redrive"):
-                return {
-                    "items": c.execute(
-                        "SELECT * FROM task_callback_outbox WHERE task_id=%s", (t["id"],)
-                    ).fetchall()
-                }
             if action != "artifact":
                 return t
             if not (t["result_ref_json"] or {}).get("artifact_id"):
@@ -277,13 +278,12 @@ class Tasks:
 
     def _cancel(self, c, t):
         if t["status"] == "pending":
-            return terminal(c, t, "cancelled")
+            return terminal(c, t, "cancelled", on_terminal=self._on_terminal())
         if t["status"] == "running" and not t["cancel_requested_at"]:
             t = c.execute(
                 "UPDATE background_task SET cancel_requested_at=clock_timestamp(),updated_at=now() WHERE id=%s RETURNING *",
                 (t["id"],),
             ).fetchone()
-            event(c, t, "cancel_requested")
             if signal := self._signal(t):
                 signal.set()
         return t
@@ -314,39 +314,58 @@ class Tasks:
                         c.execute("select * from background_task where id=%s", (t["id"],)).fetchone(),
                         "failed",
                         "budget_exhausted" if deadline else "invalid_plan",
+                        on_terminal=self._on_terminal(),
                     )
                     return None
-            t = c.execute(
-                """UPDATE background_task SET status='running',stage='started',progress=0,started_at=clock_timestamp(),
-             worker_id=%s,lease_epoch=lease_epoch+1,lease_expires_at=%s,
-             execution_deadline_at=%s,updated_at=now() WHERE id=%s RETURNING *""",
+            return c.execute(
+                """UPDATE background_task
+                SET status='running',
+                    stage='started',
+                    progress=0,
+                    progress_text=%s,
+                    started_at=clock_timestamp(),
+                    worker_id=%s,
+                    lease_epoch=lease_epoch+1,
+                    lease_expires_at=%s,
+                    execution_deadline_at=%s,
+                    updated_at=now()
+                WHERE id=%s RETURNING *""",
                 (
+                    STAGE_TEXT["started"],
                     self.worker,
                     deadline,
                     deadline,
                     t["id"],
                 ),
             ).fetchone()
-            event(c, t, "running")
-            return t
 
     def advance_with_publish(self, token, publish_fn):
         return self.advance(token, publish_fn=publish_fn)
 
     def advance(
-        self, token, stage=None, progress=0, *, result=None, error=None, retryable=True, publish_fn=None
+        self,
+        token,
+        stage=None,
+        progress=0,
+        *,
+        progress_text=None,
+        result=None,
+        error=None,
+        retryable=True,
+        publish_fn=None,
     ):
         with self.db.connect() as c:
             t = c.execute("SELECT * FROM background_task WHERE id=%s FOR UPDATE", (token["id"],)).fetchone()
             if (
-                t["status"] != "running"
+                t is None
+                or t["status"] != "running"
                 or t["worker_id"] != self.worker
                 or t["lease_epoch"] != token["lease_epoch"]
                 or min(t["lease_expires_at"], t["execution_deadline_at"]) <= now(c)
             ):
                 return False
             if t["cancel_requested_at"]:
-                terminal(c, t, "cancelled")
+                terminal(c, t, "cancelled", on_terminal=self._on_terminal())
                 return False
             if result and t["task_type"] == "stock_research":
                 raise ValueError("Research requires atomic publication")
@@ -359,17 +378,19 @@ class Tasks:
                     self.service.research.check(c, t, run, token)
             if error:
                 if retryable:
-                    retry(c, t, error)
+                    retry(c, t, error, on_terminal=self._on_terminal())
                 else:
-                    terminal(c, t, "failed", error)
+                    terminal(c, t, "failed", error, on_terminal=self._on_terminal())
             elif result:
-                terminal(c, t, "succeeded", None, *result)
+                terminal(c, t, "succeeded", None, *result, on_terminal=self._on_terminal())
             elif stage:
-                row = c.execute(
-                    "UPDATE background_task SET stage=%s,progress=%s,updated_at=now() WHERE id=%s RETURNING *",
-                    (stage, progress, t["id"]),
-                ).fetchone()
-                event(c, row, "progress")
+                text = progress_text if progress_text is not None else STAGE_TEXT.get(stage, stage)
+                c.execute(
+                    """UPDATE background_task
+                    SET stage=%s, progress=%s, progress_text=%s, updated_at=now()
+                    WHERE id=%s""",
+                    (stage, progress, text, t["id"]),
+                )
             return True
 
     def recover(self):
@@ -391,7 +412,7 @@ class Tasks:
                 if t:
                     if signal := self._signal(t):
                         signal.set()
-                    retry(c, t, "TIMEOUT")
+                    retry(c, t, "TIMEOUT", on_terminal=self._on_terminal())
 
     def brief(self, t):
         if not self.advance(t, "collect", 10):
@@ -448,73 +469,15 @@ class Tasks:
         self.slots.release()
         return False
 
-    def consume(self, c, row):
-        if c.execute(
-            """INSERT INTO task_callback_receipt(consumer_name,task_id) VALUES(%s,%s)
-         ON CONFLICT DO NOTHING RETURNING id""",
-            (row["consumer_name"], row["task_id"]),
-        ).fetchone():
-            t = c.execute("SELECT * FROM background_task WHERE id=%s", (row["task_id"],)).fetchone()
-            if (
-                t["task_type"] == "stock_research"
-                and t["conversation_id"]
-                and row["consumer_name"] == "local_history"
-            ):
-                self.service.research.callback(c, t)
-            event(c, t, "callback_processed")
-
-    def deliver(self):
-        with self.db.connect() as c:
-            row = c.execute("""SELECT * FROM task_callback_outbox WHERE
-             (delivery_status='pending' AND next_attempt_at<=now()) OR (delivery_status='delivering' AND lease_expires_at<=now())
-             ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
-            if not row:
-                return False
-            if row["attempts"] >= row["max_attempts"]:
-                c.execute(
-                    "UPDATE task_callback_outbox SET delivery_status='dead',last_error='expired' WHERE id=%s",
-                    (row["id"],),
-                )
-                return True
-            row = c.execute(
-                """UPDATE task_callback_outbox SET worker_id=%s,lease_epoch=lease_epoch+1,attempts=attempts+1,
-             delivery_status='delivering',lease_expires_at=clock_timestamp()+%s WHERE id=%s RETURNING *""",
-                (self.worker, timedelta(seconds=cfg("CALLBACK_LEASE_SECONDS", 30)), row["id"]),
-            ).fetchone()
-        error = None
-        try:
-            with self.db.connect() as c:
-                self.consume(c, row)
-        except Exception as exc:
-            log.exception("Callback delivery failed")
-            error = type(exc).__name__
-        status = ("dead" if row["attempts"] >= row["max_attempts"] else "pending") if error else "delivered"
-        with self.db.connect() as c:
-            c.execute(
-                """UPDATE task_callback_outbox SET delivery_status=%s,last_error=%s,next_attempt_at=now()+%s,
-             delivered_at=CASE WHEN %s='delivered' THEN now() END WHERE id=%s AND worker_id=%s AND lease_epoch=%s
-             AND delivery_status='delivering' AND lease_expires_at>clock_timestamp()""",
-                (
-                    status,
-                    error,
-                    timedelta(seconds=cfg("CALLBACK_RETRY_BASE_SECONDS", 5) * 2 ** (row["attempts"] - 1)),
-                    status,
-                    row["id"],
-                    self.worker,
-                    row["lease_epoch"],
-                ),
-            )
-        return True
-
     def loop(self):
         while not self.stop.is_set():
+            self._wake.clear()
             try:
                 self.recover()
                 self.service.proactive.tick()
                 while not self.stop.is_set() and self.launch():
                     pass
-                while not self.stop.is_set() and self.deliver():
-                    pass
             except Exception:
                 log.exception("Background poll failed")
-            self.stop.wait(cfg("POLL_INTERVAL_SECONDS", 2))
+            if not self.stop.is_set():
+                self._wake.wait(cfg("POLL_INTERVAL_SECONDS", 2))

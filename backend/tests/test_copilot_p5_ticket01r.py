@@ -100,6 +100,10 @@ def test_epoch_gate_and_history(stack, monkeypatch, hours, minimum, maximum, act
     assert first["agent_start"]["epoch_seq"] == 0
     if active:
         store.begin_turn("epoch", "unclosed", "pending", None, None)
+        now += timedelta(hours=hours)
+        turn = store.begin_turn("epoch", "next-unclosed-check", "next", None, None)
+        assert turn.epoch_rotated is False
+        return
     now += timedelta(hours=hours)
     second = send(client, "next", conversation_id="epoch")
     assert second["agent_start"]["epoch_rotated"] is rotates
@@ -255,7 +259,7 @@ def test_runtime_migration_from_004(stack):
             if migration.name.startswith(("001_", "002_", "003_", "004_")):
                 conn.execute(migration.read_text(encoding="utf-8"))
                 conn.execute("INSERT INTO copilot_schema_migration (version) VALUES (%s)", (migration.name,))
-    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql"]
+    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"]
     assert service.database.migrate() == []
     service.chat_store.append("migration", "test", "assistant_final", "closing",
                               payload={"symbol": "515880.SH", "headline": "snapshot"})
