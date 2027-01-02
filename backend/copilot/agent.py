@@ -164,7 +164,7 @@ class _DeepSeekChatClient:
         kwargs: dict[str, Any] = {
             "api_key": self.api_key,
             "base_url": self.base_url,
-            "timeout": httpx.Timeout(45.0, connect=10.0, pool=10.0),
+            "timeout": openai.Timeout(45.0, connect=10.0, pool=10.0),
             # Disable SDK internal retries so LangGraph RetryPolicy owns backoff/jitter deterministically.
             "max_retries": 0,
         }
@@ -230,7 +230,7 @@ class _DeepSeekChatClient:
             return
         async with openai.AsyncOpenAI(
             api_key=self.api_key, base_url=self.base_url, max_retries=0,
-            timeout=httpx.Timeout(remaining(max(45.0, timeout_for("external"))), connect=10.0, pool=10.0),
+            timeout=openai.Timeout(remaining(max(45.0, timeout_for("external"))), connect=10.0, pool=10.0),
         ) as client, await client.chat.completions.create(**kwargs) as stream:
             async for chunk in stream:
                 yield chunk
