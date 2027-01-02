@@ -1,7 +1,7 @@
 # 数据库与迁移规范（DATABASE）
 
 > 本文档为数据模型与缓存的静态真相源，默认只读。读取前先看前 30 行目录再按行号切片；修改后必须运行 `node scripts/sync-doc-toc.mjs`。
-> 2027-01-02 已随 Phase 5.5 Wave 4（迁移 `012`）完成终局收口：累计清理 **22 张**退役旧表，全库从 35 张峰值收敛至 **14 张核心表**，彻底 0 Redis。
+> 2027-01-02 已随 Phase 5.5 Wave 4（迁移 `012`）与 Phase 6A（迁移 `013`）完成校准：业务 schema 保持 **14 张核心表**（0 新表、0 Redis）；LangGraph Checkpointer 的 4 张内部表通过官方 `PostgresSaver` 隔离在同库独立 `*_ckpt` schema（默认 `langgraph_ckpt`）。
 
 ## 快速定位目录
 
@@ -37,14 +37,14 @@
 | `announcement_chunk`（`012` 瘦身） | 轻量正文缓存 | 按页存储公告原文供翻页检索（已删除 `announcement_parent`，默认停向量化） | `UUIDv7`, `GIN(fts_tsv)` |
 | `kv_cache`（`012` 新增） | 轻量缓存 | 极简通用带 TTL 键值表，存放 Dreaming 水位/草稿与需跨重启保留的轻缓存 | `PRIMARY KEY(key)` |
 | `chat_entry` | 永久留档 | 单一主对话 Append-Only 事件日志（消息、工具结果、卡片、用量与 `Handoff v2`） | `UNIQUE(conversation_id, seq)`, `GIN(fts_tsv)` |
-| `memory_document`（`012` 瘦身） | 永久留档 | 1 张 2+1 备忘录记忆表（`profile`/`core`/`episode`，支持 `prev_content` 单步撤销、`seq_ranges` 与可选 `vector(1024)` 混合回忆） | `UUIDv7`, `GIN(fts_tsv)`, `HNSW(embedding)` |
+| `memory_document`（`012`/`013`） | 永久留档 | 1 张 2+1 备忘录记忆表（`profile`/`core`/`episode`，含 `valid_at`/`invalid_at` 双时间戳软失效、`prev_content` 单步撤销、`seq_ranges` 与可选 `vector(1024)` 混合回忆） | `UUIDv7`, `GIN(fts_tsv)`, `HNSW(embedding)`, `UNIQUE(owner_id) WHERE kind='profile' AND invalid_at IS NULL` |
 | `background_task`（`012` 合并） | 核心运行态 | 极简异步任务表（`stock_research` / `eod_brief`，吸收原计划/运行/步骤核心字段） | `UUIDv7` |
 | `research_report`（`012` 合并） | 永久留档 | 方案 B 高熵减结构化研报 + `markdown_report` + 最终引用证据快照（单表留档） | `UUIDv7` |
 | `proactive_notification`（`012` 瘦身） | 永久留档 | 极简站内轻提醒（标题、LLM 2 句快评、原链接、已读/忽略、关联报告 ID） | `UUIDv7` |
 
 ## Wave 1–4 已清理与合并的旧表清单
 
-> 当前迁移已演进至 `012_wave4_schema_slimming.sql`（Wave 2 `011` 删 2 张 + Wave 4 `012` 删 22 张，从 35 张历史峰值压至 **14 张核心表**）：
+> 当前迁移已演进至 `013_phase6a_memory_bitemporal.sql`（`011` 删 2 张 + `012` 删 22 张 + `013` 0 新表仅增 2 列，业务 schema 精准保持 **14 张核心表**；Checkpointer 内部 4 表独立存放于 `*_ckpt` schema）：
 
 | 已清理旧表 | 原因 | 状态 / 波次 |
 | --- | --- | --- |
