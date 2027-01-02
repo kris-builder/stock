@@ -113,7 +113,7 @@ def test_reuse_and_refresh_start(service, monkeypatch):
     assert result["task_id"] == old["id"] and result["reused"] is True
     sql, args = c.execute.call_args_list[2].args
     low = " ".join(sql.lower().split())
-    assert args == (owner, symbol) and "cancel_requested_at is null" in low
+    assert args == (owner, symbol, "deep") and "cancel_requested_at is null" in low
     assert "('pending','running')" in low and "succeeded" not in low
     assert c.execute.call_args.args[1] == ("main", old["id"])
     c.reset_mock()

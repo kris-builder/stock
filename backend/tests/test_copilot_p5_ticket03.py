@@ -102,7 +102,7 @@ def test_explicit_preference_and_mixed_batch_order(stack, monkeypatch):
 def test_agent_receipt_direct_confirm_and_version_conflict(stack):
     _, service, _, _ = stack
     service.ready()
-    close_turn(service, "tool", "t1", "Prefer tables. My salary and position risk matter.")
+    service.chat_store.begin_turn("tool", "t1", "Prefer tables. My salary and position risk matter.", None, None)
     context = ToolExecutionContext("tool", "t1", 0, tool_call_id="create-call")
     data = {"kind": "core", "category": "format_preference", "content": "Prefer tables for position risk"}
     first = service.memory_store.write("create", data, context=context)

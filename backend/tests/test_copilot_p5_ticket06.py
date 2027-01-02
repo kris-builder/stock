@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import test_copilot_p4_wave1 as wave
-from test_copilot_p5_ticket05a import P, plan, start
+from test_copilot_p5_ticket05a import P, start
 
 from backend.copilot.market import SHANGHAI
 from backend.copilot.notifications import deliver_or_defer, quiet_until
@@ -44,7 +44,7 @@ def test_quiet():
 
 def test_report_watch_bridge_and_delivery(stack):
     c, s, *_ = stack
-    tid = start(c, plan(c))
+    tid = start(c)
     s.research.execute(s.tasks.claim())
     rid = c.get(P + "/tasks/" + tid).json()["report_id"]
     assert rid
@@ -66,7 +66,7 @@ def test_report_watch_bridge_and_delivery(stack):
         values('300750.SZ','现金流公告','巨潮资讯','https://example.org/A',%s,'timestamp','A')""",
             (daytime - timedelta(minutes=5),),
         )
-    s.proactive.poll(instant=daytime, sync=False)
+    s.proactive.poll(instant=daytime, sync=False, baseline_on_first_scan=False)
     # Light alerts do NOT automatically dispatch heavy stock_research tasks.
     assert not s.tasks.claim()
 
@@ -156,7 +156,7 @@ def test_close_anomaly_and_deferred_disable(stack):
             from generate_series(0, 5) i
             on conflict(symbol,trade_date,adjust) do update set volume=100, pct_chg=3.5"""
         )
-    outcome = s.proactive.check_symbol("300750.SZ", instant=night, sync=False)
+    outcome = s.proactive.check_symbol("300750.SZ", instant=night, sync=False, baseline_on_first_scan=False)
     assert len(outcome["created"]) == 1 and outcome["created"][0]["status"] == "deferred"
 
     # Disabling alerts while deferred suppresses it on release.

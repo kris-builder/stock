@@ -187,9 +187,9 @@ def test_services_share_runtime_across_close():
     second = CopilotService(url, cache=cache, locks=locks)
     try:
         assert second.market.cache.hget("quote", "raw") == "snapshot"
-        second.runs.release("main", "worker", "stale")
-        assert second.runs.locks.exists("lock:chat:main")
-        second.runs.release("main", "worker", "current")
+        assert not second.locks.release_token("lock:chat:main", "worker:stale")
+        assert second.locks.exists("lock:chat:main")
+        assert second.locks.release_token("lock:chat:main", "worker:current")
         assert not locks.exists("lock:chat:main")
     finally:
         second.close()
