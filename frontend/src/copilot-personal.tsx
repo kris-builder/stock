@@ -198,6 +198,24 @@ function WatchSettingRow({
   const [volThreshold, setVolThreshold] = useState(item.volume_ratio_threshold ?? 1.8);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    setFocus(item.watch_focus ?? '');
+    setEnabled(Boolean(item.alert_enabled));
+    setQuietStart(item.quiet_start ?? '22:00');
+    setQuietEnd(item.quiet_end ?? '08:00');
+    setDailyLimit(item.daily_limit ?? 3);
+    setPctThreshold(item.anomaly_pct_threshold ?? 3);
+    setVolThreshold(item.volume_ratio_threshold ?? 1.8);
+  }, [
+    item.watch_focus,
+    item.alert_enabled,
+    item.quiet_start,
+    item.quiet_end,
+    item.daily_limit,
+    item.anomaly_pct_threshold,
+    item.volume_ratio_threshold,
+  ]);
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);

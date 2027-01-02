@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createCopilotApi, type CopilotApi } from './copilot-api';
 import { ResearchPage } from './copilot-research';
 import { personalTabs, researchUrl, type Hub, type Target } from './copilot-research-common';
@@ -8,6 +8,26 @@ import { useTaskMonitor } from './copilot-research-monitor';
 const StockResearch = lazy(() => import('./copilot-stock-research'));
 const WatchlistPage = lazy(() => import('./copilot-watchlist'));
 const Personal = lazy(() => import('./copilot-personal'));
+
+class LazyBoundary extends Component<{ label: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="cp-paper" role="alert">
+          <p>{this.props.label}加载失败，请重试。</p>
+          <button className="cp-button" onClick={() => this.setState({ failed: false })}>
+            重试加载
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const defaultApi = createCopilotApi();
 const pages = [
@@ -42,19 +62,27 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
   }, [current]);
   const [watchlistVisited, setWatchlistVisited] = useState(page === 'watchlist');
   const [count, setCount] = useState(0);
+  const unreadSeq = useRef(0);
+  const setUnreadCount = useCallback((next: number) => {
+    unreadSeq.current += 1;
+    setCount(next);
+  }, []);
   const [briefRevision, setBriefRevision] = useState(0);
   const [chatTasks, setChatTasks] = useState<string[]>([]);
   const [pendingPrompt, setPendingPrompt] = useState<{ id: number; text: string } | null>(null);
   const promptSeq = useRef(0);
   const monitor = useTaskMonitor(api, target.task || '');
 
-  // Event-driven unread badge sync: refresh only on route change or research task completion.
+  // Event-driven unread badge sync: refresh on route change or research task completion;
+  // when on notifications tab, Personal owns the fetch to avoid competing responses.
   useEffect(() => {
+    if (page === 'notifications') return;
     let active = true;
+    const seq = ++unreadSeq.current;
     api
       .personal<{ unread_count: number }>('notifications')
       .then((r) => {
-        if (active) setCount(r.unread_count || 0);
+        if (active && seq === unreadSeq.current) setCount(r.unread_count || 0);
       })
       .catch(() => {});
     return () => {
@@ -150,17 +178,19 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
         </div>
         <h1>{pages.find((p) => p.id === page)?.title ?? personalTabs[page as Hub]}</h1>
         {Object.hasOwn(personalTabs, page) && (
-          <Suspense fallback={<p className="cp-meta" role="status">正在加载个人中心…</p>}>
-            <Personal
-              key={page}
-              api={api}
-              tab={page as Hub}
-              navigate={navigate}
-              open={open}
-              watch={monitor.watch}
-              count={setCount}
-            />
-          </Suspense>
+          <LazyBoundary label="个人中心">
+            <Suspense fallback={<p className="cp-meta" role="status">正在加载个人中心…</p>}>
+              <Personal
+                key={page}
+                api={api}
+                tab={page as Hub}
+                navigate={navigate}
+                open={open}
+                watch={monitor.watch}
+                count={setUnreadCount}
+              />
+            </Suspense>
+          </LazyBoundary>
         )}
         <div hidden={page !== 'research'}>
           <ResearchPage
@@ -177,33 +207,37 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
           />
         </div>
         {page === 'stock-research' && (
-          <Suspense fallback={<p className="cp-meta" role="status">正在加载深度研究…</p>}>
-            <StockResearch
-              key={
-                target.task
-                  ? 'task:' + target.task
-                  : target.report
-                    ? 'report:' + target.report
-                    : seed?.symbol || 'new'
-              }
-              api={api}
-              target={target}
-              open={open}
-              seed={seed}
-              monitor={monitor}
-              onChatWithReport={chatWithReport}
-            />
-          </Suspense>
+          <LazyBoundary label="个股深度研究">
+            <Suspense fallback={<p className="cp-meta" role="status">正在加载深度研究…</p>}>
+              <StockResearch
+                key={
+                  target.task
+                    ? 'task:' + target.task
+                    : target.report
+                      ? 'report:' + target.report
+                      : seed?.symbol || 'new'
+                }
+                api={api}
+                target={target}
+                open={open}
+                seed={seed}
+                monitor={monitor}
+                onChatWithReport={chatWithReport}
+              />
+            </Suspense>
+          </LazyBoundary>
         )}
         {watchlistVisited && (
           <div hidden={page !== 'watchlist'}>
-            <Suspense fallback={<p className="cp-meta" role="status">正在加载自选与持仓…</p>}>
-              <WatchlistPage
-                api={api}
-                openStock={(item) => open({}, item)}
-                onChanged={() => setBriefRevision((n) => n + 1)}
-              />
-            </Suspense>
+            <LazyBoundary label="自选与持仓">
+              <Suspense fallback={<p className="cp-meta" role="status">正在加载自选与持仓…</p>}>
+                <WatchlistPage
+                  api={api}
+                  openStock={(item) => open({}, item)}
+                  onChanged={() => setBriefRevision((n) => n + 1)}
+                />
+              </Suspense>
+            </LazyBoundary>
           </div>
         )}
       </main>
