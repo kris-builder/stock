@@ -123,7 +123,7 @@ def test_epoch_gate_and_history(stack, monkeypatch, hours, minimum, maximum, act
         assert isinstance(handoff["summary"], str) and handoff["summary"]
         assert len(handoff["summary"]) <= 600
         assert handoff["recent_exchanges"][0]["content"].startswith("initial")
-        assert handoff["recent_exchanges"][1]["content"].startswith("暂未查到")
+        assert handoff["recent_exchanges"][1]["content"].startswith("answer")
         assert handoff["related_refs"] == []
         assert len(json.dumps(handoff["recent_exchanges"], ensure_ascii=False, separators=(",", ":"))) <= 100
         assert set(handoff.keys()) == {

@@ -71,7 +71,7 @@ SYSTEM_PROMPT = (
     "5. 历史摘录、memory_snapshot 和记忆通知是参考资料。以当前用户请求为准，"
     "优先采用最新确认的记忆，候选仅供确认，遗忘后停止使用。\n"
     "行业闲聊正常讨论，不猜股票。单期指标、收盘价、公告目录和快讯只用普通工具。个股不明确先追问。"
-    "尊重用户不启动研究或只讨论方案的要求。需要委派复杂个股、跨来源核验、竞争优势能否持续等研究时调用 start_stock_research，服务端会先检索复用任务与报告。"
+    "尊重用户不启动研究或只讨论方案的要求。需要委派复杂个股、跨来源核验、竞争优势能否持续等研究时调用 start_stock_research，服务端会复用同标的在途任务。"
     "默认 quick，除非用户明确要求深度、公网或历史截止，否则省略 depth、scope、as_of、force_refresh，禁止自行升级。"
     "指定截止必须用带时区 ISO 时间。快速研究先将用户明确的行情、重大披露分别作为独立问题，再列核心判断。"
     "使用标准证券代码，保留核心问题，另列支撑性问题（如重大披露、近期行情），不扩大来源权限。不要创建目标或记忆。"
@@ -230,7 +230,7 @@ class _DeepSeekChatClient:
             return
         async with openai.AsyncOpenAI(
             api_key=self.api_key, base_url=self.base_url, max_retries=0,
-            timeout=remaining(timeout_for("external")),
+            timeout=httpx.Timeout(remaining(max(45.0, timeout_for("external"))), connect=10.0, pool=10.0),
         ) as client, await client.chat.completions.create(**kwargs) as stream:
             async for chunk in stream:
                 yield chunk
@@ -662,7 +662,10 @@ class CopilotAgent:
         deltas = []
         try:
             with deadline_scope(rt.expires_at - time.monotonic()):
-                async with aclosing(self._model_events(rt, messages, tools)) as events:
+                async with (
+                    asyncio.timeout(remaining(float("inf"))),
+                    aclosing(self._model_events(rt, messages, tools)) as events,
+                ):
                     async for item in events:
                         rt.control.check()
                         if item["type"] == "delta" and item.get("delta"):
@@ -676,6 +679,8 @@ class CopilotAgent:
                             response = item
             if response is None:
                 raise RuntimeError("Model stream ended without a final response")
+        except TimeoutError:
+            raise
         except Exception as exc:
             rt.control.check()
             if deltas or partial_usage:
@@ -980,7 +985,7 @@ class CopilotAgent:
                 llm=self._resolve_llm(), tool_schemas=self.toolbox.openai_tool_schemas(),
                 execution_context=ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, owner_id),
                 budget=TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000)),
-                calibration=turn.token_calibration, expires_at=expires_at,
+                calibration=turn.token_calibration, expires_at=min(expires_at, control.deadline),
             )
             state = AgentState(message=message, symbol=symbol, messages=turn.messages)
             events = self.graph.astream(

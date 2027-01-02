@@ -5,8 +5,8 @@ import pytest
 import test_copilot_p5_ticket05a as a
 
 from backend.copilot.mcp_server import ToolExecutionContext
-from backend.copilot.research_sources import TOOLS
 from backend.copilot.models import MarketError
+from backend.copilot.research_sources import TOOLS
 
 stack = a.stack
 ARGS = {"symbol": "300750.SZ", "objective": "海外竞争优势", "questions": ["行情"]}
@@ -26,7 +26,15 @@ def context(s, message="宁德时代海外竞争优势能持续吗？"):
     return ToolExecutionContext(conv, turn.turn_id, 0, "default", "call")
 
 
-def test_default(stack):
+def test_default(stack, monkeypatch):
+    monkeypatch.delenv("COPILOT_RESEARCH_AUTO_ENABLED", raising=False)
+    _, s, *_ = stack
+    result = s.toolbox.execute(START, ARGS, context=context(s)).data
+    assert result["status"] == "pending" and result["task_id"]
+
+
+def test_explicit_confirmation(stack, monkeypatch):
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     _, s, *_ = stack
     ctx = context(s)
     result = s.toolbox.execute(START, ARGS, context=ctx).data
@@ -104,7 +112,7 @@ def test_permissions_and_route(stack, monkeypatch):
         result = s.toolbox.execute(
             START, {**ARGS, **change}, context=replace(ctx, tool_call_id=str(i))
         ).data
-        assert result["status"] == "needs_confirmation"
+        assert result["status"] == "pending"
     # Once the model has selected a valid call, wording no longer overrides it.
     ids = {
         s.toolbox.execute(START, ARGS, context=context(s, message)).data["task_id"]
@@ -164,6 +172,7 @@ def test_draft_origin_callback_and_dreaming(stack, monkeypatch):
     from backend.copilot.chat_store import ChatEntry
 
     c, s, *_ = stack
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     ctx = context(s)
     p = s.toolbox.execute(START, ARGS, context=ctx).data
     url = a.P + "/plans/" + p["plan_id"]
@@ -212,25 +221,18 @@ def test_daily_transfer_and_rollover(stack, monkeypatch):
     from backend.copilot import research_budget as budget
 
     c, s, *_ = stack
-    s.research.default_policy = budget.ResearchAutonomyPolicy(
-        tasks=1, steps=4, searches=16, cost_usd=1
-    )
+    s.research.default_policy = budget.ResearchAutonomyPolicy(daily_max_tasks=1)
     tid = a.start(c, a.plan(c))
     t = s.tasks.claim()
-    rid = s.research.reserve(t, steps=1, searches=1, cost_usd=1)
-    assert s.research.settle(rid, "unknown_held")
-    s.research.reserve(t, steps=1, searches=1)
     s.tasks.advance(t, error="failed", retryable=False)
     path = a.P + "/tasks/" + tid
     assert c.post(path + "/retry").status_code == 409
-    assert c.get(path).json()["used"]["cost_usd"] in ("1.000000", 1)
+    assert c.get(path).json()["used"] == {"steps": 0}
     with s.database.connect() as db:
         tomorrow = budget.now(db) + timedelta(days=1)
     monkeypatch.setattr(budget, "now", lambda _: tomorrow)
     with s.database.connect() as db:
-        s.research.check_daily(
-            db, "default", {"steps": 4, "searches": 16, "cost_usd": 1}
-        )
+        s.research.check_daily(db, "default")
 
 
 def test_budget_error_returns_to_model(stack, monkeypatch):
@@ -261,7 +263,7 @@ def test_budget_error_returns_to_model(stack, monkeypatch):
         assert not db.execute("select * from research_budget_ledger").fetchall()
 
 
-def test_different_and_fresh(stack, monkeypatch):
+def test_inflight_across_specifications(stack, monkeypatch):
     c, s, *_ = stack
     from datetime import datetime, timedelta
 
@@ -276,14 +278,14 @@ def test_different_and_fresh(stack, monkeypatch):
             {"as_of": "2025-12-02T15:00:00+08:00"},
         ]
     ):
-        assert a.start(c, a.plan(c, **{**same, **override}), str(i)) != tid
-    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 5
-    s.research.execute(s.tasks.claim())
+        assert a.start(c, a.plan(c, **{**same, **override}), str(i)) == tid
+    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 1
     monkeypatch.setenv("COPILOT_RESEARCH_DAILY_MAX_TASKS", "0")
     assert a.start(c, a.plan(c, **same), "reuse") == tid
 
 
-def test_restore_confirmed_plan_and_missing_target(stack):
+def test_restore_confirmed_plan_and_missing_target(stack, monkeypatch):
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     from test_copilot_p5_ticket01r import send
 
     c, s, *_ = stack
@@ -422,77 +424,46 @@ def test_bounded_report_pages(stack, monkeypatch):
     assert ex.value.status == 404
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "insert into announcement_directory(symbol,title,source_name,detail_url,published_at,published_precision) values (%s,'披露','test','url',clock_timestamp(),'timestamp')",
-        "insert into announcement_parent(symbol,title,source_url,published_at,source_name,parent_index,content_markdown) values (%s,'新公告','url',clock_timestamp(),'test',1,'正文')",
-        "insert into financial_metric_snapshot(source_name,symbol,report_period,source_title,source_url) values ('test',%s,current_date,'年报','url')",
-        "insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close) values (%s,(now() at time zone 'Asia/Shanghai')::date+1,'raw',1,1,1,1)",
-    ],
-    ids=["directory", "parent", "snapshot", "bar"],
-)
-def test_stale_report(stack, sql):
+def test_completed_report_does_not_block_new_research(stack):
     c, s, *_ = stack
     first = a.start(c, a.plan(c))
     s.research.execute(s.tasks.claim())
     assert s.research.read("default", "tasks", first)["report_id"]
-    assert a.start(c, a.plan(c), "reuse") == first
-    with s.database.connect() as db:
-        db.execute(sql, ("300750.SZ",))
-    assert a.start(c, a.plan(c), "changed") != first
+    assert a.start(c, a.plan(c), "again") != first
 
 
-def test_parallel_daily_reserve(stack, monkeypatch):
+def test_parallel_daily_admission(stack, monkeypatch):
     from threading import Barrier
 
-    from backend.copilot import research_budget as budget
-
     c, s, *_ = stack
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
-    for i in range(2):
-        a.start(c, a.plan(c, objective=str(i)), str(i))
-    tasks = [s.tasks.claim(), s.tasks.claim()]
+    monkeypatch.setenv("COPILOT_RESEARCH_DAILY_MAX_TASKS", "1")
+    urls = [a.plan(c, force_refresh=True) for _ in range(2)]
     barrier = Barrier(2, timeout=5)
-    original = budget.research_owner_lock
-    locks = []
 
-    def synchronized(db, owner):
+    def submit(url):
         barrier.wait()
-        original(db, owner)
-        assert db.execute(
-            "select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory' and granted"
-        ).fetchone()
-        locks.append(owner)
+        return c.post(url + "/start", json={"expected_version": 1})
 
-    # The daily cap alone can reject execution even with unused per-task allowance.
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=7, cost_usd=2)
-    with pytest.raises(budget.Exhausted):
-        s.research.reserve(tasks[0], steps=1)
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
-    monkeypatch.setattr(budget, "research_owner_lock", synchronized)
     with ThreadPoolExecutor(2) as pool:
-        ids = list(
-            pool.map(lambda t: s.research.reserve(t, steps=4, cost_usd=1), tasks)
-        )
-    assert locks == ["default", "default"] and len(set(ids)) == 2
-    monkeypatch.setattr(budget, "research_owner_lock", original)
-    with pytest.raises(budget.Exhausted):
-        s.research.reserve(tasks[0], steps=1)
-    with s.database.connect() as db:
-        assert db.execute(
-            "select sum(steps) steps,sum(cost_usd) cost from research_budget_ledger where status='reserved'"
-        ).fetchone() == {"steps": 8, "cost": 2}
+        results = sorted(pool.map(submit, urls), key=lambda res: res.status_code)
+    assert results[0].status_code == 202
+    assert results[1].status_code == 409
+    assert results[1].json()["error"]["code"] == "DAILY_BUDGET_EXHAUSTED"
+    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 1
 
 
 def test_retry_inherits_chain(stack):
     from backend.copilot.research_budget import ResearchAutonomyPolicy
 
     c, s, *_ = stack
-    s.research.default_policy = ResearchAutonomyPolicy(tasks=2, steps=4, cost_usd=1)
+    s.research.default_policy = ResearchAutonomyPolicy(daily_max_tasks=2)
     first = a.start(c, a.plan(c))
     task = s.tasks.claim()
-    s.research.settle(s.research.reserve(task, steps=1), "settled")
+    from backend.copilot.research_graph import save
+
+    with s.database.connect() as db:
+        run = s.research.run(db, task["id"])
+    save(s.research, task, run, "first", "gather", "行情", TOOLS[0], 0, [], {"error": "fetch_failed"})
     s.tasks.advance(task, error="failed", retryable=False)
     before = s.research.read("default", "tasks", first)
     retry = c.post(
@@ -505,7 +476,7 @@ def test_retry_inherits_chain(stack):
         run = s.research.run(db, new["id"])
         assert run["budget_id"] == old["budget_id"]
         assert run["total_deadline_at"] == before["total_deadline_at"] is not None
-    assert s.research.read("default", "tasks", retry)["remaining"]["steps"] == 3
+    assert s.research.read("default", "tasks", retry)["remaining"]["steps"] == 2
     s.research.execute(new)
     assert s.research.read("default", "tasks", retry)["status"] == "succeeded"
 
@@ -526,7 +497,7 @@ def test_cell_publication(stack, monkeypatch):
         "unit": "千元",
     }
     for i in range(2):
-        tid = a.start(c, a.plan(c, objective=str(i)), str(i))
+        tid = a.start(c, a.plan(c, objective=str(i), force_refresh=True), str(i))
         ref = {
             "evidence_id": "e",
             "published_at": "2025-03-15T10:00:00+08:00",

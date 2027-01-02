@@ -6,7 +6,7 @@ import os
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from datetime import time as day_time
 from decimal import Decimal
@@ -26,7 +26,7 @@ from .deadline import deadline_monotonic, remaining, timeout_for
 from .evidence import session_window
 from .goals import digest
 from .llm_provider import LLMProvider, OpenAICompatibleProvider
-from .research_budget import Exhausted, Lost
+from .research_budget import Exhausted, Lost, balance
 from .research_sources import (
     ANN,
     FINANCE,
@@ -61,6 +61,8 @@ class _Context:
     llm: LLMProvider | None
     max_rounds: int
     deadline: float
+    completed: set[str] = field(default_factory=set)
+    steps_left: int | None = None
 
     async def call(self, fn, *args, **kwargs):
         # Bind the run budget in each node before to_thread copies its context.
@@ -124,27 +126,18 @@ def save(engine, t, r, key, phase, q, source, version, items, detail):
         engine.lock_run(c, t)
 
 
+def _step_key(q, source, version):
+    return digest(["retrieve", "gather", digest(q), source, version])
+
+
 def _retrieve(ctx, r, q, source, version):
     engine, t = ctx.engine, ctx.task
-    key = digest(["retrieve", "gather", digest(q), source, version])
+    key = _step_key(q, source, version)
     with engine.db.connect() as c:
         engine.lock_run(c, t)
-        if c.execute(
-            "select 1 from research_run_step where run_id=%s and step_key=%s and status='succeeded'",
-            (r["id"], key),
-        ).fetchone():
-            return False
-        c.execute(
-            "delete from research_run_step where run_id=%s and step_key=%s and status='failed'",
-            (r["id"], key),
-        )
     try:
         remaining(timeout_for("turn"))
-        local = source in (ANN, FINANCE) or (source == NEWS and not engine.service.market_news.source)
-        if local:
-            rid = engine.reserve(t, steps=1, searches=int(source == ANN))
-            engine.settle(rid, "settled")
-        items = collect(engine, t, r, source, q, "gather", steps=int(not local))
+        items = collect(engine, t, r, source, q, "gather", steps=0)
         detail = {"count": len(items)}
     except (Exhausted, TimeoutError):
         return True
@@ -157,7 +150,9 @@ def _retrieve(ctx, r, q, source, version):
             if str(exc) in ("public_web_search_unconfigured", "dynamic_shell", "snippet_only", "fetch_failed")
             else type(exc).__name__
         }
-    save(engine, t, r, key, "gather", q, source, version, items, detail)
+    # The trigger already contains the evidence. Replaying it needs no source step.
+    phase = "event" if q == r["spec"].get("_watch", {}).get("question") else "gather"
+    save(engine, t, r, key, phase, q, source, version, items, detail)
     return False
 
 
@@ -499,13 +494,14 @@ def _snapshot(ctx, stage, progress):
         if run["owner_id"] != task["owner_id"]:
             raise PermissionError("wrong owner")
         rows = evidence(c, run)
-        errors = [
-            x["detail"].get("error", x["source_scope"])
-            for x in c.execute(
-                "select source_scope,detail from research_run_step where run_id=%s and status='failed'",
-                (run["id"],),
-            )
-        ]
+        steps = c.execute(
+            "select step_key,status,source_scope,detail from research_run_step where run_id=%s",
+            (run["id"],),
+        ).fetchall()
+        errors = [x["detail"].get("error", x["source_scope"]) for x in steps if x["status"] == "failed"]
+        if stage == "gather" and "budget" in run["spec"]:
+            ctx.completed = {x["step_key"] for x in steps}
+            ctx.steps_left = balance(c, run)["remaining"]["steps"]
     return run, rows, errors
 
 
@@ -542,13 +538,21 @@ async def gather(state: ResearchState, config: RunnableConfig):
             pending.extend((q, source, 0) for source in sources if source in spec["scope"])
     exhausted = state.get("exhausted", False)
     if not exhausted:
+        # Select before fan-out so concurrent sources cannot overspend one remaining step.
+        if ctx.steps_left is not None:
+            pending = [item for item in pending if _step_key(*item) not in ctx.completed]
+            trigger = spec.get("_watch", {}).get("question")
+            inputs = [item for item in pending if item[0] == trigger]
+            sources = [item for item in pending if item[0] != trigger]
+            exhausted = len(sources) > ctx.steps_left
+            pending = inputs + sources[:ctx.steps_left]
         results = await asyncio.gather(
             *(ctx.call(_retrieve, ctx, run, *item) for item in pending), return_exceptions=True
         )
         for result in results:
             if isinstance(result, BaseException):
                 raise result
-        exhausted = any(results)
+        exhausted = exhausted or any(results)
     return {
         "run": run,
         "questions": existing,
@@ -640,24 +644,17 @@ def _prompt(state, rows, ctx):
 def _complete(ctx, system, payload):
     user = json.dumps(payload, ensure_ascii=False, default=str)
     output = max(1, int(os.getenv("COPILOT_RESEARCH_OUTPUT_TOKENS", "2048")))
-    input_bound = len(system.encode()) + len(user.encode()) + 64
-    input_rate, output_rate = OpenAICompatibleProvider.rates(None)
-    cost = (input_rate * input_bound + output_rate * output) / 1_000_000
 
     def send():
-        token = deadline_monotonic.set(ctx.deadline)
-        try:
-            cap = remaining(timeout_for("external"))
-            if ctx.llm is not None:
-                return ctx.llm.complete(None, system=system, user=user)
-            with httpx.Client(timeout=cap) as client:
-                return OpenAICompatibleProvider(client, max_tokens=output).complete(
-                    None, system=system, user=user
-                )
-        finally:
-            deadline_monotonic.reset(token)
+        cap = remaining(timeout_for("external"))
+        if ctx.llm is not None:
+            return ctx.llm.complete(None, system=system, user=user)
+        with httpx.Client(timeout=cap) as client:
+            return OpenAICompatibleProvider(client, max_tokens=output).complete(
+                None, system=system, user=user
+            )
 
-    return ctx.engine.call(ctx.task, send, model_calls=1, tokens=input_bound + output, cost_usd=cost)
+    return ctx.engine.call(ctx.task, send, model_calls=1, tokens=output)
 
 
 async def _generate(ctx, system, payload, schema):
@@ -793,8 +790,10 @@ async def aexecute_graph(engine, t, *, max_rounds=None):
         t,
         getattr(engine.service, "research_llm", None),
         rounds,
-        min(deadline_monotonic.get(), time.monotonic() + timeout_for("turn")),
+        deadline_monotonic.get(),
     )
+    if end := t.get("execution_deadline_at"):
+        ctx.deadline = min(ctx.deadline, time.monotonic() + (end - datetime.now(SH)).total_seconds())
     try:
         return await workflow.ainvoke(
             {"round": 0}, config={"configurable": {"ctx": ctx}, "recursion_limit": max(50, 2 * rounds + 6)}
