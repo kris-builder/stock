@@ -36,6 +36,21 @@ BEGIN
     EXECUTE format('DROP TABLE IF EXISTS %I.memory_consolidation_cursor CASCADE', current_schema());
 END $$;
 
+-- Break self-referential FK (base_memory_id -> memory_document.id) before deleting inactive rows.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'memory_document'
+          AND column_name = 'base_memory_id'
+    ) THEN
+        UPDATE memory_document
+        SET base_memory_id = NULL, base_version = NULL
+        WHERE base_memory_id IS NOT NULL;
+    END IF;
+END $$;
+
 -- Clean up inactive legacy rows before migrating kind/status.
 DELETE FROM memory_document
 WHERE status IN ('rejected', 'applied', 'forgotten');

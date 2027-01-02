@@ -137,21 +137,31 @@ def test_migration_012_migrates_legacy_tables_and_rows(stack):
                 continue
             conn.execute(path.read_text(encoding="utf-8"))
             conn.execute("INSERT INTO copilot_schema_migration VALUES (%s)", (path.name,))
-        conn.execute(
+        parent_id = conn.execute(
             """
             INSERT INTO memory_document
                 (kind, status, content, content_hash, day_date, source_channel, forgotten_at)
             VALUES
-              ('daily', 'confirmed', 'legacy daily note', %s, '2026-10-01', 'user', NULL),
-              ('core', 'candidate', 'legacy candidate core', %s, NULL, 'dreaming', NULL),
-              ('core', 'forgotten', 'legacy forgotten', %s, NULL, 'user', clock_timestamp()),
-              ('profile', 'confirmed', 'active profile', %s, NULL, 'user', NULL),
-              ('profile', 'candidate', 'duplicate candidate profile', %s, NULL, 'dreaming', NULL)
+              ('core', 'forgotten', 'legacy forgotten parent', %s, NULL, 'user', clock_timestamp())
+            RETURNING id
+            """,
+            (_fingerprint("legacy forgotten parent"),),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO memory_document
+                (kind, status, content, content_hash, day_date, source_channel, forgotten_at,
+                 base_memory_id, base_version)
+            VALUES
+              ('daily', 'confirmed', 'legacy daily note', %s, '2026-10-01', 'user', NULL, NULL, NULL),
+              ('core', 'candidate', 'legacy candidate core', %s, NULL, 'dreaming', NULL, %s, 1),
+              ('profile', 'confirmed', 'active profile', %s, NULL, 'user', NULL, NULL, NULL),
+              ('profile', 'candidate', 'duplicate candidate profile', %s, NULL, 'dreaming', NULL, NULL, NULL)
             """,
             (
                 _fingerprint("legacy daily note"),
                 _fingerprint("legacy candidate core"),
-                _fingerprint("legacy forgotten"),
+                parent_id,
                 _fingerprint("active profile"),
                 _fingerprint("duplicate candidate profile"),
             ),
@@ -437,3 +447,99 @@ def test_epoch_rotation_cold_cache_and_closed_range_history_readback(stack, monk
     assert len(by_turn) == 2
     assert {row["turn_id"] for row in by_turn} == {"t2"}
     assert [row["role"] for row in by_turn] == ["user", "assistant"]
+
+
+def test_dreaming_stale_on_concurrent_memory_or_profile_edit(stack):
+    _, service, *_ = stack
+    service.ready()
+    memory = service.memory_store
+    conv = "dream-race"
+
+    core = memory.write("create", {"kind": "core", "title": "纪律", "content": "旧纪律 v1"})
+    close_turn(service, conv, "t1", "讨论仓位纪律", "记录完成")
+
+    # 1. User modifies target core memory while Dreaming LLM is running -> commit aborts as stale.
+    def race_update_core(data):
+        memory.write("update", {"content": "用户最新纪律 v2"}, memory_id=core["id"])
+        return {
+            "handoff_draft": "不应落盘",
+            "profile_core_ops": [{"op": "delete", "kind": "core", "memory_id": core["id"]}],
+        }
+
+    memory.dreaming_llm = race_update_core
+    assert memory.dreaming(conv, force=True) == {"status": "stale"}
+    assert read_cursor(service, conv)["last_processed_seq"] == 0
+    items = memory.search(kind="core")["items"]
+    assert len(items) == 1 and items[0]["content"] == "用户最新纪律 v2" and items[0]["version"] == 2
+
+    # 2. User creates a profile concurrently while Dreaming plans to add a profile -> aborts as stale.
+    def race_add_profile(data):
+        memory.write("create", {"kind": "profile", "content": "用户刚手写的画像"})
+        return {
+            "handoff_draft": "也不应落盘",
+            "profile_core_ops": [{"op": "add", "kind": "profile", "content": "旧模型推测画像"}],
+        }
+
+    memory.dreaming_llm = race_add_profile
+    assert memory.dreaming(conv, force=True) == {"status": "stale"}
+    assert read_cursor(service, conv)["last_processed_seq"] == 0
+    profiles = memory.search(kind="profile")["items"]
+    assert len(profiles) == 1 and profiles[0]["content"] == "用户刚手写的画像"
+
+
+def test_dreaming_rejects_out_of_bounds_or_empty_episode_seq_ranges(stack):
+    _, service, *_ = stack
+    service.ready()
+    memory = service.memory_store
+    conv = "dream-bounds"
+
+    # Turn has user_message (seq=1), tool_result (seq=2), assistant_final (seq=3).
+    service.chat_store.begin_turn(conv, "t1", "分析宁德时代", None, None)
+    service.chat_store.append(conv, "t1", "tool_result", '{"ok":true}', payload={"tool_name": "get_market_snapshot"})
+    service.chat_store.append(conv, "t1", "assistant_final", "分析结论")
+
+    for bad_range in ([[1, 99]], [[99, 120]], [[2, 2]]):
+        service.cache.delete(f"cooldown:dreaming:{conv}")
+        memory.dreaming_llm = lambda data, r=bad_range: {
+            "handoff_draft": "不应推进",
+            "episodes": [{"title": "越界", "content": "非法区间", "seq_ranges": r}],
+        }
+        assert memory.dreaming(conv, force=True)["status"] == "failed"
+        assert read_cursor(service, conv)["last_processed_seq"] == 0
+
+
+def test_episode_update_and_undo_clear_stale_embedding_when_unavailable(stack):
+    _, service, *_ = stack
+    service.ready()
+    memory = service.memory_store
+    memory.embeddings = FakeEmbeddings()
+
+    ep = memory.write(
+        "create",
+        {
+            "kind": "episode",
+            "title": "宁德时代电池",
+            "content": "初始电池产能讨论",
+            "seq_ranges": [[1, 2]],
+        },
+    )
+    with service.database.connect() as conn:
+        assert conn.execute("SELECT embedding IS NOT NULL AS has_vec FROM memory_document WHERE id=%s", (ep["id"],)).fetchone()["has_vec"]
+
+    # Disable embeddings and update episode -> stale vector MUST be cleared to NULL.
+    memory.embeddings = None
+    memory.write("update", {"content": "改写为完全不同的宏观利率讨论"}, memory_id=ep["id"])
+    with service.database.connect() as conn:
+        assert conn.execute("SELECT embedding IS NULL AS cleared FROM memory_document WHERE id=%s", (ep["id"],)).fetchone()["cleared"]
+
+    # Re-enable embeddings, update again so a vector is stored, then disable embeddings and undo -> cleared to NULL.
+    memory.embeddings = FakeEmbeddings()
+    memory.write("update", {"content": "茅台白酒现金流讨论"}, memory_id=ep["id"])
+    with service.database.connect() as conn:
+        assert conn.execute("SELECT embedding IS NOT NULL AS has_vec FROM memory_document WHERE id=%s", (ep["id"],)).fetchone()["has_vec"]
+
+    memory.embeddings = None
+    memory.undo(ep["id"])
+    with service.database.connect() as conn:
+        assert conn.execute("SELECT embedding IS NULL AS cleared FROM memory_document WHERE id=%s", (ep["id"],)).fetchone()["cleared"]
+

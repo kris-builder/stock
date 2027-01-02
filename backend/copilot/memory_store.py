@@ -133,6 +133,8 @@ def _normalize_seq_ranges(raw, *, seq_to_day: dict[int, str] | None = None) -> l
         raise TypeError("seq_ranges must be a list of [start_seq, end_seq] pairs")
     normalized: list[list[int]] = []
     seen: set[tuple[int, int]] = set()
+    min_seq = min(seq_to_day) if seq_to_day else None
+    max_seq = max(seq_to_day) if seq_to_day else None
     for pair in raw:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError("Each seq_range must be a [start_seq, end_seq] pair")
@@ -140,7 +142,13 @@ def _normalize_seq_ranges(raw, *, seq_to_day: dict[int, str] | None = None) -> l
         if type(start) is not int or type(end) is not int or start < 1 or end < start:
             raise ValueError("seq_range bounds must be positive integers with start_seq <= end_seq")
         if seq_to_day is not None:
+            if min_seq is None or max_seq is None:
+                raise ValueError("No visible messages available for episode seq_ranges")
+            if start < min_seq or end > max_seq:
+                raise ValueError("Episode seq_range must fall within the current visible batch seq bounds")
             days = {day for seq, day in seq_to_day.items() if start <= seq <= end}
+            if not days:
+                raise ValueError("Episode seq_range must cover at least one visible message")
             if len(days) > 1:
                 raise ValueError("Episode seq_range must not merge turns across different Shanghai days")
         key = (start, end)
@@ -440,7 +448,7 @@ class MemoryStore:
                 title=%s,
                 category=%s,
                 seq_ranges=%s,
-                embedding=CASE WHEN %s THEN %s::vector ELSE embedding END,
+                embedding=%s::vector,
                 source_channel=%s,
                 source_entry_id=coalesce(%s, source_entry_id),
                 source_conversation_id=coalesce(%s, source_conversation_id),
@@ -451,8 +459,7 @@ class MemoryStore:
             """,
             (
                 content, _fingerprint(content), title, category, Jsonb(seq_ranges),
-                update_embedding and previous["kind"] == "episode",
-                embedding if previous["kind"] == "episode" else None,
+                embedding if (update_embedding and previous["kind"] == "episode") else None,
                 actor, source, conversation, previous["id"],
             ),
         ).fetchone()
@@ -607,7 +614,7 @@ class MemoryStore:
                 SET content=%s,
                     prev_content=%s,
                     content_hash=%s,
-                    embedding=CASE WHEN %s THEN %s::vector ELSE embedding END,
+                    embedding=%s::vector,
                     version=version+1,
                     updated_at=clock_timestamp()
                 WHERE id=%s
@@ -615,8 +622,8 @@ class MemoryStore:
                 """,
                 (
                     restored, previous["content"], _fingerprint(restored),
-                    update_embedding and previous["kind"] == "episode",
-                    restored_embedding, previous["id"],
+                    restored_embedding if (update_embedding and previous["kind"] == "episode") else None,
+                    previous["id"],
                 ),
             ).fetchone()
             result = _public(row)
@@ -806,6 +813,11 @@ class MemoryStore:
                 for row in rows
                 if row["entry_type"] in {"user_message", "assistant_final"}
             ]
+            existing_versions = {str(mem["id"]): mem["version"] for mem in existing_memories}
+            existing_profile = next(
+                ((str(mem["id"]), mem["version"]) for mem in existing_memories if mem["kind"] == "profile"),
+                None,
+            )
             existing_payload = [
                 {
                     "id": str(mem["id"]),
@@ -827,7 +839,7 @@ class MemoryStore:
                     if visible
                     else {"handoff_draft": prior.get("summary", ""), "profile_core_ops": [], "episodes": []}
                 )
-                summary, profile_core_ops, episodes = self._parse_dream_output(result, rows)
+                summary, profile_core_ops, episodes = self._parse_dream_output(result, visible)
             except Exception as exc:
                 logger.debug("Dreaming LLM or validation failed", exc_info=True)
                 return self._dream_failure(conversation, cursor, cooldown, type(exc).__name__)
@@ -862,6 +874,8 @@ class MemoryStore:
                     (conversation,),
                 ).fetchone()["seq"]
                 if current_epoch != epoch_seq:
+                    return {"status": "stale"}
+                if self._has_memory_conflict(conn, existing_versions, existing_profile, profile_core_ops):
                     return {"status": "stale"}
                 new_cursor = {
                     "conversation_id": conversation,
@@ -902,6 +916,45 @@ class MemoryStore:
             except LocalLockNotOwnedError:
                 pass
 
+    @staticmethod
+    def _has_memory_conflict(
+        conn,
+        existing_versions: dict[str, int],
+        existing_profile: tuple[str, int] | None,
+        profile_core_ops: list[dict],
+    ) -> bool:
+        if not profile_core_ops:
+            return False
+        current_rows = conn.execute(
+            """
+            SELECT id, kind, version FROM memory_document
+            WHERE owner_id=%s AND status='confirmed' AND kind IN ('profile', 'core')
+            """,
+            (OWNER,),
+        ).fetchall()
+        current_versions = {str(row["id"]): row["version"] for row in current_rows}
+        current_profile = next(
+            ((str(row["id"]), row["version"]) for row in current_rows if row["kind"] == "profile"),
+            None,
+        )
+        # Abort if any memory read into the Dreaming snapshot changed or was removed concurrently.
+        if any(current_versions.get(mid) != ver for mid, ver in existing_versions.items()):
+            return True
+        for op in profile_core_ops:
+            action = op["op"]
+            if action in {"update", "delete"}:
+                mid = op["memory_id"]
+                if mid not in existing_versions and mid in current_versions:
+                    return True
+            touches_profile = op.get("kind") == "profile" or (
+                action in {"update", "delete"}
+                and existing_profile is not None
+                and op["memory_id"] == existing_profile[0]
+            )
+            if touches_profile and current_profile != existing_profile:
+                return True
+        return False
+
     def _apply_profile_core_op(self, conn, op: dict, conversation: str) -> None:
         action = op["op"]
         if action == "add":
@@ -937,7 +990,7 @@ class MemoryStore:
             self._update(conn, OWNER, "dreaming", target_id, update_data, conversation=conversation)
 
     @staticmethod
-    def _parse_dream_output(result, rows: list[dict]) -> tuple[str, list[dict], list[dict]]:
+    def _parse_dream_output(result, visible: list[dict]) -> tuple[str, list[dict], list[dict]]:
         if not isinstance(result, dict):
             raise TypeError("Dreaming output must be a JSON object")
 
@@ -996,11 +1049,8 @@ class MemoryStore:
         raw_episodes = result.get("episodes", [])
         if not isinstance(raw_episodes, list) or len(raw_episodes) > 20:
             raise ValueError("Invalid Dreaming episodes")
-        seq_to_day = {
-            row["seq"]: row["created_at"].astimezone(SHANGHAI).date().isoformat()
-            for row in rows
-        }
-        default_day = rows[-1]["created_at"].astimezone(SHANGHAI).date() if rows else None
+        seq_to_day = {row["seq"]: row["day_date"] for row in visible}
+        default_day = date.fromisoformat(visible[-1]["day_date"]) if visible else None
         episodes: list[dict] = []
         for item in raw_episodes:
             if not isinstance(item, dict):
