@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1（PR #36）与 Wave 2（PR #37）均已合入 `main`（CI 4/4 全绿）**；**Wave 3（LangGraph 现代 `async` 主聊/3 节点真 LLM 研究重构 + 主聊 3 工具 + 极简预算/单进程异步任务）已完成并待合入 PR**，下一步进入 **Wave 4（备忘录记忆/Dreaming v2 + 关注轻提醒 + 前端瘦身）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
+- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1（PR #36）、Wave 2（PR #37）与 Wave 3（PR #38）均已合入 `main`（CI 4/4 全绿）**；当前正在执行 **Wave 4（方案 B 终局收口：记忆/Dreaming v2 + 关注轻提醒 + 彻底压表至 ~13 张核心表 + 前端一键直跑/方案 B 研报/单通道同步/拆包）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
 - **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码与双 Redis 均已在 PR #36 彻底移除。
 
 ## 已生效的长期决策与隐性约束
@@ -27,5 +27,5 @@
 
 - **Wave 1（已合入 `main` · PR #36）**：删旧量化/前端 10 死文件与 4 旧依赖（保留 `pypdf`）；彻底 0 Redis 改进程内 `LocalCache` + `LocalLockManager`。
 - **Wave 2（已合入 `main` · PR #37）**：`tool_registry.py` 统一 24 个工具（含新增 `web_search`）并移除 FastMCP 与假评测集；`011_wave2_storage_slimming.sql` 删 `financial_metric_revision`/`public_web_document`/`raw_bytes`、PDF 迁 `.data/disclosures/`、停公告默认向量化（通用 RAG 3 文件零改动保留备用）、修冷启动财报 Bug；接入 `Tavily 优先 -> 博查自动降级` 双搜索并统一 `httpx` 与 3 档超时。
-- **Wave 3（已完成待合入 PR · LangGraph 现代重构 + 主聊/研究解绑）**：主聊改为静态编译 `async` 2 节点真流式（`AsyncOpenAI` 直出，删 `evidence.py` `UNSAFE`/重写、`socket.shutdown` 与 05D 正则保安，主聊研究工具 6→3、总工具 21 个）；研究改为静态编译 `async` 3 节点真 LLM 反思闭环（`gather → reflect → report` + `markdown_report`，解锁 Tavily 网页检索去 9 词过滤并兼容无日期 `retrieved_at`）；预算简化为上海日任务数上限 + 步数/时长（默认开启直跑、同标的在途直复），单进程取消取代逐轮/逐任务 DB 心跳。
+- **Wave 3（已合入 `main` · PR #38）**：主聊改为静态编译 `async` 2 节点真流式（`AsyncOpenAI` 直出，删 `evidence.py` `UNSAFE`/重写、`socket.shutdown` 与 05D 正则保安，主聊研究工具 6→3、总工具 21 个）；研究改为静态编译 `async` 3 节点真 LLM 反思闭环（`gather → reflect → report` + `markdown_report`，解锁 Tavily 网页检索去 9 词过滤并兼容无日期 `retrieved_at`）；预算简化为上海日任务数上限 + 步数/时长（默认开启直跑、同标的在途直复），单进程取消取代逐轮/逐任务 DB 心跳。
 - **Wave 4（记忆/轻提醒/前端瘦身）**：1 张备忘录记忆表、极简关注清单 + LLM 轻提醒；前端一键直跑、方案 B 高熵减研报、单通道状态同步、拆包懒加载与精简测试。
