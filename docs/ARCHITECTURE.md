@@ -1,7 +1,7 @@
 # 架构设计（ARCHITECTURE）
 
 > 本文档为系统级静态架构真相源，默认只读。读取前先看前 30 行目录再按行号切片；修改后必须运行 `node scripts/sync-doc-toc.mjs`。
-> 2026-12-31 已按“本地单人、单主对话、原地做减法”蓝图完成校准；Wave 1–4 实施期间逐步收敛至本架构。
+> 2027-01-02 已随 Phase 5.5 Wave 1–4 全部落地完成校准（14 张核心表、0 Redis、18 个统一工具、前端按需拆包主包 36.3 kB）。
 
 ## 快速定位目录
 
@@ -34,7 +34,7 @@
 | 层级 / 模块 | 核心职责 | 依赖方向 | 对应 Spec |
 | --- | --- | --- | --- |
 | `market_data` | 任意 A 股/ETF 行情（BaoStock 主 / AKShare 备）、确定性 `Decimal` 财报、ETF 重仓、公告目录、独立子进程 PDF 解析与独立 AI 联网搜索 API | 不依赖 Agent 或表现层 | `docs/specs/0006-agent-runtime-resilience.md` |
-| `tool_registry` | 1 份轻量 Pydantic 工具注册表（~8–10 个通用原语），单一真相源导出 OpenAI Schema 并自动校验入参（未来对外开放再按需挂薄 MCP Server 壳） | 仅调用 `market_data` 与存储层 | `docs/specs/0006-agent-runtime-resilience.md` |
+| `tool_registry` | 1 份轻量 Pydantic 工具注册表（18 个通用原语），单一真相源导出 OpenAI Schema 并自动校验入参（未来对外开放再按需挂薄 MCP Server 壳） | 仅调用 `market_data` 与存储层 | `docs/specs/0006-agent-runtime-resilience.md` |
 | `storage` | 3 层极简落库：轻量业务缓存（PG + 内存 `TTLCache`）、本地持久化文件目录（PDF 原件 + Artifact）、永久留档（`chat_entry`、备忘录记忆、研究报告与引用证据快照） | 单一 `PostgreSQL 16` + 本地磁盘 | `docs/DATABASE.md` |
 | `copilot_agent` | 静态编译 `async` 2 节点主聊图（真流式直出 + 预算翻页 `Handoff v2`）+ 3 节点真 LLM 反思闭环研究图 + 进程内异步任务与轻提醒调度 | 调用 `tool_registry` 与官方 `openai` SDK | `docs/specs/0006-agent-runtime-resilience.md` |
 | `api / web` | `FastAPI` HTTP+SSE 路由与单主窗前端工作台（主聊 / 自选与关注 / 个股深度研究 / 极简个人中心），单通道进度同步与按需拆包懒加载 | 仅调用应用服务层 | `docs/specs/0006-agent-runtime-resilience.md` |
@@ -48,6 +48,6 @@
 ## 外部依赖与部署约束
 
 - **本地单容器极简底座**：仅需 `PostgreSQL 16`（Docker Compose 或本机安装），彻底移除双 Redis 容器与早期 DuckDB/SQLite 依赖。
-- **泛化 RAG 组件保留备用**：高质量通用组件（`embeddings.py`、`reranker.py`、`announcement_chunks.py`）保留代码，但**暂不接入当前任何数据**（默认关闭公告入库向量化）；未来作为泛化知识库能力专题讨论后再启用。日常公告按需直查 + 本地 PDF 翻页读。
+- **泛化 RAG 组件现状**：高质量通用组件（`embeddings.py`、`reranker.py`、`announcement_chunks.py`）保留代码；其中 `embeddings.py` + `reranker.py` 已接入 Wave 4 `Episode` 混合回忆（未配 `EMBEDDING_API_KEY` 自动回退 PG FTS）；公告默认入库向量化保持关闭（日常公告按需直查 + 本地 PDF 翻页读）。
 - **日线数据源**：默认 BaoStock 优先，失败回退 AKShare；明确 AKShare 存在数秒网页快照延迟，仅用于复盘与日常观察。
 - **公网检索**：接入极薄独立 AI 搜索 API 补足非公告公开线索（仅将最终被结论引用的少数条目存入报告证据快照），禁止手写搜索引擎 HTML 爬虫与个股官网 CSS 特判。
