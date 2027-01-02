@@ -53,7 +53,7 @@ def test_owner_isolation(stack):
     client.app.dependency_overrides[get_owner_id] = lambda: "other"
     assert client.get(ROOT).json()["items"] == []
     own = client.post(ROOT, json={"kind": "profile", "content": "own"}).json()
-    assert service.memory_store.search("other")["items"] == [own]
+    assert service.memory_store.search("other")["items"] == [{k: v for k, v in own.items() if k != "prev_content"}]
     for response in [
         client.patch(url(base), json={**V1, "content": "edit"}),
         client.delete(url(base)),
@@ -66,12 +66,13 @@ def test_owner_isolation(stack):
 def test_blank_migration_includes_012(stack):
     db = stack[1].database
     applied = db.migrate()
-    assert applied[-6:] == [
+    assert applied[-7:] == [
         "007b_memory_amendment_candidates.sql",
         "008_research_reports.sql",
         "009_research_sources.sql",
         "010_proactive_notifications.sql",
         "011_wave2_storage_slimming.sql",
         "012_wave4_schema_slimming.sql",
+        "013_phase6a_memory_bitemporal.sql",
     ]
     assert db.migrate() == []

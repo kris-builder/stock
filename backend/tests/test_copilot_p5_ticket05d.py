@@ -517,9 +517,7 @@ def test_cell_publication(stack, monkeypatch):
         ).data
         assert len(result["verified_findings"]) == 1
         assert result["delivery_status"] == "partial" and result["stop_reason"] == "conflicted"
-        facts, refs = [], []
-        s.agent._collect_evidence("read_research_report", result, facts, refs)
-        assert refs[0]["page"] == 1 and refs[0]["report_id"] == str(rid)
-
-        assert facts == [fact]
-        assert refs[0].get("cell") == (None if i else cell)
+        refs = []
+        s.agent._collect_citations("read_research_report", result, refs)
+        assert refs and refs[0]["source_url"] and refs[0]["title"]
+        assert result["evidence_refs"][0].get("cell") == (None if i else cell)

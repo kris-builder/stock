@@ -55,6 +55,7 @@ def test_upgrade_and_conflict(stack):
         "010_proactive_notifications.sql",
         "011_wave2_storage_slimming.sql",
         "012_wave4_schema_slimming.sql",
+        "013_phase6a_memory_bitemporal.sql",
     ]
     with s.database.connect() as db:
         for retired in ("epoch_memory_snapshot", "copilot_goal", "proactive_event_log"):

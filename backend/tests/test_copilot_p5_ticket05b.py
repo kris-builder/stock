@@ -56,7 +56,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
     paths = sorted(Path("backend/copilot/migrations").glob("*.sql"))
     with db.connect() as c:
         c.execute("create table copilot_schema_migration(version text primary key)")
-        for p in paths[:-4]:
+        for p in paths[:-5]:
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
@@ -64,7 +64,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
     assert db.migrate() == [
-        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"
+        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"
     ]
     assert db.migrate() == []
     with db.connect() as c:

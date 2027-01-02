@@ -560,7 +560,7 @@ async def gather(state: ResearchState, config: RunnableConfig):
                     steps_left -= 1
     return {
         "completed": completed, "steps_left": steps_left,
-        "run": jsonable_encoder({k: run[k] for k in ("symbol", "as_of", "spec", "supplement_version")}),
+        "run": jsonable_encoder({k: run[k] for k in ("symbol", "as_of", "spec", "supplement_version") if k in run}),
         "questions": existing,
         "duplicate": duplicate,
         "exhausted": exhausted,
