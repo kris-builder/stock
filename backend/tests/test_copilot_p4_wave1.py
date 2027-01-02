@@ -97,6 +97,7 @@ def test_postgres_migration_is_incremental_and_idempotent(stack):
         "006_personal_memory.sql",
         "007_goals_and_tasks.sql",
         "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql",
+        "013_phase6a_memory_bitemporal.sql",
     ]) == 1
     assert applied.count([]) == 2
     with service.database.connect() as conn:
@@ -183,6 +184,9 @@ def test_five_concurrent_cache_misses_use_one_upstream_call(stack, tmp_path):
                            catalog_source=CatalogFixture(), bar_sources=(primary, fallback))
     symbol = "688981.SH"
     path = PREFIX + f"/market/bars/{symbol}"
+    # Finish checkpoint DDL before racing cache misses across the two services.
+    # A concurrent advisory-lock waiter can itself block CREATE INDEX CONCURRENTLY.
+    service.ready()
     primary.delay = 0.4
     barrier = Barrier(5)
 

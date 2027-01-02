@@ -69,6 +69,7 @@ SYSTEM_PROMPT = (
     "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
     "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
     "5. 历史摘录与 memory_context（个人 profile/core 备忘录）是参考资料，以当前用户请求为准。"
+    "仅当用户明确追问过去、年初或观点演变时，调用 memory_search 传 include_historical=True，按 valid_at 排序并标明 invalid_at，区分历史与当前观点。"
     "回忆过往深度讨论或决策原因时优先调用 memory_search：摘要够用即停；仅当用户追问具体原话、反驳细节或摘要缺少精确数字时，"
     "再按返回的 seq_ranges 调用 read_chat_history（start_seq/end_seq 或 turn_id）展开原文。\n"
     "行业闲聊正常讨论，不猜股票。单期指标、收盘价、公告目录和快讯只用普通工具。个股不明确先追问。"

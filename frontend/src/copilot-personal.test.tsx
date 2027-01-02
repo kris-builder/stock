@@ -100,6 +100,35 @@ async function fill(ariaLabel: string, value: string) {
 }
 
 describe('个人中心与轻提醒', () => {
+  it('默认只看现行记忆，切换后按时间展示只读失效观点', async () => {
+    const old = {
+      id: 'old', kind: 'episode', content: '看好红利', version: 1,
+      valid_at: '2025-12-31T16:00:00Z', invalid_at: '2026-02-28T16:00:00Z',
+    };
+    const current = {
+      id: 'new', kind: 'profile', content: '转向成长', version: 2,
+      valid_at: old.invalid_at, invalid_at: null,
+    };
+    await mount('?hub=memory', (_, path) => {
+      if (path.startsWith('/memory')) {
+        return { items: path.includes('include_historical=true') ? [old, current] : [current] };
+      }
+    });
+    const toggle = host.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+    expect(toggle.closest('label')?.textContent).toContain('显示历史已失效观点');
+    expect(toggle.checked).toBe(false);
+    expect(host.textContent).toContain('生效于 2026-03-01');
+    expect(host.textContent).not.toContain('看好红利');
+    await act(async () => toggle.click());
+    const timeline = host.querySelector('[aria-label="观点演变"]')!;
+    expect(timeline.textContent).toContain('生效于 2026-01-01');
+    expect(timeline.textContent).toContain('已失效于 2026-03-01');
+    expect(timeline.querySelector('article')?.textContent).toContain('看好红利');
+    expect(timeline.querySelectorAll('textarea')).toHaveLength(1);
+    await act(async () => toggle.click());
+    expect(host.textContent).not.toContain('看好红利');
+  });
+
   it('2+1 备忘录：按 profile/core/episode 分组展示并支持新建、保存、撤销与删除（无候选审批队列）', async () => {
     let items = [
       { id: 'm1', kind: 'profile', title: '风格', content: '偏重现金流', version: 2, can_undo: true, updated_at: nowIso },

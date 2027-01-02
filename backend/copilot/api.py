@@ -351,9 +351,13 @@ def create_copilot_router() -> APIRouter:
     @router.get("/memory")
     def memories(
         service: Service, owner: Owner, q: Annotated[str, Query(max_length=500, pattern=r"^[^\x00]*$")] = "",
-        kind: Literal["profile", "core", "episode"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        kind: Literal["profile", "core", "episode"] | None = None, category: DisplayText | None = None,
+        limit: Annotated[int | None, Query(ge=1, le=50)] = None, include_historical: bool = False,
     ):
-        return service.memory_store.search(owner, query=q, kind=kind, category=category, limit=limit)
+        return service.memory_store.search(
+            owner, query=q, kind=kind, category=category, include_historical=include_historical,
+            limit=limit if include_historical else limit or 20,
+        )
 
     @router.post("/memory", status_code=201)
     def create_memory(payload: MemoryCreate, service: Service, owner: Owner, key: IdempotencyKey = None):

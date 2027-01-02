@@ -230,7 +230,10 @@ class CopilotToolbox:
                 symbol = args.pop("symbol")
                 data = self.service.watchlist.update_watch(symbol, args)
             elif tool_name == "memory_search":
-                data = self.service.memory_store.search(context.owner_id, **args)
+                data = self.service.memory_store.search(
+                    context.owner_id, query=args["query"], kind=args["kind"], category=args["category"],
+                    limit=args["limit"], include_historical=args["include_historical"],
+                )
             else:
                 action = {"memory_write": "create", "memory_update": "update", "memory_forget": "delete"}[tool_name]
                 memory_id = args.pop("memory_id", None)

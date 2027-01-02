@@ -50,6 +50,7 @@ WITH args AS (
     FROM memory_document m CROSS JOIN args a
     WHERE m.owner_id = %(owner)s
       AND m.status = 'confirmed'
+      AND (%(historical)s OR m.invalid_at IS NULL)
       AND (%(kind)s::text IS NULL OR m.kind = %(kind)s)
       AND (%(category)s::text IS NULL OR m.category = %(category)s)
       AND (
@@ -66,6 +67,7 @@ WITH args AS (
     FROM memory_document m
     WHERE m.owner_id = %(owner)s
       AND m.status = 'confirmed'
+      AND (%(historical)s OR m.invalid_at IS NULL)
       AND m.embedding IS NOT NULL
       AND %(vector)s::vector IS NOT NULL
       AND (%(kind)s::text IS NULL OR m.kind = %(kind)s)
@@ -168,14 +170,18 @@ def _cjk_grams(query: str) -> list[str]:
     return [word[i:i + 2] for word in words for i in range(max(1, len(word) - 1))]
 
 
-def _public(row: dict) -> dict:
+def _public(row: dict, *, search_result: bool = False) -> dict:
     item = {
         k: v
         for k, v in row.items()
         if k not in {"fts_tsv", "owner_id", "source_conversation_id", "content_hash", "embedding", "score"}
     }
     item["seq_ranges"] = item.get("seq_ranges") if isinstance(item.get("seq_ranges"), list) else []
-    item["can_undo"] = item.get("prev_content") is not None
+    item["can_undo"] = row["invalid_at"] is None and row["prev_content"] is not None
+    if search_result:
+        item.pop("prev_content", None)
+    for field in ("valid_at", "invalid_at"):
+        item[field] = row[field].isoformat() if row[field] is not None else None
     return json.loads(json.dumps(item, default=str))
 
 
@@ -231,7 +237,7 @@ class MemoryStore:
         except ValueError:
             raise MarketError(404, "MEMORY_NOT_FOUND", "Memory not found") from None
         row = conn.execute(
-            "SELECT * FROM memory_document WHERE owner_id=%s AND id=%s",
+            "SELECT * FROM memory_document WHERE owner_id=%s AND id=%s AND invalid_at IS NULL",
             (owner, parsed_id),
         ).fetchone()
         if not row:
@@ -241,7 +247,7 @@ class MemoryStore:
     @staticmethod
     def _profile(conn, owner: str):
         return conn.execute(
-            "SELECT * FROM memory_document WHERE owner_id=%s AND kind='profile' AND status='confirmed'",
+            "SELECT * FROM memory_document WHERE owner_id=%s AND kind='profile' AND status='confirmed' AND invalid_at IS NULL",
             (owner,),
         ).fetchone()
 
@@ -260,23 +266,26 @@ class MemoryStore:
         query: str = "",
         kind: str | None = None,
         category: str | None = None,
-        limit: int = 10,
+        limit: int | None = None,
+        include_historical: bool = False,
     ) -> dict:
         cleaned = (query or "").strip()
+        if limit is None and not include_historical:
+            limit = 10
         if not cleaned:
             with self.database.connect() as conn:
                 rows = conn.execute(
                     """
                     SELECT * FROM memory_document
-                    WHERE owner_id=%s AND status='confirmed'
+                    WHERE owner_id=%s AND status='confirmed' AND (%s OR invalid_at IS NULL)
                       AND (%s::text IS NULL OR kind=%s)
                       AND (%s::text IS NULL OR category=%s)
-                    ORDER BY updated_at DESC, id DESC
+                    ORDER BY CASE WHEN %s THEN valid_at END ASC, updated_at DESC, id DESC
                     LIMIT %s
                     """,
-                    (owner, kind, kind, category, category, limit),
+                    (owner, include_historical, kind, kind, category, category, include_historical, limit),
                 ).fetchall()
-            return {"items": [_public(row) for row in rows], "retrieval_mode": "recent", "reranked": False}
+            return {"items": [_public(row, search_result=True) for row in rows], "retrieval_mode": "recent", "reranked": False}
 
         has_vectors = False
         if self.embeddings is not None:
@@ -287,16 +296,17 @@ class MemoryStore:
                         SELECT EXISTS (
                             SELECT 1 FROM memory_document
                             WHERE owner_id=%s AND status='confirmed' AND embedding IS NOT NULL
+                              AND (%s OR invalid_at IS NULL)
                               AND (%s::text IS NULL OR kind=%s)
                               AND (%s::text IS NULL OR category=%s)
                         ) AS present
                         """,
-                        (owner, kind, kind, category, category),
+                        (owner, include_historical, kind, kind, category, category),
                     ).fetchone()["present"]
                 )
 
         query_vector = embed_literals(self.embeddings, [cleaned])[0] if has_vectors else None
-        candidate_limit = max(limit * 3, 20)
+        candidate_limit = max(limit * 3, 20) if limit is not None else None
         with self.database.connect() as conn:
             rows = conn.execute(
                 HYBRID_SEARCH_SQL,
@@ -305,15 +315,16 @@ class MemoryStore:
                     "kind": kind,
                     "category": category,
                     "query": cleaned,
+                    "historical": include_historical,
                     "grams": _cjk_grams(cleaned),
                     "vector": query_vector,
-                    "pool": max(30, limit * 4),
+                    "pool": max(30, limit * 4) if limit is not None else None,
                     "limit": candidate_limit,
                 },
             ).fetchall()
 
         reranked = False
-        if self.reranker is not None and len(rows) > 1:
+        if limit is not None and self.reranker is not None and len(rows) > 1:
             documents = [_embed_text(row["title"], row["content"]) for row in rows]
             reranked_pairs = rerank_safely(self.reranker, cleaned, documents, limit)
             if reranked_pairs is not None:
@@ -324,8 +335,10 @@ class MemoryStore:
         else:
             rows = rows[:limit]
 
+        if include_historical:
+            rows.sort(key=lambda row: row["valid_at"])
         return {
-            "items": [_public(row) for row in rows],
+            "items": [_public(row, search_result=True) for row in rows],
             "retrieval_mode": "hybrid" if query_vector is not None else "fts_only",
             "reranked": reranked,
         }
@@ -362,29 +375,16 @@ class MemoryStore:
             if existing_profile is not None:
                 if existing_profile["content_hash"] == fingerprint and existing_profile["title"] == title:
                     return existing_profile
-                return conn.execute(
-                    """
-                    UPDATE memory_document
-                    SET prev_content=content,
-                        content=%s,
-                        content_hash=%s,
-                        title=CASE WHEN %s <> '' THEN %s ELSE title END,
-                        category=%s,
-                        source_channel=%s,
-                        source_conversation_id=coalesce(%s, source_conversation_id),
-                        source_entry_id=coalesce(%s, source_entry_id),
-                        version=version+1,
-                        updated_at=clock_timestamp()
-                    WHERE id=%s
-                    RETURNING *
-                    """,
-                    (content, fingerprint, title, title, category, actor, conversation, source, existing_profile["id"]),
-                ).fetchone()
+                return self._update(
+                    conn, owner, actor, existing_profile["id"],
+                    {"content": content, "title": title or existing_profile["title"], "category": category},
+                    conversation=conversation, source=source,
+                )
 
         existing = conn.execute(
             """
             SELECT * FROM memory_document
-            WHERE owner_id=%s AND kind=%s AND content_hash=%s AND status='confirmed'
+            WHERE owner_id=%s AND kind=%s AND content_hash=%s AND status='confirmed' AND invalid_at IS NULL
             ORDER BY updated_at DESC, id DESC LIMIT 1
             """,
             (owner, kind, fingerprint),
@@ -439,10 +439,27 @@ class MemoryStore:
             except (TypeError, ValueError) as exc:
                 raise MarketError(400, "INVALID_REQUEST", str(exc)) from None
 
+        # PATCH, undo and chat references share a stable document ID. Archive the
+        # outgoing version under a fresh ID with the same boundary as its successor.
+        boundary = conn.execute(
+            """
+            INSERT INTO memory_document
+                (owner_id, kind, status, category, title, content, content_hash, day_date,
+                 seq_ranges, embedding, source_conversation_id, source_entry_id, source_channel,
+                 version, created_at, valid_at, invalid_at)
+            SELECT owner_id, kind, status, category, title, content, content_hash, day_date,
+                   seq_ranges, embedding, source_conversation_id, source_entry_id, source_channel,
+                   version, created_at, valid_at, clock_timestamp()
+            FROM memory_document WHERE id=%s AND invalid_at IS NULL
+            RETURNING invalid_at
+            """,
+            (previous["id"],),
+        ).fetchone()["invalid_at"]
         return conn.execute(
             """
             UPDATE memory_document
-            SET prev_content=content,
+            SET valid_at=%s,
+                prev_content=content,
                 content=%s,
                 content_hash=%s,
                 title=%s,
@@ -454,11 +471,11 @@ class MemoryStore:
                 source_conversation_id=coalesce(%s, source_conversation_id),
                 version=version+1,
                 updated_at=clock_timestamp()
-            WHERE id=%s
+            WHERE id=%s AND invalid_at IS NULL
             RETURNING *
             """,
             (
-                content, _fingerprint(content), title, category, Jsonb(seq_ranges),
+                boundary, content, _fingerprint(content), title, category, Jsonb(seq_ranges),
                 embedding if (update_embedding and previous["kind"] == "episode") else None,
                 actor, source, conversation, previous["id"],
             ),
@@ -468,12 +485,20 @@ class MemoryStore:
         previous = self._get(conn, owner, memory_id)
         if data.get("expected_version") is not None:
             _check_version(previous["version"], data["expected_version"])
-        conn.execute("DELETE FROM memory_document WHERE owner_id=%s AND id=%s", (owner, previous["id"]))
+        deleted = conn.execute(
+            """
+            UPDATE memory_document SET invalid_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE owner_id=%s AND id=%s AND invalid_at IS NULL RETURNING valid_at, invalid_at
+            """,
+            (owner, previous["id"]),
+        ).fetchone()
         return {
             "id": str(previous["id"]),
             "kind": previous["kind"],
             "version": previous["version"],
             "status": "deleted",
+            "valid_at": deleted["valid_at"].isoformat(),
+            "invalid_at": deleted["invalid_at"].isoformat(),
         }
 
     def _precompute_episode_embedding(self, action: str, owner: str, memory_id, data: dict) -> tuple[str | None, bool]:
@@ -493,7 +518,7 @@ class MemoryStore:
                     return None, False
                 with self.database.connect() as conn:
                     existing = conn.execute(
-                        "SELECT kind, title FROM memory_document WHERE owner_id=%s AND id=%s",
+                        "SELECT kind, title FROM memory_document WHERE owner_id=%s AND id=%s AND invalid_at IS NULL",
                         (owner, parsed_id),
                     ).fetchone()
                 if existing and existing["kind"] == "episode":
@@ -585,7 +610,7 @@ class MemoryStore:
             if parsed_id is not None:
                 with self.database.connect() as conn:
                     existing = conn.execute(
-                        "SELECT kind, title, prev_content FROM memory_document WHERE owner_id=%s AND id=%s",
+                        "SELECT kind, title, prev_content FROM memory_document WHERE owner_id=%s AND id=%s AND invalid_at IS NULL",
                         (owner, parsed_id),
                     ).fetchone()
                 if existing and existing["kind"] == "episode" and existing["prev_content"] is not None:
@@ -613,27 +638,10 @@ class MemoryStore:
             previous = self._get(conn, owner, memory_id)
             if previous["prev_content"] is None:
                 raise MarketError(409, "NOTHING_TO_UNDO", "Memory has no previous version to restore")
-            restored = previous["prev_content"]
-            if previous["kind"] == "profile":
-                self._check_profile_budget(restored)
-            row = conn.execute(
-                """
-                UPDATE memory_document
-                SET content=%s,
-                    prev_content=%s,
-                    content_hash=%s,
-                    embedding=%s::vector,
-                    version=version+1,
-                    updated_at=clock_timestamp()
-                WHERE id=%s
-                RETURNING *
-                """,
-                (
-                    restored, previous["content"], _fingerprint(restored),
-                    restored_embedding if (update_embedding and previous["kind"] == "episode") else None,
-                    previous["id"],
-                ),
-            ).fetchone()
+            row = self._update(
+                conn, owner, "user", memory_id, {"content": previous["prev_content"]},
+                embedding=restored_embedding, update_embedding=update_embedding,
+            )
             result = _public(row)
             if key:
                 conn.execute(
@@ -660,7 +668,7 @@ class MemoryStore:
         rows = conn.execute(
             """
             SELECT id, kind, title, content, version FROM memory_document
-            WHERE owner_id=%s AND status='confirmed' AND kind IN ('profile', 'core')
+            WHERE owner_id=%s AND status='confirmed' AND invalid_at IS NULL AND kind IN ('profile', 'core')
             ORDER BY updated_at DESC, id DESC
             """,
             (owner,),
@@ -706,7 +714,7 @@ class MemoryStore:
     def protected_artifact_ids(self) -> set[str]:
         with self.database.connect() as conn:
             rows = conn.execute(
-                "SELECT content, title FROM memory_document WHERE status='confirmed'"
+                "SELECT content, title FROM memory_document WHERE status='confirmed' AND invalid_at IS NULL"
             ).fetchall()
         return {
             match
@@ -777,7 +785,7 @@ class MemoryStore:
                 existing_memories = conn.execute(
                     """
                     SELECT id, kind, category, title, content, version FROM memory_document
-                    WHERE owner_id=%s AND status='confirmed' AND kind IN ('profile', 'core')
+                    WHERE owner_id=%s AND status='confirmed' AND invalid_at IS NULL AND kind IN ('profile', 'core')
                     ORDER BY kind, updated_at DESC, id DESC
                     """,
                     (OWNER,),
@@ -940,7 +948,7 @@ class MemoryStore:
         current_rows = conn.execute(
             """
             SELECT id, kind, version FROM memory_document
-            WHERE owner_id=%s AND status='confirmed' AND kind IN ('profile', 'core')
+            WHERE owner_id=%s AND status='confirmed' AND invalid_at IS NULL AND kind IN ('profile', 'core')
             """,
             (OWNER,),
         ).fetchall()
@@ -986,13 +994,13 @@ class MemoryStore:
 
         target_id = UUID(op["memory_id"])
         existing = conn.execute(
-            "SELECT * FROM memory_document WHERE owner_id=%s AND id=%s AND kind IN ('profile', 'core')",
+            "SELECT * FROM memory_document WHERE owner_id=%s AND id=%s AND invalid_at IS NULL AND kind IN ('profile', 'core')",
             (OWNER, target_id),
         ).fetchone()
         if existing is None:
             return
         if action == "delete":
-            conn.execute("DELETE FROM memory_document WHERE owner_id=%s AND id=%s", (OWNER, target_id))
+            self._delete(conn, OWNER, target_id, {})
         elif action == "update":
             update_data = {"content": op["content"]}
             if op.get("title") is not None:

@@ -189,12 +189,13 @@ class ReadHistory(ToolArgs):
 
 
 class MemorySearch(ToolArgs):
-    """Search active personal memories (profile/core/episode). 摘要够用即停；仅当用户追问具体原话、反驳细节或摘要缺少精确数字时，再按返回的 seq_ranges 调用 read_chat_history 展开原文。"""
+    """默认仅返回现行有效记忆。用户明确追问过去、年初或历史观点变化时传 include_historical=True，按 valid_at 展示演变时间线。 摘要够用即停；仅当用户追问具体原话、反驳细节或摘要缺少精确数字时，再按返回的 seq_ranges 调用 read_chat_history 展开原文。"""
 
     query: LongQuery | Literal[""] = ""
     kind: MemoryKind | None = None
     category: ShortText | None = None
-    limit: Limit = 10
+    limit: Limit | None = None
+    include_historical: bool = False
 
     @field_validator("query", "category", mode="before")
     @classmethod

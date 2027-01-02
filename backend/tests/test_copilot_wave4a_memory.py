@@ -111,7 +111,7 @@ def test_memo_2plus1_direct_write_sensitive_words_undo_and_delete(stack):
     # Undo on a never-edited entry returns 409 NOTHING_TO_UNDO.
     assert client.post(f"{ROOT}/{core['id']}/undo").status_code == 409
 
-    # PATCH updates directly, keeps prev_content, and DELETE physically removes the row.
+    # PATCH updates directly, keeps prev_content, and DELETE retires the row.
     patched = client.patch(f"{ROOT}/{core['id']}", json={"content": "新风控：单票仓位上限 25%"})
     assert patched.status_code == 200
     assert patched.json()["prev_content"] == sensitive_text
@@ -122,7 +122,7 @@ def test_memo_2plus1_direct_write_sensitive_words_undo_and_delete(stack):
     assert deleted.json()["status"] == "deleted"
     assert client.delete(f"{ROOT}/{core['id']}").status_code == 404
 
-    # Compatibility /forget endpoint also hard-deletes; retired approval endpoints are gone.
+    # Compatibility /forget endpoint also retires the row; retired approval endpoints are gone.
     assert client.post(f"{ROOT}/{agent_row['id']}/forget").status_code == 200
     assert client.get(f"{ROOT}/{p2['id']}/merge-preview").status_code == 404
     assert client.post(f"{ROOT}/{p2['id']}/confirm", json={}).status_code == 404
@@ -135,7 +135,7 @@ def test_migration_012_migrates_legacy_tables_and_rows(stack):
         conn.execute("CREATE TABLE copilot_schema_migration(version text PRIMARY KEY)")
         for path in sorted(Path("backend/copilot/migrations").glob("*.sql")):
             if path.name.startswith("012_"):
-                continue
+                break
             conn.execute(path.read_text(encoding="utf-8"))
             conn.execute("INSERT INTO copilot_schema_migration VALUES (%s)", (path.name,))
         parent_id = conn.execute(
@@ -175,7 +175,7 @@ def test_migration_012_migrates_legacy_tables_and_rows(stack):
             """
         )
 
-    assert db.migrate() == ["012_wave4_schema_slimming.sql"]
+    assert db.migrate() == ["012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"]
 
     with db.connect() as conn:
         rows = conn.execute("SELECT kind, status, content, seq_ranges FROM memory_document ORDER BY content").fetchall()
@@ -279,7 +279,11 @@ def test_dreaming_v2_debounce_prewarm_failure_and_structured_outputs(stack, monk
     assert len(by_kind["profile"]) == 1
     assert "自由现金流" in by_kind["profile"][0]["content"]
     assert [it["content"] for it in by_kind["core"]] == ["PE 与自由现金流并重"]
-    assert by_kind["core"][0]["prev_content"] == "只看 PE 不看现金流"
+    assert by_kind["core"][0]["can_undo"] and "prev_content" not in by_kind["core"][0]
+    archived = {
+        row["content"] for row in memory.search(kind="core", include_historical=True)["items"] if row["invalid_at"]
+    }
+    assert archived == {existing_core["content"], to_delete["content"]}
     assert len(by_kind["episode"]) == 1
     assert by_kind["episode"][0]["seq_ranges"] == [[1, 8]]
 
@@ -366,7 +370,7 @@ def test_episode_hybrid_search_rerank_and_fts_fallback(stack, monkeypatch):
     assert res["reranked"] is True
     assert res["items"][0]["id"] == ep2["id"]  # reranker promoted 自由现金流 item
     assert res["items"][0]["seq_ranges"] == [[20, 26]]
-    assert "can_undo" in res["items"][0] and "prev_content" in res["items"][0]
+    assert "can_undo" in res["items"][0] and "prev_content" not in res["items"][0]
 
     # Without reranker, semantic cosine distance ranks 电池产能 episode #1.
     memory.reranker = None
