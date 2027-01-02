@@ -210,10 +210,7 @@ def test_toolbox_five_tools_discovery_execution_and_truncation(stack):
         "goal_list",
         "task_dispatch",
         "start_stock_research",
-        "continue_research",
-        "cancel_research",
         "get_research_status",
-        "list_research_reports",
         "read_research_report",
     }
 
@@ -323,7 +320,7 @@ def test_pre_tool_guardrail_fail_closed_and_paired_self_healing(tmp_path, databa
         service.close()
 
 
-def test_sse_withholds_unsupported_financial_chunks(tmp_path, database_url, monkeypatch):
+def test_sse_streams_model_chunks_separately_from_facts(tmp_path, database_url, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("RESEARCH_DEEPSEEK_API_KEY", raising=False)
 
@@ -347,11 +344,11 @@ def test_sse_withholds_unsupported_financial_chunks(tmp_path, database_url, monk
             assert resp.status_code == 200
             events = _parse_sse(resp.text)
             token_chunks = [data["delta"] for ev, data in events if ev == "token"]
-            assert '暂未查到' in ''.join(token_chunks) and '稳健' not in resp.text
+            assert token_chunks == chunks
             assert [ev for ev, _ in events if ev == "replace"] == []
 
             cards = [data for ev, data in events if ev == "card"]
-            assert len(cards) == 1
+            assert len(cards) == 1 and not cards[0]["facts"]
             assert cards[0]["disclaimer"] == DISCLAIMER
 
             dones = [data for ev, data in events if ev == "done"]
@@ -586,7 +583,7 @@ def test_deerflow_fingerprint_loop_detection_and_langgraph_retry_policy(tmp_path
             assert loop_llm.saw_warning is True
             assert loop_llm.wrap_up_tools == []
             assert loop_llm.calls == 4  # 3 tool attempts + 1 tool-free graceful wrap-up
-            assert "暂未查到" in tokens and "完成总结" not in tokens
+            assert "完成总结" in tokens
     finally:
         svc_loop.close()
 
@@ -721,7 +718,7 @@ def test_anti_shortcut_single_schema_true_streaming_and_graceful_wrap_up(tmp_pat
             assert step_llm.calls[1]["tools_len"] == len(export_openai_tool_schemas())
             assert step_llm.calls[2]["tools_len"] == 0
             assert "已达到本轮工具查询上限" in step_llm.calls[2]["last_msg"]
-            assert "暂未查到" in tokens and "优雅总结" not in tokens
+            assert "优雅总结" in tokens
     finally:
         svc_wrap.close()
 

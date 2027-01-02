@@ -7,7 +7,7 @@ import test_copilot_p4_wave1 as wave
 
 from backend.copilot.deadline import deadline_monotonic, remaining
 from backend.copilot.disclosures import store
-from backend.copilot.evidence import decimal_match, publish_text, session_window
+from backend.copilot.evidence import decimal_match, period_matches, session_window
 from backend.copilot.pdf_worker import cash_cells, parse_pdf
 from backend.copilot.research_sources import ANN, topic, visible
 from backend.copilot.sources import Listing
@@ -45,12 +45,6 @@ def test_deadline():
             remaining(2)
     finally:
         deadline_monotonic.reset(token)
-
-
-@pytest.mark.parametrize("q,draft", [("那它呢", "营收增长37%"), ("你好", "建议买入"), ("收入", "已经投产")])
-def test_reject(q, draft):
-    assert draft not in publish_text(q, draft, [], None)[0]
-    assert publish_text("你好", "你好呀！", [], None)[0] == "你好呀！"
 
 
 stack = wave.stack
@@ -132,12 +126,16 @@ def test_chat_tool_draft_and_wrong_issuer(stack):
     stream = client.post(
         "/api/copilot/chat/stream", json={"message": "300750 营收同比？", "conversation_id": "guard"}
     ).text
-    assert "event: done" in stream and "37%" not in stream and "暂未查到" in stream
+    from test_copilot_p4_wave3 import _parse_sse
+
+    events = _parse_sse(stream)
+    assert [data["delta"] for name, data in events if name == "token"] == ["营收增长37%"] * 2
+    assert "37%" not in str(dict(events)["card"]["facts"])
     with s.database.connect() as db:
         rows = db.execute(
             "select content from chat_entry where entry_type in ('assistant_tool_call','assistant_final') order by seq"
         ).fetchall()
-        assert len(rows) == 2 and rows[0]["content"] == "" and "37%" not in rows[-1]["content"]
+        assert len(rows) == 2 and rows[0]["content"] == "" and rows[-1]["content"] == "营收增长37%" * 2
 
 
 def test_verified_inputs():
@@ -175,14 +173,12 @@ def test_verified_inputs():
         "2025Q1营收",
         "2025年母公司利润",
         "2025年单季营收",
-        "2025年营收同比",
         "2025年利润环比",
     ],
 )
 def test_basis_and_period(question):
-    fact = "300750.SZ（宁德时代）2025-09-30 营收 12元，归母净利润 5元，归母净利润同比 1%"
-    assert publish_text(question, "草稿", [fact], "300750.SZ")[1] == []
-    assert publish_text("2025年三季报营收", "草稿", [fact], "300750.SZ")[1] == [fact]
+    assert not period_matches(question, "2025-09-30")
+    assert period_matches("2025年三季报营收", "2025-09-30")
 
 
 @pytest.mark.parametrize("tool", ["search_announcements", "get_market_news", "get_watchlist_brief"])
@@ -217,7 +213,7 @@ def test_review_public_facts(tool):
             facts,
             refs,
         )
-        return publish_text("300750 公告快讯异动", "营收增长37%", facts, sym, refs)[0]
+        return "".join(facts)
 
     assert "扩产" in answer(item) and "37%" not in answer(item)
     assert "扩产" not in answer({**item, "symbol": "600519.SH"})
@@ -457,9 +453,9 @@ def test_review_real_news_shape():
         "published_at": END.isoformat(),
     }
     facts, refs = next(public_facts("get_market_news", {"items": [item]}))
-    assert "拟扩产" in publish_text("最新快讯", "草稿", [facts], "300750.SZ", refs, "宁德时代")[0]
-    assert "拟扩产" not in publish_text("最新快讯", "草稿", [facts], "600519.SH", refs, "贵州茅台")[0]
-    assert "草稿" not in publish_text("最新快讯", "草稿", [], None)[0]
+    assert "拟扩产" in facts
+    assert refs[0]["source_url"] == item["source_url"]
+    assert refs[0]["published_at"] == item["published_at"]
 
 
 def test_review_brief_placeholder():

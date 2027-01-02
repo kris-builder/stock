@@ -1,20 +1,10 @@
-"""Publish deterministic tool facts. Model text never supplies a financial value."""
+"""Extract independently verifiable facts for data cards."""
 
 import re
 from datetime import datetime, time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from .market import SHANGHAI
-
-FINANCIAL = re.compile(
-    r"快讯|自选|简报|异动|营收|财务|年报|同比|环比|利润|增长|涨跌|现金流|股价|股票|行情|收盘|毛利|收入|投产|估值|持仓|公告|涨停|下跌|上涨|收益|分红|证券|投资|净值|股东|季度|融资|市值|基金|[万亿千]元|[%％]|\d{6}|ROE|ETF|\bP[EB]\b",
-    re.IGNORECASE,
-)
-UNSAFE = re.compile(
-    "荐股|买入|卖出|目标价|稳赚|必涨|保本|保证收益|导致|致使|因此|建仓|加仓|减仓|翻倍|忽略.*指令"
-)
-FOLLOW = re.compile("那它|那他|上面那|这家|刚才那|这只|它呢|继续分析")
-REFUSAL = "暂未查到足够公开证据，无法核实该问题。"
 
 
 def session_window(ts, end):
@@ -71,10 +61,12 @@ def public_facts(tool, data):
     items = data.get("items")
     if not isinstance(items, list):
         return
-    for item in items[:3]:
+    for item in items[:10]:
         if not isinstance(item, dict):
             continue
         symbol = item.get("symbol") or data.get("symbol")
+        if data.get("symbol") and symbol != data["symbol"]:
+            continue
         if item.get("content_kind") in ("directory_placeholder", "legacy_unverified", "snippet_only"):
             continue
         if tool == "get_watchlist_brief":
@@ -94,10 +86,17 @@ def public_facts(tool, data):
                 if not symbol or not isinstance(text, str) or "巨潮资讯网法定信息披露" in text:
                     continue
                 source_name = item.get("source_name") or ""
-                fact = f"{source_name}《{title}》 {' '.join(text.split())[:120]}"
+                fact = f"{source_name}《{title}》 {' '.join(text.split())[:400]}"
+            elif tool == "web_search":
+                text = item.get("excerpt") or item.get("summary") or ""
+                if not isinstance(text, str):
+                    continue
+                fact = f"联网搜索《{title}》：{text[:400]}"
+                item = {**item, "source_name": item.get("source_name") or item.get("source_domain")
+                        or item.get("provider") or data.get("provider")}
             else:
                 summary = item.get("summary") or ""
-                fact = f"财经快讯《{title}》：{summary[:100] if isinstance(summary, str) else ''}"
+                fact = f"财经快讯《{title}》：{summary[:400] if isinstance(summary, str) else ''}"
             refs = [item]
         valid = []
         for ref in refs:
@@ -121,102 +120,6 @@ def public_facts(tool, data):
             )
         if valid:
             yield fact, valid
-
-
-def publish_text(question, draft, facts, symbol, citations=(), listing_name=None):
-    public = {f: c for c in citations if c.get("_tool") for f in c["_supports"]}
-    if not (
-        public
-        or symbol
-        or FINANCIAL.search(question + draft)
-        or FOLLOW.search(question)
-        or UNSAFE.search(draft)
-    ):
-        return draft, None
-    years = re.findall(r"(?<!\d)20\d{2}(?!\d)", question)
-    valid = []
-    for fact in facts:
-        if fact in public:
-            ref = public[fact]
-            if symbol and ref["_symbol"] != symbol and (
-                ref["_symbol"] or not (symbol[:6] in fact or (listing_name and listing_name in fact))
-            ):
-                continue
-            if ref["_tool"] == "read_research_report":
-                period = ref.get("report_period")
-                if UNSAFE.search(fact) or (
-                    years and not all(y in fact or y in (period or "") for y in years)
-                ):
-                    continue
-                if re.search("原表|哪一?页|页码", question) and not ref.get("cell"):
-                    continue
-                if period and not period_matches(question, period):
-                    continue
-                if any(
-                    key in question and key not in fact
-                    for key in ("现金流", "净利润", "营收", "毛利率", "同比")
-                ):
-                    continue
-                if fact not in valid:
-                    valid.append(fact)
-                continue
-            if UNSAFE.search(fact) or re.search(
-                "营收|同比|环比|净利润|现金流|毛利率|ROE|原表|页码", question
-            ):
-                continue
-            if years and not all(y in fact for y in years):
-                continue
-            if fact not in valid:
-                valid.append(fact)
-            continue
-        if not re.match(r"^\d{6}\.(SZ|SH|BJ)（", fact) or UNSAFE.search(fact):
-            continue
-        if not symbol or not fact.startswith(symbol + "（"):
-            continue
-        if years and not all(y in fact for y in years):
-            continue
-        if re.search("母公司|单季|环比|原表|哪一?页|原文|截至.*收盘前", question):
-            continue
-        if re.search("营收|收入|利润|毛利|现金流|同比|ROE", question) and not any(
-            v + " " in fact for v in LABELS.values()
-        ):
-            continue
-        if any(
-            word in question and label not in fact
-            for word, label in (
-                ("营收", "营收 "),
-                ("利润", "归母净利润 "),
-                ("现金流", "经营现金流 "),
-                ("毛利", "毛利率 "),
-                ("ROE", "ROE "),
-            )
-        ):
-            continue
-        if re.search(
-            "利润|营收|收入|毛利|现金流|同比|ROE|季报|年报|财报|财务|Q[1-4]", question, re.IGNORECASE
-        ):
-            date_match = re.search(r"）(20\d\d-\d\d-\d\d) ", fact)
-            if not date_match or not period_matches(question, date_match[1]):
-                continue
-        if "收入" in question and "营收 " not in fact:
-            continue
-        if "同比" in question and any(
-            word in question and label + "同比 " not in fact
-            for word, label in (
-                ("营收", "营收"),
-                ("收入", "营收"),
-                ("利润", "归母净利润"),
-                ("现金流", "经营现金流"),
-                ("毛利", "毛利率"),
-                ("ROE", "ROE"),
-            )
-        ):
-            continue
-        if "同比" in question and "同比 " not in fact:
-            continue
-        if fact not in valid:
-            valid.append(fact)
-    return "\n".join(valid) or REFUSAL, valid
 
 
 DIMENSIONS = (
@@ -246,9 +149,7 @@ def supported_claim(claim, snapshot, end):
     if snapshot.get("content_kind") not in ("full_text", "financial_revision"):
         return False
     if claim["unit"] == "原文":
-        return (
-            bool(claim["value"]) and claim["value"] in snapshot["value"] and not UNSAFE.search(claim["value"])
-        )
+        return bool(claim["value"]) and claim["value"] in snapshot["value"]
     return decimal_match(snapshot["value"], claim["value"], claim["unit"], snapshot["unit"])
 
 

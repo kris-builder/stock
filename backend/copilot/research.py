@@ -1,4 +1,3 @@
-import re
 from datetime import datetime, timedelta
 
 from fastapi.encoders import jsonable_encoder
@@ -10,7 +9,6 @@ from .goals import digest, missing, uid
 from .research_budget import PRICING, Budget, balance, limits, research_owner_lock
 from .research_graph import execute_graph
 from .research_sources import SH, TOOLS
-from .research_tools import CANCEL_REQUEST
 from .tasks import event, now
 
 
@@ -185,22 +183,19 @@ class Research(Budget):
 
             lock(c, owner)
             research_owner_lock(c, owner)
-            message = ""
             if context:
-                row = (
-                    c.execute(
-                        """select e.content,e.payload_json->>'symbol' symbol from chat_entry e join chat_run_lease l
-                  using(conversation_id,turn_id) where e.conversation_id=%s and e.turn_id=%s and l.owner_id=%s
-                  and e.entry_type='user_message'""",
-                        (context.conversation_id, context.turn_id, owner),
-                    ).fetchone()
-                    or missing()
-                )
+                # Keep the server-bound turn and ownership checks independent of message text.
+                if not c.execute(
+                    """select 1 from chat_entry e join chat_run_lease l using(conversation_id,turn_id)
+                       where e.conversation_id=%s and e.turn_id=%s and l.owner_id=%s
+                       and e.entry_type='user_message'""",
+                    (context.conversation_id, context.turn_id, owner),
+                ).fetchone():
+                    missing()
                 check_context(c, context)
-                message = row["content"] + " " + (row["symbol"] or "")
             if key and (result := replay(c)):
                 return result
-            result = self.change(c, owner, action, id, data, context, message)
+            result = self.change(c, owner, action, id, data, context)
             if context:
                 check_context(c, context)
             if key:
@@ -210,7 +205,7 @@ class Research(Budget):
                 )
             return result
 
-    def change(self, c, owner, action, id, data, context=None, message=""):
+    def change(self, c, owner, action, id, data, context=None):
         editable = {"questions", "scope", "budget", "objective", "focus_areas"}
         if action in ("create", "continue"):
             refresh = context and data.pop("force_refresh", False)
@@ -233,28 +228,6 @@ class Research(Budget):
             if context:
                 spec["_origin_conversation_id"] = context.conversation_id
                 spec["_refresh"] = bool(refresh)
-                if action == "create":
-                    listing = c.execute(
-                        "select name from symbol_catalog where symbol=%s",
-                        (data["symbol"],),
-                    ).fetchone()
-                    if data["symbol"][:6] not in message and not (
-                        listing and listing["name"] in message
-                    ):
-                        return {"status": "clarify"}
-                if (
-                    action == "continue"
-                    and re.search("新公告|最新披露|重查一版", message)
-                    and not re.search(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", message)
-                ):
-                    cut = now(c)
-                    spec["as_of_mode"] = "explicit"
-                    spec["_refresh"] = True
-                if not re.search(
-                    "研究|调研|核验|跨期|竞争|持续|对比|多期|冲突|分析|追加|重查|更新|再查|调查|方案|续研|追查|重做|查一版",
-                    message,
-                ):
-                    return {"status": "ordinary"}
                 # Reuse before creating a new chat draft, including when daily limits are exhausted.
                 request = {
                     "owner_id": owner,
@@ -284,7 +257,7 @@ class Research(Budget):
                 (owner, p["id"], PRICING),
             )
             if context:
-                return self.start(c, p, context, message)
+                return self.start(c, p, context)
             return view(p)
         if action in ("edit", "start"):
             p = owned(c, "research_plan", owner, id, for_update=action == "edit")
@@ -327,27 +300,6 @@ class Research(Budget):
         if action == "cancel":
             if data:
                 invalid()
-            if context:
-                if not CANCEL_REQUEST.search(message) or re.search(
-                    "不要停|别停|不要取消|别取消|不用停|暂不|先别|不想停", message
-                ):
-                    return {"status": "clarify"}
-                if str(id) not in message:
-                    targets = c.execute(
-                        """with named as (select symbol from symbol_catalog
-                             where strpos(%s,name)>0 or strpos(%s,code)>0)
-                        select r.task_id from research_run r join background_task t on t.id=r.task_id
-                        where r.owner_id=%s and t.status in ('pending','running')
-                          and (r.symbol in (select symbol from named)
-                               or (not exists(select from named) and t.conversation_id=%s))""",
-                        (message, message, owner, context.conversation_id),
-                    ).fetchall()
-                    if t["status"] in ("pending", "running") and [
-                        x["task_id"] for x in targets
-                    ] != [t["id"]]:
-                        return {"status": "clarify"}
-                self.tasks._cancel(c, t)
-                return {"task_id": t["id"]}
             return self.tasks._cancel(c, t)
         if action == "retry":
             if t["status"] != "failed":
@@ -486,7 +438,7 @@ class Research(Budget):
                 continue
             return {"task_id": t["id"]}
 
-    def start(self, c, p, context=None, message=""):
+    def start(self, c, p, context=None):
         owner, v, spec = p["owner_id"], p["version"], p["spec"]
         key = f"~plan_start~:{p['id']}:{v}"
         prior = c.execute(
@@ -512,14 +464,6 @@ class Research(Budget):
                     "custom": {"quick", "deep", "custom"},
                 }.get(policy.max_depth, set())
                 or "public_web_search" in spec["scope"]
-                or re.search(
-                    "先别|不要|别跑|只给|只要方案|暂不|不启动|不执行|不委派|不调研|不研究|别启动|仅.*方案",
-                    message,
-                )
-                or (
-                    spec.get("_refresh")
-                    and not re.search("重查|重新|刷新|更新|新公告|最新披露", message)
-                )
             ):
                 return {
                     "status": "needs_confirmation",
@@ -792,45 +736,16 @@ class Research(Budget):
     def tool(self, ctx, name, args):
         owner = ctx.owner_id
         if name == "read_research_report":
-            data = self.report_page(owner, **args)
-            with self.db.connect() as c:
-                source = c.execute(
-                    """select content from chat_entry where conversation_id=%s and turn_id=%s
-                    and entry_type='user_message'""",
-                    (ctx.conversation_id, ctx.turn_id),
-                ).fetchone()
-                if (
-                    source
-                    and re.search("它的|刚才|那份|这份", source["content"])
-                    and args["report_id"] not in source["content"]
-                ):
-                    recent = self.service.chat_store.recent_research(
-                        c, owner, ctx.conversation_id
-                    )
-                    choices = [x for x in recent if x["report_id"]]
-                    if len(choices) > 1:
-                        named = c.execute(
-                            """select symbol from symbol_catalog where symbol=any(%s)
-                            and (strpos(%s,name)>0 or strpos(%s,code)>0)""",
-                            (
-                                [x["symbol"] for x in choices],
-                                source["content"],
-                                source["content"],
-                            ),
-                        ).fetchall()
-                        matches = [
-                            x["report_id"]
-                            for x in choices
-                            if {"symbol": x["symbol"]} in named
-                        ]
-                        if matches != [uid(args["report_id"])]:
-                            return {"status": "clarify"}
-            return data
+            return self.report_page(owner, **args)
         if name == "get_research_status" and "task_id" in args:
             return self.task_card(self.read(owner, "tasks", args["task_id"]))
-        if name in ("get_research_status", "list_research_reports"):
-            tasks = name == "get_research_status"
-            rows = self.list(owner, "tasks" if tasks else "reports", **args)["items"]
+        if name == "get_research_status":
+            kind = args.get("kind", "tasks")
+            tasks = kind == "tasks"
+            filters = ("symbol", "status") if tasks else ("symbol", "from_date", "to_date")
+            rows = self.list(
+                owner, kind, args["limit"], args["page"], **{k: args[k] for k in filters if k in args}
+            )["items"]
             return {
                 "items": [
                     self.task_card(x)
@@ -841,18 +756,13 @@ class Research(Budget):
                 "page": args["page"],
                 "limit": args["limit"],
             }
-        action = {
-            "start_stock_research": "create",
-            "continue_research": "continue",
-            "cancel_research": "cancel",
-        }[name]
+        if name != "start_stock_research":
+            invalid("INVALID_REQUEST")
         key = "~call~:" + digest([ctx.conversation_id, ctx.turn_id, ctx.tool_call_id])
-        target = args.pop("parent_report_id", None) or args.pop("task_id", None)
-        if action == "continue" and not args.get("questions"):
-            invalid()
-        if action != "cancel":
-            args.setdefault("scope", list(TOOLS[:-1]))
-        result = self.write(owner, action, target, args, key, context=ctx)
+        data = {"scope": list(TOOLS[:-1]), **args}
+        parent = data.pop("parent_report_id", None)
+        action = "continue" if parent is not None else "create"
+        result = self.write(owner, action, parent, data, key, context=ctx)
         if "task_id" in result:
             card = self.task_card(self.read(owner, "tasks", result["task_id"]))
             if card.get("report_id"):

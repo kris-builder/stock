@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 from backend.copilot.models import MarketError
 
-from .evidence import UNSAFE, session_window
+from .evidence import session_window
 from .goals import digest
 from .research_budget import Exhausted, Lost
 from .research_sources import (
@@ -68,9 +68,7 @@ def save(engine, t, r, key, phase, q, source, version, items, detail):
             )
             if not visible(ts, r["as_of"], precision):
                 continue
-            if item.get("symbol", r["symbol"]) != r["symbol"] or UNSAFE.search(
-                item["title"] + item.get("excerpt", "")
-            ):
+            if item.get("symbol", r["symbol"]) != r["symbol"]:
                 continue
 
             content = jsonable_encoder(

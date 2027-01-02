@@ -291,12 +291,9 @@ TOOL_REGISTRY = {
     "goal_create": Tool(GoalCreate, "正在创建目标", "goal", write=True),
     "goal_update": Tool(GoalUpdate, "正在修改目标", "goal", write=True),
     "task_dispatch": Tool(TaskDispatch, "正在派发后台任务", "goal", write=True),
-    "get_research_status": _research_tool(research_tools.get_research_status, "正在查找研究任务"),
-    "list_research_reports": _research_tool(research_tools.list_research_reports, "正在查找已有报告"),
+    "get_research_status": _research_tool(research_tools.get_research_status, "正在查找研究任务或报告"),
     "read_research_report": _research_tool(research_tools.read_research_report, "正在核验报告章节"),
     "start_stock_research": _research_tool(research_tools.start_stock_research, "正在委派研究"),
-    "continue_research": _research_tool(research_tools.continue_research, "正在追加调查"),
-    "cancel_research": _research_tool(research_tools.cancel_research, "正在请求停止"),
 }
 TOOL_LABELS = {name: tool.label for name, tool in TOOL_REGISTRY.items()}
 ALLOWED_TOOLS = frozenset(TOOL_REGISTRY)
