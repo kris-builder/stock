@@ -64,7 +64,7 @@ Content = Annotated[str, _text(12000)]
 IsoDate = Annotated[str, StringConstraints(strip_whitespace=True), AfterValidator(_iso_date), Field(json_schema_extra={"format": "date"})]
 OptionalDate = Annotated[IsoDate | None, BeforeValidator(_blank_to_none)]
 Limit = Annotated[int, Field(ge=1, le=50)]
-MemoryKind = Literal["daily", "core", "profile"]
+MemoryKind = Literal["profile", "core", "episode"]
 MAX_SEQ = 2**63 - 1
 
 
@@ -172,15 +172,24 @@ class SearchHistory(DateRange):
 
 
 class ReadHistory(ToolArgs):
-    """Browse earlier messages by sequence. Without cursors, prefer history before the active epoch."""
+    """Browse earlier messages by closed sequence range (start_seq/end_seq), exact turn_id, or open cursors (after_seq/before_seq)."""
 
     before_seq: Annotated[int | None, BeforeValidator(_blank_to_none)] = Field(None, ge=1, le=MAX_SEQ)
     after_seq: Annotated[int | None, BeforeValidator(_blank_to_none)] = Field(None, ge=0, le=MAX_SEQ)
+    start_seq: Annotated[int | None, BeforeValidator(_blank_to_none)] = Field(None, ge=1, le=MAX_SEQ)
+    end_seq: Annotated[int | None, BeforeValidator(_blank_to_none)] = Field(None, ge=1, le=MAX_SEQ)
+    turn_id: Annotated[str | None, BeforeValidator(_blank_to_none)] = Field(None, min_length=1, max_length=128)
     limit: Limit = 20
+
+    @model_validator(mode="after")
+    def ordered_seq(self):
+        if self.start_seq is not None and self.end_seq is not None and self.start_seq > self.end_seq:
+            raise ValueError("start_seq must be <= end_seq")
+        return self
 
 
 class MemorySearch(ToolArgs):
-    """Search active personal memories before writing or relying on an earlier preference."""
+    """Search active personal memories (profile/core/episode). 摘要够用即停；仅当用户追问具体原话、反驳细节或摘要缺少精确数字时，再按返回的 seq_ranges 调用 read_chat_history 展开原文。"""
 
     query: LongQuery | Literal[""] = ""
     kind: MemoryKind | None = None
@@ -196,25 +205,28 @@ class MemorySearch(ToolArgs):
 
 
 class MemoryWrite(ToolArgs):
-    """Record a durable user fact or daily experience. Quote explicit statements verbatim."""
+    """Record a durable profile, core rule, or high-value episode memory directly."""
 
     kind: MemoryKind
     content: Content
+    title: ShortText | Literal[""] = ""
     category: ShortText = "general"
-    basis: Literal["explicit_user_statement", "inferred"] = "inferred"
+    basis: Literal["explicit_user_statement", "inferred"] = "explicit_user_statement"
 
 
 class MemoryForget(ToolArgs):
-    """Stop using a memory when the user explicitly asks to forget it."""
+    """Delete a memory entry when the user explicitly asks to remove or forget it."""
 
     memory_id: Annotated[str, _text(36)]
-    expected_version: int
+    expected_version: int | None = None
 
 
 class MemoryUpdate(MemoryForget):
-    """Propose a correction using the current memory version."""
+    """Update an existing memory directly (previous content is kept for single-step undo)."""
 
     content: Content
+    title: ShortText | None = None
+    category: ShortText | None = None
 
 
 class GoalList(ToolArgs):

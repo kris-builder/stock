@@ -56,27 +56,22 @@ MemoryText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 
 
 class MemoryCreate(BaseModel):
-    kind: Literal["profile", "core", "daily"]
+    kind: Literal["profile", "core", "episode"]
     content: MemoryText
     category: DisplayText = "general"
     title: DisplayText | Literal[""] = ""
+    seq_ranges: list[list[StrictInt]] = []
+    day_date: date | None = None
 
 
 class MemoryVersion(BaseModel):
     expected_version: StrictInt | None = None
 
 
-class MemoryReject(BaseModel):
-    expected_version: StrictInt
-
-
 class MemoryPatch(MemoryVersion):
     content: MemoryText
-
-
-class MemoryConfirm(MemoryVersion):
-    expected_base_version: StrictInt | None = None
-    final_content: MemoryText | None = None
+    title: DisplayText | Literal[""] | None = None
+    category: DisplayText | None = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -333,10 +328,9 @@ def create_copilot_router() -> APIRouter:
     @router.get("/memory")
     def memories(
         service: Service, owner: Owner, q: Annotated[str, Query(max_length=500, pattern=r"^[^\x00]*$")] = "",
-        kind: Literal["profile", "core", "daily"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        kind: Literal["profile", "core", "episode"] | None = None, category: DisplayText | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
     ):
-        return service.memory_store.search(owner, query=q, kind=kind, category=category, limit=limit,
-                                           include_candidates=True)
+        return service.memory_store.search(owner, query=q, kind=kind, category=category, limit=limit)
 
     @router.post("/memory", status_code=201)
     def create_memory(payload: MemoryCreate, service: Service, owner: Owner, key: IdempotencyKey = None):
@@ -344,28 +338,21 @@ def create_copilot_router() -> APIRouter:
 
     @router.patch("/memory/{memory_id}")
     def update_memory(memory_id: str, payload: MemoryPatch, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.memory_store.write("update", payload.model_dump(), memory_id=memory_id,
+        return service.memory_store.write("update", payload.model_dump(exclude_none=True), memory_id=memory_id,
                                           owner=owner, key=idempotency_key(key))
 
-    @router.get("/memory/{memory_id}/merge-preview")
-    def preview_memory_merge(memory_id: str, service: Service, owner: Owner):
-        return service.memory_store.merge_preview(memory_id, owner)
+    @router.delete("/memory/{memory_id}")
+    def delete_memory(memory_id: str, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.memory_store.write("delete", {}, memory_id=memory_id, owner=owner, key=idempotency_key(key))
 
-    @router.post("/memory/{memory_id}/confirm")
-    def confirm_memory(memory_id: str, payload: MemoryConfirm, service: Service, owner: Owner, key: IdempotencyKey = None):
-        return service.memory_store.write("confirm", payload.model_dump(), memory_id=memory_id,
-                                          owner=owner, key=idempotency_key(key))
-
-    @router.post("/memory/{memory_id}/reject")
-    def reject_memory(memory_id: str, payload: MemoryReject, service: Service, owner: Owner,
-                      key: IdempotencyKey = None):
-        return service.memory_store.write("reject", payload.model_dump(), memory_id=memory_id,
-                                          owner=owner, key=idempotency_key(key))
+    @router.post("/memory/{memory_id}/undo")
+    def undo_memory(memory_id: str, service: Service, owner: Owner, key: IdempotencyKey = None):
+        return service.memory_store.undo(memory_id, owner=owner, key=idempotency_key(key))
 
     @router.post("/memory/{memory_id}/forget")
     def forget_memory(memory_id: str, service: Service, owner: Owner, payload: MemoryVersion | None = None,
                       key: IdempotencyKey = None):
-        return service.memory_store.write("forget", payload.model_dump() if payload else {},
+        return service.memory_store.write("delete", payload.model_dump(exclude_none=True) if payload else {},
                                           memory_id=memory_id, owner=owner, key=idempotency_key(key))
 
     @router.post("/memory/dreaming/run")

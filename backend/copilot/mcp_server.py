@@ -233,11 +233,9 @@ class CopilotToolbox:
             elif tool_name == "memory_search":
                 data = self.service.memory_store.search(context.owner_id, **args)
             else:
-                action = {"memory_write": "create", "memory_update": "update", "memory_forget": "forget"}[tool_name]
+                action = {"memory_write": "create", "memory_update": "update", "memory_forget": "delete"}[tool_name]
                 memory_id = args.pop("memory_id", None)
                 data = self.service.memory_store.write(action, args, memory_id=memory_id, context=context)
-                if data["status"] == "forgotten":
-                    data = {key: data[key] for key in ("id", "version", "status")}
         elif tool_name in HISTORY_TOOLS:
             if context is None:
                 raise ValueError("A server-bound conversation is required")

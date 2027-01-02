@@ -151,6 +151,7 @@ def test_history_dates_turn_dedup_and_isolation(stack, monkeypatch):
     for kwargs in ({"query": "读书计划"}, {"start_date": "2026-11-01", "end_date": "2026-11-01"},
                    {"query": "读书", "start_date": "2026-11-01", "end_date": "2026-11-30"}):
         hit, = search(**kwargs)
+        assert isinstance(hit["seq"], int) and hit["seq"] >= 1
         assert hit["day_date"] == "2026-11-01"
         assert hit["user_utterance"] == "周末的读书计划"
         assert hit["assistant_view"] == "读书计划可以每周复盘"
