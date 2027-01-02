@@ -6,7 +6,7 @@ import os
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import time as day_time
 from decimal import Decimal
@@ -45,6 +45,8 @@ from .tasks import digest, now
 
 class ResearchState(TypedDict, total=False):
     run: dict
+    completed: list[str]
+    steps_left: int | None
     questions: list[tuple[str, int]]
     pending_questions: list[tuple[str, list[str]]]
     duplicate: bool
@@ -61,8 +63,6 @@ class _Context:
     llm: LLMProvider | None
     max_rounds: int
     deadline: float
-    completed: set[str] = field(default_factory=set)
-    steps_left: int | None = None
 
     async def call(self, fn, *args, **kwargs):
         # Bind the run budget in each node before to_thread copies its context.
@@ -297,7 +297,7 @@ def assemble(state, rows, errors):
                 m = item["metric"]
                 from .evidence import render_metrics
 
-                fact = render_metrics(r["symbol"], m, refs[eid], r["as_of"])
+                fact = render_metrics(r["symbol"], m, refs[eid], stamp(r["as_of"]))
                 if not fact:
                     raise PermissionError("invalid metric")
                 if m["divergent"]:
@@ -498,8 +498,7 @@ def _snapshot(ctx, stage, progress):
             if x.get("status") == "failed"
         ]
         if stage == "gather" and "budget" in run["spec"]:
-            ctx.completed = {x["step_key"] for x in steps if x.get("step_key")}
-            ctx.steps_left = balance(c, run)["remaining"]["steps"]
+            run["steps_left"] = balance(c, run)["remaining"]["steps"]
     return run, rows, errors
 
 
@@ -508,6 +507,12 @@ async def gather(state: ResearchState, config: RunnableConfig):
     run, rows, _ = await ctx.call(_snapshot, ctx, "gather", 10)
     if end := run.get("total_deadline_at"):
         ctx.deadline = min(ctx.deadline, time.monotonic() + (end - datetime.now(SH)).total_seconds())
+    # A crash can leave committed steps ahead of the last graph checkpoint.
+    completed = list(dict.fromkeys([
+        *state.get("completed", []),
+        *(x["step_key"] for x in run.get("steps_json", []) if x.get("step_key")),
+    ]))
+    steps_left = run.get("steps_left", state.get("steps_left"))
     spec = run["spec"]
     existing = list(state.get("questions", []))
     seen = {_normalized(q) for q, _ in existing}
@@ -537,10 +542,10 @@ async def gather(state: ResearchState, config: RunnableConfig):
     exhausted = state.get("exhausted", False)
     if not exhausted:
         # Select before fan-out so concurrent sources cannot overspend one remaining step.
-        if ctx.steps_left is not None:
-            pending = [item for item in pending if _step_key(*item) not in ctx.completed]
-            exhausted = len(pending) > ctx.steps_left
-            pending = pending[:ctx.steps_left]
+        pending = [item for item in pending if _step_key(*item) not in completed]
+        if steps_left is not None:
+            exhausted = len(pending) > steps_left
+            pending = pending[:steps_left]
         results = await asyncio.gather(
             *(ctx.call(_retrieve, ctx, run, *item) for item in pending), return_exceptions=True
         )
@@ -548,8 +553,14 @@ async def gather(state: ResearchState, config: RunnableConfig):
             if isinstance(result, BaseException):
                 raise result
         exhausted = exhausted or any(results)
+        for item, skipped in zip(pending, results, strict=True):
+            if not skipped:
+                completed.append(_step_key(*item))
+                if steps_left is not None:
+                    steps_left -= 1
     return {
-        "run": run,
+        "completed": completed, "steps_left": steps_left,
+        "run": jsonable_encoder({k: run[k] for k in ("symbol", "as_of", "spec", "supplement_version")}),
         "questions": existing,
         "duplicate": duplicate,
         "exhausted": exhausted,
@@ -609,7 +620,7 @@ def _prompt(state, rows, ctx):
     spec = run["spec"]
     return {
         "symbol": run["symbol"],
-        "as_of": run["as_of"].isoformat(),
+        "as_of": stamp(run["as_of"]).isoformat(),
         "objective": spec["objective"],
         "scope": spec["scope"],
         "questions": spec["questions"],
@@ -756,7 +767,7 @@ async def report(state: ResearchState, config: RunnableConfig):
     return {}
 
 
-def _compile():
+def _compile(checkpointer=None):
     graph = StateGraph(ResearchState)
     graph.add_node("gather", gather)
     graph.add_node("reflect", reflect)
@@ -767,13 +778,13 @@ def _compile():
         "reflect", lambda s: "gather" if s["pending_questions"] else "report", ["gather", "report"]
     )
     graph.add_edge("report", END)
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 workflow = _compile()
 
 
-async def aexecute_graph(engine, t, *, max_rounds=None):
+async def aexecute_graph(engine, t, *, max_rounds=None, graph=workflow):
     try:
         rounds = max(
             1, int(max_rounds if max_rounds is not None else os.getenv("COPILOT_RESEARCH_MAX_ROUNDS", "3"))
@@ -790,14 +801,23 @@ async def aexecute_graph(engine, t, *, max_rounds=None):
     if end := t.get("execution_deadline_at"):
         ctx.deadline = min(ctx.deadline, time.monotonic() + (end - datetime.now(SH)).total_seconds())
     try:
-        return await workflow.ainvoke(
-            {"round": 0}, config={"configurable": {"ctx": ctx}, "recursion_limit": max(50, 2 * rounds + 6)}
-        )
+        config = {
+            "configurable": {"ctx": ctx, "thread_id": f"research:{t['id']}"},
+            "recursion_limit": max(50, 2 * rounds + 6),
+        }
+        initial = {"round": 0, "completed": [], "steps_left": None}
+        if graph.checkpointer is not None:
+            snapshot = await graph.aget_state(config)
+            if snapshot.created_at:
+                if not snapshot.next:
+                    return snapshot.values
+                initial = None
+        return await graph.ainvoke(initial, config=config, durability="sync" if graph.checkpointer else None)
     except Lost:
         await ctx.call(engine.tasks.advance, t)
     except PermissionError:
         await ctx.call(engine.tasks.advance, t, error="unauthorized", retryable=False)
 
 
-def execute_graph(engine, t):
-    return asyncio.run(aexecute_graph(engine, t))
+def execute_graph(engine, t, *, graph=workflow):
+    return asyncio.run(aexecute_graph(engine, t, graph=graph))

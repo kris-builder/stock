@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Protocol, TypedDict
 from uuid import uuid4
 
@@ -337,24 +337,10 @@ async def _async_iter(stream):
 class _TurnRuntime:
     turn: ChatTurn
     control: Control
-    guardrail: ToolCallGuardrail
     llm: ChatLLMProtocol | None
     tool_schemas: list[dict]
     execution_context: ToolExecutionContext
-    budget: TurnToolBudget
-    calibration: float
     expires_at: float
-    turn_usage: dict = field(default_factory=dict)
-    transient_attempts: int = 0
-    consecutive_bad_batches: int = 0
-    applied_mask_seq: int = 0
-
-    def record_usage(self, usage):
-        if not self.turn_usage:
-            self.turn_usage.update(usage)
-        else:
-            for key in TOKEN_USAGE_FIELDS:
-                self.turn_usage[key] += usage[key]
 
     async def run_sync(self, fn, *args, **kwargs):
         # to_thread copies the context. Bind only for this call, never across SSE yields.
@@ -375,6 +361,27 @@ class AgentState(TypedDict, total=False):
     step: int
     mode: str
     final_reasoning: str | None
+    tool_calls_count: int
+    call_fingerprints: dict[str, int]
+    loop_warning: str | None
+    loop_hard_stopped: bool
+    remaining_tool_budget: int
+    turn_usage: dict
+    transient_attempts: int
+    consecutive_bad_batches: int
+    applied_mask_seq: int
+    calibration: float
+
+
+def _record_usage(state, usage):
+    total = state["turn_usage"].copy()
+    if not total:
+        total.update(usage)
+    else:
+        for key in TOKEN_USAGE_FIELDS:
+            total[key] += usage[key]
+    state["turn_usage"] = total
+    get_stream_writer()({"type": "usage", "usage": total})
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -467,6 +474,7 @@ class CopilotAgent:
         tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
         max_steps: int | None = None,
         max_calls_per_turn: int | None = None,
+        checkpointer=None,
     ):
         self.toolbox = toolbox
         self.chat_store = chat_store
@@ -493,7 +501,8 @@ class CopilotAgent:
         graph.add_conditional_edges(
             "tools", lambda state: "agent" if state["mode"] == "llm" else END, ["agent", END]
         )
-        self.graph = graph.compile()
+        self.checkpointer = checkpointer
+        self.graph = graph.compile(checkpointer=checkpointer)
 
     def _resolve_llm(self) -> ChatLLMProtocol | None:
         if self.chat_llm is not None:
@@ -675,7 +684,7 @@ class CopilotAgent:
             response = await rt.run_sync(llm.chat, messages, tools)
             yield {**response, "type": "done", "content": (response.get("content") or "").strip()}
 
-    async def _model_response(self, rt, messages, tools):
+    async def _model_response(self, rt, state, messages, tools):
         writer = get_stream_writer()
         started = time.perf_counter()
         model = getattr(rt.llm, "model", type(rt.llm).__name__)
@@ -705,25 +714,25 @@ class CopilotAgent:
         except Exception as exc:
             rt.control.check()
             if deltas or partial_usage:
-                rt.record_usage(partial_usage or _usage(
+                _record_usage(state, partial_usage or _usage(
                     {"content": "".join(deltas)}, messages, tools, model, ttft_ms
                 ))
                 # Never retry a response that has already reached the client.
                 raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
             if _is_retryable_llm_error(exc):
-                rt.transient_attempts += 1
-                if rt.transient_attempts < self.max_attempts:
+                state["transient_attempts"] += 1
+                if state["transient_attempts"] < self.max_attempts:
                     raise
             logger.warning("Model unavailable (%s), using local tools", type(exc).__name__)
             return None
 
-        rt.transient_attempts = 0
+        state["transient_attempts"] = 0
         response["content"] = response.get("content") or "".join(deltas)
-        rt.record_usage(_usage(response, messages, tools, model,
+        _record_usage(state, _usage(response, messages, tools, model,
                                ttft_ms if ttft_ms is not None else int((time.perf_counter() - started) * 1000)))
         actual = response.get("actual_prompt_tokens", (response.get("usage") or {}).get("prompt_tokens"))
         if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
-            rt.calibration = min(2.5, max(0.5, actual / max(1, input_tokens(messages, tools))))
+            state["calibration"] = min(2.5, max(0.5, actual / max(1, input_tokens(messages, tools))))
         if not response.get("tool_calls"):
             if response.get("stream_complete") is False:
                 raise MarketError(502, "TURN_FAILED", "Model stream interrupted")
@@ -732,14 +741,26 @@ class CopilotAgent:
                     writer({"type": "token", "delta": chunk})
         return response
 
+    def _guard(self, state):
+        return ToolCallGuardrail(max_calls_per_turn=self.max_calls_per_turn,
+                                 policy_hook=self.tool_policy_hook).restore(state)
+
     async def _agent(self, state: AgentState, config: RunnableConfig) -> dict:
+        guard = self._guard(state)
+        result = await self._agent_step(state, config, guard)
+        return {
+            **result, **guard.snapshot(), "turn_usage": state["turn_usage"],
+            "transient_attempts": state["transient_attempts"], "calibration": state["calibration"],
+            "applied_mask_seq": state["applied_mask_seq"], "consecutive_bad_batches": state["consecutive_bad_batches"],
+        }
+
+    async def _agent_step(self, state, config, guard):
         rt: _TurnRuntime = config["configurable"]["runtime"]
         rt.control.check()
         step = state.get("step", 0)
-        guard = rt.guardrail
         wrap = (
             step >= self.max_steps or guard.loop_hard_stopped or guard.calls_exhausted
-            or rt.consecutive_bad_batches >= _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
+            or state["consecutive_bad_batches"] >= _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
         )
         if rt.llm is not None:
             messages = list(state["messages"])
@@ -748,27 +769,27 @@ class CopilotAgent:
                 messages.append({"role": "user", "content": WRAP_UP_PROMPT if wrap else warning})
             tools = [] if wrap else rt.tool_schemas
             for index, message in enumerate(messages):
-                if 0 < message.get("_mask_group_seq", 0) <= rt.applied_mask_seq:
+                if 0 < message.get("_mask_group_seq", 0) <= state["applied_mask_seq"]:
                     messages[index] = dict(message, content=message["_mask_content"])
             messages, mask_seq = await rt.run_sync(
-                self.chat_store.apply_emergency_mask, rt.turn, messages, tools, rt.calibration
+                self.chat_store.apply_emergency_mask, rt.turn, messages, tools, state["calibration"]
             )
-            rt.applied_mask_seq = max(rt.applied_mask_seq, mask_seq)
-            response = await self._model_response(rt, messages, tools)
+            state["applied_mask_seq"] = max(state["applied_mask_seq"], mask_seq)
+            response = await self._model_response(rt, state, messages, tools)
             if response is not None:
                 if response.get("tool_calls") and not wrap:
-                    return await self._tool_request(rt, response)
+                    return await self._tool_request(rt, state, response)
                 return {"pending_tool_calls": [], "final_reasoning": response.get("reasoning_content")}
         if not step and not wrap:
             return {"mode": "deterministic", "pending_tool_calls": await rt.run_sync(self._plan_deterministic, state)}
         return {"pending_tool_calls": []}
 
-    async def _tool_request(self, rt, resp):
+    async def _tool_request(self, rt, state, resp):
         raw_calls = resp["tool_calls"]
         reasoning = resp.get("reasoning_content")
         normalized = [_normalize_tool_call(call) for call in raw_calls]
         batch_error = _tool_batch_error(resp, normalized)
-        rt.consecutive_bad_batches = rt.consecutive_bad_batches + 1 if batch_error else 0
+        state["consecutive_bad_batches"] = state["consecutive_bad_batches"] + 1 if batch_error else 0
         protocol_calls = []
         assigned_ids = set()
         for call in normalized:
@@ -811,8 +832,7 @@ class CopilotAgent:
         slots = [None] * len(calls)
         approved = []
         requested = _extract_symbols_from_text(state["message"])
-        if not requested and state.get("symbol"):
-            requested.append(state["symbol"])
+        guard = self._guard(state)
         for index, call in enumerate(calls):
             rt.control.check()
             name, call_id = call["name"], call["id"]
@@ -826,7 +846,7 @@ class CopilotAgent:
                 message = {"role": "tool", "tool_call_id": call_id, "name": name,
                            "content": recovery_error(*error, call_id)}
             else:
-                decision = rt.guardrail.check(call_id, name, args, parse_error=call.get("parse_error"))
+                decision = guard.check(call_id, name, args, parse_error=call.get("parse_error"))
                 if decision.allowed:
                     approved.append((index, decision.args))
                     continue
@@ -860,7 +880,8 @@ class CopilotAgent:
 
         # Completion order is visible on SSE, protocol and persistence stay in request order.
         rt.control.check()
-        return await rt.run_sync(self._store_results, rt, state, slots)
+        result = await rt.run_sync(self._store_results, rt, state, slots)
+        return {**result, **guard.snapshot()}
 
     def _execute_one(self, rt, call, args, requested):
         name, call_id = call["name"], call["id"]
@@ -893,7 +914,7 @@ class CopilotAgent:
         return message, outcome, citations, research
 
     def _store_results(self, rt, state, slots):
-        turn, budget = rt.turn, rt.budget
+        turn, budget = rt.turn, TurnToolBudget(state["remaining_tool_budget"])
         entries, new_messages = [], []
         citations = []
         research = state.get("research")
@@ -936,7 +957,7 @@ class CopilotAgent:
                 msg.update(_mask_content=mask, _mask_group_seq=group_seq)
         return {
             "messages": new_messages, "pending_tool_calls": [], "step": state.get("step", 0) + 1,
-            "research": research, "citations": citations,
+            "research": research, "citations": citations, "remaining_tool_budget": budget.remaining,
         }
 
     def stream_chat(self, message: str, symbol=None, session_id=None, **kwargs) -> _ChatStream:
@@ -996,18 +1017,20 @@ class CopilotAgent:
                 "turn_id": turn.turn_id, "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
             })
             rt = _TurnRuntime(
-                turn=turn, control=control, turn_usage=usage,
-                guardrail=ToolCallGuardrail(max_calls_per_turn=self.max_calls_per_turn, fail_closed=True,
-                                            policy_hook=self.tool_policy_hook),
+                turn=turn, control=control,
                 llm=self._resolve_llm(), tool_schemas=self.toolbox.openai_tool_schemas(),
                 execution_context=ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, owner_id),
-                budget=TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000)),
-                calibration=turn.token_calibration, expires_at=min(expires_at, control.deadline),
+                expires_at=min(expires_at, control.deadline),
             )
-            state = AgentState(message=message, symbol=symbol, messages=turn.messages)
+            state = AgentState(
+                message=message, symbol=symbol, messages=turn.messages, step=0,
+                tool_calls_count=0, call_fingerprints={}, turn_usage={}, transient_attempts=0,
+                consecutive_bad_batches=0, applied_mask_seq=0, calibration=turn.token_calibration,
+                remaining_tool_budget=_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000),
+            )
             events = self.graph.astream(
                 state, stream_mode=["values", "custom"],
-                config={"configurable": {"runtime": rt}, "recursion_limit": max(25, self.max_steps * 2 + 6)},
+                config={"configurable": {"runtime": rt, "thread_id": f"chat:{turn.turn_id}"}, "recursion_limit": max(25, self.max_steps * 2 + 6)},
             )
             first_visible_ms = None
             async with aclosing(events):
@@ -1015,6 +1038,9 @@ class CopilotAgent:
                     control.check()
                     if kind == "values":
                         state = data
+                        usage = state["turn_usage"].copy()
+                    elif data["type"] == "usage":
+                        usage = data["usage"].copy()
                     elif data["type"] == "token":
                         if first_visible_ms is None:
                             first_visible_ms = int((time.perf_counter() - started) * 1000)
@@ -1037,7 +1063,7 @@ class CopilotAgent:
                 usage.update({key: 0 for key in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
             payload = {
                 "card": card, "symbol": symbol or _extract_symbol_from_text(message),
-                "token_calibration": rt.calibration,
+                "token_calibration": state["calibration"],
             }
             if state.get("final_reasoning") is not None:
                 payload["reasoning_content"] = state["final_reasoning"]
@@ -1063,7 +1089,14 @@ class CopilotAgent:
                 finished = True
             yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
         finally:
-            if not finished:
-                with anyio.CancelScope(shield=True):
-                    failure = ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage)
-                    await asyncio.to_thread(runs.finalize_chat_run, turn, failure)
+            with anyio.CancelScope(shield=True):
+                try:
+                    if not finished:
+                        failure = ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage)
+                        await asyncio.to_thread(runs.finalize_chat_run, turn, failure)
+                finally:
+                    if self.checkpointer is not None:
+                        try:
+                            await self.checkpointer.adelete_thread(f"chat:{turn.turn_id}")
+                        except Exception:
+                            logger.exception("Could not remove chat checkpoint %s", turn.turn_id)

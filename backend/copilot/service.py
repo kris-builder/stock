@@ -17,6 +17,7 @@ from .breakdown import FinancialBreakdown
 from .brief import EodBriefService
 from .catalog import SymbolCatalog
 from .chat_store import ChatEntryStore
+from .checkpointer import AsyncCompatiblePostgresSaver
 from .db import CopilotDatabase
 from .embeddings import Embeddings, OpenAIEmbeddings
 from .financial_source import AKShareFinancials, FinancialSource
@@ -65,6 +66,7 @@ class CopilotService:
         news_source: MarketNewsSource | None = None,
     ):
         self.database = CopilotDatabase(database_url)
+        self.checkpointer = AsyncCompatiblePostgresSaver(database_url)
         self.cache = cache if cache is not None else LocalCache()
         self.locks = locks if locks is not None else LocalLockManager()
         self.catalog = SymbolCatalog(self.database, self.cache, self.locks, catalog_source or AKShareCatalog())
@@ -132,7 +134,7 @@ class CopilotService:
             required_providers=("chat_entry", "memory", "background_task"),
         )
         self.agent = CopilotAgent(
-            self.toolbox, self.chat_store, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
+            self.toolbox, self.chat_store, checkpointer=self.checkpointer, chat_llm=chat_llm, tool_policy_hook=tool_policy_hook,
         )
         self._initialize = Lock()
         self._ready = False
@@ -153,6 +155,7 @@ class CopilotService:
         with self._initialize:
             if not self._ready:
                 self.database.migrate()
+                self.checkpointer.setup()
                 self.catalog.seed()
                 self._ready = True
         return self
@@ -217,6 +220,7 @@ class CopilotService:
         self._dreaming_worker.shutdown(wait=True)
         self.proactive.pool.shutdown(wait=True, cancel_futures=True)
         self.research.pool.shutdown(wait=False,cancel_futures=True)
+        self.checkpointer.close()
         self.database.close()
         self.cache.close()
         self.locks.close()

@@ -12,7 +12,7 @@ from backend.copilot.models import MarketError
 from .deadline import remaining, timeout_for
 from .llm_provider import OpenAICompatibleProvider
 from .research_budget import Budget, balance, hydrate_task, limits, research_owner_lock
-from .research_graph import execute_graph
+from .research_graph import _compile, execute_graph
 from .research_sources import SH, TOOLS
 from .tasks import STAGE_TEXT, cfg, digest, missing, now, uid
 
@@ -148,6 +148,7 @@ class Research(Budget):
     def __init__(self, service):
         super().__init__(service)
         self.service = service
+        self.graph = _compile(getattr(service, "checkpointer", None))
         self.tasks.validators["stock_research"] = validate
         self.tasks.handlers["stock_research"] = self.execute
 
@@ -155,12 +156,14 @@ class Research(Budget):
         try:
             with self.db.connect() as c:
                 r = self.run(c, t["id"])
+                if r and r.get("published_report_id"):
+                    return
                 if not r or not r.get("symbol") or not (r.get("spec") or {}).get("scope"):
                     invalid()
         except (MarketError, TypeError, ValueError):
             self.tasks.advance(t, error="invalid_plan", retryable=False)
             return
-        execute_graph(self, t)
+        execute_graph(self, t, graph=self.graph)
 
     def attachment(self, owner, report_id, document_id):
         from .disclosures import read_pdf

@@ -97,6 +97,7 @@ def env_stack(tmp_path):
                 yield client, service
         finally:
             service.close()
+            admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema + "_ckpt")))
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
