@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1（PR #36）与 Wave 2（PR #37，工具统一 + 3 层极简存储 + Tavily→博查双搜索 + 3 档超时）均已合入 `main`（CI 4/4 全绿）**；当前进入 **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
+- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1（PR #36）与 Wave 2（PR #37）均已合入 `main`（CI 4/4 全绿）**；**Wave 3（LangGraph 现代 `async` 主聊/3 节点真 LLM 研究重构 + 主聊 3 工具 + 极简预算/单进程异步任务）已完成并待合入 PR**，下一步进入 **Wave 4（备忘录记忆/Dreaming v2 + 关注轻提醒 + 前端瘦身）**，完整蓝图见 `.planning/backlog/repo-wide-slimming-blueprint.md`。
 - **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码与双 Redis 均已在 PR #36 彻底移除。
 
 ## 已生效的长期决策与隐性约束
@@ -18,8 +18,8 @@
 | 泛化优先、严禁点对点补丁 | 本地仅留极简高频刚需原语（行情日线、核心财报、公告目录、快讯）；一切长尾指标（如 ETF 持仓、股东、可转债等）与开放式投研问题，统一交给 **「AI 联网搜索 + 通用读 PDF/长文 + 后续可插拔外部 MCP Client + LLM」** 泛化解决。**严禁再为单个缺口手写专用适配器、CSS 特判、关键词路由或乱建表**。 |
 | 存储与 0 Redis 目标态 | **仅保留 1 个 PostgreSQL 16**（新表主键统一 `UUIDv7` `copilot_uuidv7()`）；**彻底 0 Redis**（Wave 1 砍掉 `redis` 与 `redis-lock` 双容器及 Lua 锁，改进程内 `Lock` + `TTLCache` + 可选 PG 轻表 `kv_cache`）。数据收敛为 3 层极简落库（轻量业务缓存 + 本地持久化 PDF 目录 + 永久引用证据留档），目标将 36 张表压回 **~8–10 张**。 |
 | 公告与泛化 RAG 策略 | 高质量通用 RAG 组件（`embeddings.py`、`reranker.py`、`announcement_chunks.py`）**保留代码备用，但先不用于当前任何数据**（默认关闭公告入库向量化，泛化知识库方案留待后续专题讨论）；日常公告按需直查 + 本地 PDF 按目录/关键词翻页读，不做全局冻结“历史复盘模式”。 |
-| LangGraph 与工具层 | **保留 LangGraph 1.x，按标准现代架构重构**（Wave 3）：主聊静态编译 `async` 2 节点图（`agent ↔ tools`，`astream()` 真流式，依赖走 `config`，禁止每轮重建图与 `nonlocal` 闭包）；研究改为 3 节点真 LLM 反思闭环（`gather → reflect → report`），过渡期同步 DB 用 `asyncio.to_thread`。本地工具去掉多余的 `FastMCP` 进程内包装壳与重复手写校验，收敛为 **1 份轻量 Pydantic 工具注册表**；**对外 MCP Server 与对内接入外部 MCP Client 均作为后续可插拔扩展口按需接入**。 |
-| 记忆、研究与轻提醒 | **记忆**：1 张极简备忘录表（画像 + 核心条目），**彻底移除敏感词黑名单**、候选审批流、修订表与全网遗忘子串打码；**研究**：一键直跑 + 极简档位 + 极简进程内异步任务 + 方案 B 高熵减结构化研报 + 主聊极简 3 工具；**跟踪提醒**：极简关注清单 + 轻定时检查 + LLM 2 句快评轻提醒（附“一键深研”按钮），砍掉 L1–L4 授权、8 级锁序与 4 指标规则引擎。 |
+| LangGraph 与工具层 | **保留 LangGraph 1.x（Wave 3 已落地现代架构）**：主聊静态编译 `async` 2 节点图（`agent ↔ tools`，`astream_chat()` 真流式直出，依赖经 `config["configurable"]["runtime"]` 注入，彻底移除 `synthesize`/`nonlocal`/`socket.shutdown`/`UNSAFE` 禁词重写与中文意图正则，输入上限默认 20,000 字可配）；研究改为静态编译 `async` 3 节点真 LLM 反思闭环（`gather → reflect → report`，产出 `markdown_report`，解锁 Tavily 无日期网页 `retrieved_at` 与去 9 词过滤）。本地工具经 `tool_registry.py` 收敛为 **21 个**（含 3 个主聊研究工具）；对外 MCP Server 与外部 MCP Client 保留可插拔扩展口。 |
+| 记忆、研究与轻提醒 | **研究与单进程任务（Wave 3 已落地）**：主聊默认一键直跑（`COPILOT_RESEARCH_AUTO_ENABLED=true`，`quick` 3 步/180s、`deep` 6 步/420s，上海自然日上限 20 次，0 字节美元账本），同标的未取消普通在途任务直接复用；主聊/后台任务改单进程并发槽（默认 2）与进程内即时取消（零逐轮/逐任务 DB 心跳线程，不支持跨进程强杀，保留 DB 重启恢复）。**记忆与提醒（Wave 4 待落地）**：1 张极简备忘录表 + Dreaming v2 + Episode 混合回忆（零敏感词黑名单）；极简关注清单 + LLM 2 句快评轻提醒。 |
 | 统一超时与轻量护栏 | 复用 `deadline.py` 集中配置 3 档超时（整轮总预算 / 常规外部调用 10–15s / 大 PDF 60s），禁止各适配器散落写死魔法数；`guardrails.py` 瘦身至 ~50 行（仅保留单轮工具上限 + 同参数死循环熔断 + 长输出截断）。 |
 | 协作、查证与 PR 纪律 | 先查证源码再结论；动代码前交 4 行签字卡；高输出日志重定向 `logs/`；所有 PR `--base main`；独立 Reviewer 严格只读，行为/约束变更未同步 `STATE.md`/`docs/` 判阻塞打回。 |
 
@@ -27,5 +27,5 @@
 
 - **Wave 1（已合入 `main` · PR #36）**：删旧量化/前端 10 死文件与 4 旧依赖（保留 `pypdf`）；彻底 0 Redis 改进程内 `LocalCache` + `LocalLockManager`。
 - **Wave 2（已合入 `main` · PR #37）**：`tool_registry.py` 统一 24 个工具（含新增 `web_search`）并移除 FastMCP 与假评测集；`011_wave2_storage_slimming.sql` 删 `financial_metric_revision`/`public_web_document`/`raw_bytes`、PDF 迁 `.data/disclosures/`、停公告默认向量化（通用 RAG 3 文件零改动保留备用）、修冷启动财报 Bug；接入 `Tavily 优先 -> 博查自动降级` 双搜索并统一 `httpx` 与 3 档超时。
-- **Wave 3（LangGraph 现代重构 + 主聊/研究解绑）**：主聊改静态编译 `async` 2 节点真流式（删 `evidence.py` 禁词重写与 05D 正则保安/5 维账本）；研究改 3 节点真 LLM 反思闭环 + 极简进程内异步任务。
+- **Wave 3（已完成待合入 PR · LangGraph 现代重构 + 主聊/研究解绑）**：主聊改为静态编译 `async` 2 节点真流式（`AsyncOpenAI` 直出，删 `evidence.py` `UNSAFE`/重写、`socket.shutdown` 与 05D 正则保安，主聊研究工具 6→3、总工具 21 个）；研究改为静态编译 `async` 3 节点真 LLM 反思闭环（`gather → reflect → report` + `markdown_report`，解锁 Tavily 网页检索去 9 词过滤并兼容无日期 `retrieved_at`）；预算简化为上海日任务数上限 + 步数/时长（默认开启直跑、同标的在途直复），单进程取消取代逐轮/逐任务 DB 心跳。
 - **Wave 4（记忆/轻提醒/前端瘦身）**：1 张备忘录记忆表、极简关注清单 + LLM 轻提醒；前端一键直跑、方案 B 高熵减研报、单通道状态同步、拆包懒加载与精简测试。
