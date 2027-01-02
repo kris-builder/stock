@@ -79,6 +79,19 @@ class OpenAICompatibleProvider:
             raise ValueError("Unknown research model profile")
         return bool(key)
 
+    @classmethod
+    def rates(cls, model_profile):
+        profile, prefix, _ = cls._configuration(model_profile)
+        if profile is None:
+            raise ValueError("Unknown research model profile")
+        rates = (
+            Decimal(os.environ.get(prefix + "INPUT_USD_PER_MILLION", profile.input_usd_per_million)),
+            Decimal(os.environ.get(prefix + "OUTPUT_USD_PER_MILLION", profile.output_usd_per_million)),
+        )
+        if any(not rate.is_finite() or rate < 0 for rate in rates):
+            raise ValueError("Research model profile has invalid token rates")
+        return rates
+
     def complete(self, model_profile: str | None, *, system: str, user: str) -> Completion:
         profile, prefix, key = self._configuration(model_profile)
         if profile is None:
@@ -87,10 +100,7 @@ class OpenAICompatibleProvider:
             raise ValueError("Research model profile has no API key configured")
         base_url = os.environ.get(prefix + "BASE_URL", profile.base_url)
         model = os.environ.get(prefix + "MODEL", profile.model)
-        input_rate = Decimal(os.environ.get(prefix + "INPUT_USD_PER_MILLION", profile.input_usd_per_million))
-        output_rate = Decimal(os.environ.get(prefix + "OUTPUT_USD_PER_MILLION", profile.output_usd_per_million))
-        if any(not rate.is_finite() or rate < 0 for rate in (input_rate, output_rate)):
-            raise ValueError("Research model profile has invalid token rates")
+        input_rate, output_rate = self.rates(model_profile)
         limits = {profile.completion_limit_parameter: self.max_tokens} if self.max_tokens is not None else {}
         response = self.client.post(
             base_url.rstrip("/") + "/chat/completions",

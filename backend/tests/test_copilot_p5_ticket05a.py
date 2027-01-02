@@ -14,7 +14,6 @@ from backend.copilot.research_graph import publish
 from backend.copilot.research_sources import (
     ANN,
     FINANCE,
-    FOLLOW,
     MARKET,
     NEWS,
     SH,
@@ -307,7 +306,7 @@ def test_quality(stack, questions, scope, stop):
     if stop == "zero_evidence":
         assert not task["report_id"] and task["status"] == "failed"
     elif stop == "conflicted":
-        assert len({x["step_key"] for x in task["steps"]}) == 2
+        assert [x["phase"] for x in task["steps"]] == ["gather"]
         assert "未来" not in c.get(P + "/reports/" + task["report_id"]).text
 
 
@@ -384,8 +383,10 @@ def test_derived(stack, monkeypatch):
     path = P + "/tasks/" + start(c, plan(c, questions=["财务"], scope=[FINANCE, ANN]))
     s.research.execute(s.tasks.claim())
     task = c.get(path).json()
-    assert [x["phase"] for x in task["steps"] if x["question"] == FOLLOW] == ["gather", "counter_evidence"]
-    assert FOLLOW in c.get(P + "/reports/" + task["report_id"]).json()["open_questions"]
+    assert [x["question"] for x in task["steps"]] == ["财务"]
+    report = c.get(P + "/reports/" + task["report_id"]).json()
+    assert "经营现金流减少" in report["summary"]
+    assert report["reflection_notes"] == []
 
 
 def test_receipts_and_limits(stack, monkeypatch):
