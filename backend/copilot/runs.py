@@ -253,25 +253,32 @@ class RunRegistry:
             elif not recovery:
                 return False
 
-        with self.db.connect() as c:
-            self.store._lock(c, conv)
-            if not c.execute(
-                """SELECT 1 FROM chat_entry WHERE conversation_id=%s AND turn_id=%s
-                AND entry_type IN ('assistant_final','turn_failed')""",
-                (conv, run),
-            ).fetchone():
-                if entry.entry_type == "turn_failed":
-                    entry.payload["partial_text"] = "".join(control.fragments) if control else ""
-                    entry.payload["tool_entries"] = [
-                        r["id"]
-                        for r in c.execute(
-                            "SELECT id::text FROM chat_entry WHERE conversation_id=%s AND turn_id=%s AND entry_type='tool_result'",
-                            (conv, run),
-                        )
-                    ]
-                self.store._insert(
-                    c, conv, run, self.store._latest_seq(c, conv) + 1, entry, self.store.now_fn()
-                )
+        try:
+            with self.db.connect() as c:
+                self.store._lock(c, conv)
+                if not c.execute(
+                    """SELECT 1 FROM chat_entry WHERE conversation_id=%s AND turn_id=%s
+                    AND entry_type IN ('assistant_final','turn_failed')""",
+                    (conv, run),
+                ).fetchone():
+                    if entry.entry_type == "turn_failed":
+                        entry.payload["partial_text"] = "".join(control.fragments) if control else ""
+                        entry.payload["tool_entries"] = [
+                            r["id"]
+                            for r in c.execute(
+                                "SELECT id::text FROM chat_entry WHERE conversation_id=%s AND turn_id=%s AND entry_type='tool_result'",
+                                (conv, run),
+                            )
+                        ]
+                    self.store._insert(
+                        c, conv, run, self.store._latest_seq(c, conv) + 1, entry, self.store.now_fn()
+                    )
+        except Exception:
+            if active is not None:
+                with self._lock:
+                    active.status = "running"
+                    active.control.cancel()
+            raise
         if control is not None:
             control.done.set()
             if recovery:

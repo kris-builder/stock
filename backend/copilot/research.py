@@ -443,10 +443,11 @@ class Research(Budget):
               AND task_type='stock_research'
               AND status IN ('pending','running')
               AND cancel_requested_at IS NULL
+              AND (%s <> 'deep' OR depth = 'deep')
             ORDER BY created_at DESC
             LIMIT 1
             FOR UPDATE""",
-            (p["owner_id"], p["symbol"]),
+            (p["owner_id"], p["symbol"], p["spec"].get("depth", "quick")),
         ).fetchone()
         if task:
             conversation = p["spec"].get("_origin_conversation_id")
@@ -538,6 +539,13 @@ class Research(Budget):
                 instant,
             ),
         ).fetchone()
+        if notification_id is not None:
+            c.execute(
+                """UPDATE proactive_notification
+                SET payload_json = jsonb_set(COALESCE(payload_json, '{}'::jsonb), '{task_id}', to_jsonb(%s::text), true)
+                WHERE id = %s""",
+                (str(tid), notification_id),
+            )
         return {**row, "reused": False}
 
     def list(
