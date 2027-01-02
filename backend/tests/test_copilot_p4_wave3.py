@@ -345,7 +345,7 @@ def test_sse_streams_model_chunks_separately_from_facts(tmp_path, database_url, 
             assert [ev for ev, _ in events if ev == "replace"] == []
 
             cards = [data for ev, data in events if ev == "card"]
-            assert len(cards) == 1 and not cards[0]["facts"]
+            assert len(cards) == 1 and "facts" not in cards[0]
             assert cards[0]["disclaimer"] == DISCLAIMER
 
             dones = [data for ev, data in events if ev == "done"]
@@ -411,14 +411,14 @@ def test_financial_tool_carries_publication_date_and_link(stack):
     _, service = stack
     service.ready()
     data = service.toolbox.get_financial_metrics("600519.SH")
-    facts, citations = [], []
-    service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
-    assert facts and citations == [{"title": "2026Q3", "source_name": "akshare_financial_abstract",
-                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25T00:00:00+08:00","published_precision":"date_only"}]
+    citations = []
+    service.agent._collect_citations("get_financial_metrics", data, citations)
+    assert citations == [{"title": "2026Q3", "source_name": "akshare_financial_abstract",
+                                    "source_url": "https://example.test/q3-26", "published_at": "2026-10-25T00:00:00+08:00"}]
     data.pop("citation")
-    facts, citations = [], []
-    service.agent._collect_evidence("get_financial_metrics", data, facts, citations)
-    assert not facts and not citations
+    citations = []
+    service.agent._collect_citations("get_financial_metrics", data, citations)
+    assert not citations
 
 
 def test_eod_brief_empty_anomaly_attribution_and_cache_invalidation(stack):

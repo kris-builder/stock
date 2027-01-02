@@ -95,7 +95,7 @@ def test_live_tokens_reuse_graph_and_keep_model_text():
             assert [
                 data["delta"] for name, data in events if name == "token"
             ] == chunks[1:]
-            assert not dict(events)["card"]["facts"]
+            assert "facts" not in dict(events)["card"]
             assert agent.graph is graph
 
     asyncio.run(run())
@@ -241,8 +241,8 @@ def test_web_search_card_has_independent_citations():
     events = dict(parse(frame) for frame in agent.stream_chat("查询产能"))
     card = events["card"]
     assert card == finals[0].payload["card"]
-    assert len(card["facts"]) == len(card["citations"]) == 10
-    assert card["facts"][0].count("文") == 400
+    assert events["done"]["evidence_count"] == len(card["citations"]) == 10
+    assert "facts" not in card and "headline" not in card
     assert card["citations"][0] == {k: v for k, v in items[0].items() if k != "excerpt"}
     assert finals[0].content == "分析"
 

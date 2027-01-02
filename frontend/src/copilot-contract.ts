@@ -164,10 +164,8 @@ export interface HistoryMessage {
 }
 export interface ChatCard {
   research?: ResearchCard;
-  headline: string;
-  facts: unknown[]; // The contract specifies an array without an element schema.
   citations: Citation[];
-  follow_ups: string[];
+  follow_ups?: string[];
   disclaimer: string;
 }
 
@@ -206,8 +204,8 @@ const chatValidators: Record<keyof ChatEventData, (data: Record<string, unknown>
     && Number.isFinite(data.duration_ms) && nullableString(data.source) && nullableString(data.as_of),
   token: (data) => strings(data, 'delta'),
   replace: (data) => data.reason === 'compliance_guardrail' && strings(data, 'content'),
-  card: (data) => strings(data, 'headline', 'disclaimer') && Array.isArray(data.facts)
-    && Array.isArray(data.follow_ups) && data.follow_ups.every((value) => typeof value === 'string')
+  card: (data) => strings(data, 'disclaimer')
+    && (data.follow_ups === undefined || (Array.isArray(data.follow_ups) && data.follow_ups.every((value) => typeof value === 'string')))
     && Array.isArray(data.citations) && data.citations.every((value) =>
       fields(value) && strings(value, 'title', 'published_at', 'source_name', 'source_url')),
   done: (data) => strings(data, 'run_id') && typeof data.compliance_triggered === 'boolean'

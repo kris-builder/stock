@@ -1,7 +1,7 @@
-"""Extract independently verifiable facts for data cards."""
+"""Deterministic research evidence checks."""
 
 import re
-from datetime import datetime, time
+from datetime import time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from .market import SHANGHAI
@@ -51,75 +51,6 @@ def period_matches(question, period):
         if re.search(pattern, question, re.IGNORECASE) and not period.endswith(suffix):
             return False
     return True
-
-
-def public_facts(tool, data):
-    from .research_sources import stamp, visible
-
-    if not isinstance(data, dict) or data.get("status", "OK") != "OK":
-        return
-    items = data.get("items")
-    if not isinstance(items, list):
-        return
-    for item in items[:10]:
-        if not isinstance(item, dict):
-            continue
-        symbol = item.get("symbol") or data.get("symbol")
-        if data.get("symbol") and symbol != data["symbol"]:
-            continue
-        if item.get("content_kind") in ("directory_placeholder", "legacy_unverified", "snippet_only"):
-            continue
-        if tool == "get_watchlist_brief":
-            attribution = item.get("attribution") or ""
-            if not symbol or not isinstance(attribution, str) or "巨潮资讯网法定信息披露" in attribution:
-                continue
-            tags = "、".join(str(t) for t in (item.get("anomaly_tags") or []) if t)
-            name = item.get("name") or symbol
-            fact = f"自选异动 {symbol}（{name}）[{tags}]：涨跌幅 {item.get('pct_chg') or '--'}%，{attribution}"
-            refs = item.get("citations") or []
-            if not isinstance(refs, list):
-                continue
-        else:
-            title = item.get("title") or ""
-            if tool == "search_announcements":
-                text = item.get("context_excerpt") or item.get("excerpt") or ""
-                if not symbol or not isinstance(text, str) or "巨潮资讯网法定信息披露" in text:
-                    continue
-                source_name = item.get("source_name") or ""
-                fact = f"{source_name}《{title}》 {' '.join(text.split())[:400]}"
-            elif tool == "web_search":
-                text = item.get("excerpt") or item.get("summary") or ""
-                if not isinstance(text, str):
-                    continue
-                fact = f"联网搜索《{title}》：{text[:400]}"
-                item = {**item, "source_name": item.get("source_name") or item.get("source_domain")
-                        or item.get("provider") or data.get("provider")}
-            else:
-                summary = item.get("summary") or ""
-                fact = f"财经快讯《{title}》：{summary[:400] if isinstance(summary, str) else ''}"
-            refs = [item]
-        valid = []
-        for ref in refs:
-            if not isinstance(ref, dict) or not all(ref.get(k) for k in ("title", "source_url", "published_at")):
-                continue
-            try:
-                published = stamp(ref.get("published_instant") or ref["published_at"])
-            except (TypeError, ValueError):
-                continue
-            if not published.tzinfo:
-                published = published.replace(tzinfo=SHANGHAI)
-            if not visible(published, datetime.now(SHANGHAI), ref.get("published_precision")):
-                continue
-            valid.append(
-                {
-                    **{k: ref.get(k) for k in ("title", "source_name", "source_url", "published_at")},
-                    "_supports": (fact,),
-                    "_tool": tool,
-                    "_symbol": symbol,
-                }
-            )
-        if valid:
-            yield fact, valid
 
 
 DIMENSIONS = (
@@ -224,37 +155,3 @@ def render_metrics(symbol, metric, citation, end):
         if supported_claim(claim, snapshot, end):
             facts.append(f"{label} {value}{unit}")
     return period + " " + "，".join(facts) if facts else ""
-
-def report_facts(data):
-    from .research_sources import stamp, visible
-
-    refs = {r["evidence_id"]: r for r in data.get("evidence_refs", [])}
-    for finding in data.get("verified_findings", []):
-        ref = refs.get(finding["evidence_id"])
-        if not ref or not ref.get("source_url") or not ref.get("title"):
-            continue
-        if not visible(
-            ref.get("published_at"),
-            stamp(data["as_of"]),
-            ref.get("published_precision"),
-        ):
-            continue
-        fact = finding["fact"]
-        if (cell := ref.get("cell")) and any(
-            str(cell[k]) not in fact
-            for k in ("current", "prior", "row", "page_number", "unit")
-        ):
-            continue
-        yield (
-            fact,
-            {
-                **ref,
-                "_tool": "read_research_report",
-                "_symbol": data["symbol"],
-                "_supports": (fact,),
-                "source_name": "研究报告",
-                "report_id": data["report_id"],
-                "section": data["section"],
-                "page": data["page"],
-            },
-        )

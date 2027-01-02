@@ -1,3 +1,4 @@
+import { ApiError } from './api';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -8,6 +9,10 @@ import { mergeResearchCards, ongoing, ResearchPanel } from './copilot-research-c
 import type { ChatEvent, EodBrief, ResearchCard, HistoryMessage } from './copilot-contract';
 import { Change, Citations, errorMessage, MarketTime, RESEARCH_DISCLAIMER, sourceLabel, useCopilotLoad } from './copilot-ui';
 import { formatPrice, formatRatio } from './format';
+
+const MAX_QUEUED_MESSAGES = 5;
+const BUSY_RETRY_MS = [150, 300];
+type ActiveChat = { controller: AbortController; runId?: string; stopping: boolean };
 
 type ToolStart = Extract<ChatEvent, { event: 'tool_start' }>['data'];
 type ToolEnd = Extract<ChatEvent, { event: 'tool_end' }>['data'];
@@ -126,8 +131,12 @@ function TurnCard({ turn, busy, send, children }: { children?: React.ReactNode; 
       </div>}
       {children}
       {card && <>
-        {card.citations?.length > 0 && <Citations items={card.citations} />}
-        {card.follow_ups?.length > 0 && <div className="cp-actions" aria-label="继续追问">
+        {card.citations?.length > 0 && <Citations items={card.citations.map(ref =>
+          ref.source_url.startsWith('/api/copilot/market/bars/')
+            ? { ...ref, source_url: window.location.origin + ref.source_url }
+            : ref
+        )} />}
+        {!!card.follow_ups?.length && <div className="cp-actions" aria-label="继续追问">
           {card.follow_ups.map((prompt, i) => <button key={i} className="cp-chip" disabled={busy} onClick={() => send(prompt)}>
             {prompt}
           </button>)}
@@ -158,10 +167,16 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
-  const current = useRef<AbortController | null>(null);
+  const current = useRef<ActiveChat | null>(null);
+  const queue = useRef<string[]>([]);
+  const [queued, setQueued] = useState<string[]>([]);
+  function changeQueue(messages: string[]) {
+    queue.current = messages;
+    setQueued(messages);
+  }
   const sessionId = useRef<string | undefined>(undefined);
   const nextTurn = useRef(0);
-  useEffect(() => () => current.current?.abort(), []);
+  useEffect(() => () => current.current?.controller.abort(), []);
   useEffect(() => {
     if (!pendingPrompt || !active) return;
     setDraft(pendingPrompt.text);
@@ -324,33 +339,83 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
     ));
   }
 
-  async function send(message: string) {
+  function stop(steer?: string) {
+    const activeChat = current.current;
+    if (!activeChat) return;
+    changeQueue(steer ? [steer] : []);
+    if (steer) setDraft('');
+    if (activeChat.stopping) return;
+    activeChat.stopping = true;
+    setStopError(false);
+    if (activeChat.runId) cancel(activeChat, activeChat.runId);
+  }
+
+  function cancel(chat: ActiveChat, runId: string) {
+    void api.cancelChat(runId).catch(() => {
+      if (current.current !== chat || chat.controller.signal.aborted) return;
+      chat.stopping = false;
+      setStopError(true);
+    });
+  }
+
+  function send(message: string) {
     const question = message.trim();
-    if (!question || current.current) return;
+    if (!question) return;
+    if (current.current) {
+      if (queue.current.length >= MAX_QUEUED_MESSAGES) return;
+      changeQueue([...queue.current, question]);
+    } else {
+      void run(question);
+    }
+    setDraft('');
+  }
+
+  async function run(question: string) {
     const controller = new AbortController();
-    current.current = controller;
+    const chat: ActiveChat = { controller, stopping: false };
+    current.current = chat;
     const id = ++nextTurn.current;
     setTurns((items) => [...items, { id, question, text: '', replaced: false, tools: {} }]);
-    setDraft('');
     setStopError(false);
     setBusy(true);
     const update = (change: (turn: Turn) => Turn) => {
       if (!controller.signal.aborted) setTurns((items) => items.map((turn) => (turn.id === id ? change(turn) : turn)));
     };
     try {
-      await api.chat(
-        { message: question, symbol: null, session_id: sessionId.current },
-        (event) => {
-          if (event.event === 'agent_start') sessionId.current = event.data.session_id;
-          update((turn) => applyEvent(turn, event));
-        },
-        controller.signal,
-      );
+      for (let attempt = 0; !controller.signal.aborted; attempt++) {
+        try {
+          await api.chat(
+            { message: question, symbol: null, session_id: sessionId.current },
+            (event) => {
+              if (event.event === 'agent_start') {
+                sessionId.current = event.data.session_id;
+                chat.runId = event.data.run_id;
+                if (chat.stopping) cancel(chat, chat.runId);
+              }
+              update((turn) => applyEvent(turn, event));
+            },
+            controller.signal,
+          );
+          break;
+        } catch (error) {
+          const delay = BUSY_RETRY_MS[attempt];
+          if (chat.runId || !delay || !(error instanceof ApiError) || error.status !== 409 ||
+              !['SESSION_BUSY', 'RUN_IN_PROGRESS'].includes(error.body.code)) throw error;
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (chat.stopping) throw new Error('已停止生成');
+        }
+      }
     } catch (error) {
-      update((turn) => ({ ...turn, error: errorMessage(error) }));
+      update((turn) => ({ ...turn, error: chat.stopping ? '已停止生成' : errorMessage(error) }));
     } finally {
       current.current = null;
-      if (!controller.signal.aborted) setBusy(false);
+      if (!controller.signal.aborted) {
+        const [next, ...rest] = queue.current;
+        if (next) {
+          changeQueue(rest);
+          void run(next);
+        } else setBusy(false);
+      }
     }
   }
 
@@ -415,14 +480,22 @@ export function ResearchPage({ api, active, briefRevision, openWatchlist, openSt
             onChange={(event) => setDraft(event.target.value)}
             placeholder="例如：这家公司的最新财报有哪些值得关注的变化？"
           />
-          <button className="cp-button cp-primary" disabled={busy || !draft.trim()}>
-            {busy ? '回答中…' : '发送'}
-          </button>
-          {busy && <button className="cp-button" type="button" disabled={!turns.at(-1)?.sessionTurn} onClick={()=>{
-            setStopError(false);
-            const id=turns.at(-1)?.sessionTurn
-            if(id)void api.cancelChat(id).catch(()=>setStopError(true))
-          }}>停止生成</button>}
+          {queued.length > 0 && <div className="cp-queue">
+            <span>待发 {queued.length}/{MAX_QUEUED_MESSAGES}</span>
+            {queued.map((message, index) => <div key={index}>
+              <span>{message}</span>
+              <button type="button" className="cp-chip" aria-label={`移除第${index + 1}条`}
+                onClick={() => changeQueue(queue.current.filter((_, i) => i !== index))}>移除</button>
+            </div>)}
+          </div>}
+          <div className="cp-actions">
+            <button className="cp-button cp-primary" disabled={!draft.trim() || queued.length >= MAX_QUEUED_MESSAGES}>
+              {busy ? '加入排队' : '发送'}
+            </button>
+            {busy && draft.trim() && <button className="cp-button" type="button"
+              title="清空待发队列，优先发送当前消息" onClick={() => stop(draft.trim())}>打断并发送</button>}
+            {busy && <button className="cp-button" type="button" onClick={() => stop()}>停止生成</button>}
+          </div>
           {busy && stopError && <span role="alert">停止失败，请重试</span>}
         </form>
       </section>

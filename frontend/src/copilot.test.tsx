@@ -1,3 +1,4 @@
+import { parseChatEvent } from './copilot-contract';
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -358,16 +359,17 @@ describe('投研搭子工作台', () => {
     await emit('token', { delta: '迟到片段' });
     expect(answer.textContent).not.toContain('迟到片段');
     await emit('card', {
-      headline: '财报的客观结论', facts: [{ label: '营收同比', value: '16.91%' }], citations: [citation],
+      citations: [citation, { ...citation, source_url: '/api/copilot/market/bars/600519.SH?days=30' }],
       follow_ups: ['查一下现金流'], disclaimer: RESEARCH_DISCLAIMER,
     });
     expect(answer.querySelector('.cp-facts')).toBeNull();
     expect(answer.textContent).toContain('已切换到有来源的历史事实。');
     expect(answer.textContent).toContain(RESEARCH_DISCLAIMER);
     expect(answer.querySelector('a')?.href).toBe(citation.source_url);
+    expect(answer.querySelectorAll('a')[1]?.href).toBe(window.location.origin + '/api/copilot/market/bars/600519.SH?days=30');
     expect(button('查一下现金流').disabled).toBe(true);
 
-    await emit('done', { run_id: 'one', evidence_count: 1, compliance_triggered: true, duration_ms: 1820 });
+    await emit('done', { run_id: 'one', evidence_count: 2, compliance_triggered: true, duration_ms: 1820 });
     expect(answer.querySelector('.cp-progress')).toBeNull();
     expect(button('查一下现金流').disabled).toBe(false);
     await click('查一下现金流');
@@ -584,3 +586,100 @@ it('停止生成重试立即清除旧错误',async()=>{
  expect(host.textContent).not.toContain('停止失败')
  await act(async()=>stream.close())
 })
+
+it('接受仅含引用和免责声明的卡片', () => {
+  const card = { citations: [citation], disclaimer: '说明' };
+  expect(parseChatEvent('card', JSON.stringify(card))?.data).toEqual(card);
+  expect(() => parseChatEvent('card', JSON.stringify({ ...card, follow_ups: 1 }))).toThrow();
+});
+
+async function startChat(conflict?: string) {
+  const calls: string[] = [];
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const encoder = new TextEncoder();
+  const frame = (event: string, data: object) => encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  await mount(async (path, init) => {
+    if (path.endsWith('/eod')) return json(brief);
+    if (path.includes('/cancel/')) calls.push('cancel:' + path.split('/').at(-1));
+    if (!path.endsWith('/stream')) return json({ items: [] });
+    const body = JSON.parse(String(init?.body));
+    calls.push(body.message);
+    if (streams.length && body.session_id !== 'main') throw new Error('会话变化');
+    if (streams.length && conflict) {
+      const code = conflict;
+      conflict = undefined;
+      return json({ error: { code, message: 'busy' } }, 409);
+    }
+    return new Response(new ReadableStream({ start(controller) {
+      streams.push(controller);
+      controller.enqueue(frame('agent_start', { run_id: String(streams.length), session_id: 'main' }));
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  await click(brief.prompt_chips[0]);
+  return {
+    calls,
+    async submit(text: string, action = '加入排队') {
+      await type('#copilot-question', text);
+      await click(action);
+    },
+    async finish() {
+      await act(async () => {
+        const stream = streams.at(-1)!;
+        stream.enqueue(frame('done', { run_id: String(streams.length), duration_ms: 1,
+          compliance_triggered: false, evidence_count: 0 }));
+        stream.close();
+      });
+    },
+  };
+}
+
+it('逐条移除后按排队顺序续发，保留正在输入的草稿', async () => {
+  const chat = await startChat();
+  await chat.submit('第二');
+  await chat.submit('移除我');
+  await chat.submit('第三');
+  await click('移除第2条');
+  await type('#copilot-question', '草稿');
+  expect(chat.calls).toHaveLength(1);
+  await chat.finish();
+  expect(chat.calls).toEqual([brief.prompt_chips[0], '第二']);
+  await chat.finish();
+  expect(chat.calls.at(-1)).toBe('第三');
+  await chat.finish();
+  expect(host.querySelector<HTMLTextAreaElement>('#copilot-question')?.value).toBe('草稿');
+});
+
+it.each(['RUN_IN_PROGRESS', 'SESSION_BUSY'])('打断等待旧流结束并从 %s 恢复', async code => {
+  const chat = await startChat(code);
+  await chat.submit('旧队列');
+  await chat.submit('插话', '打断并发送');
+  expect(chat.calls).toEqual([brief.prompt_chips[0], 'cancel:1']);
+  await chat.finish();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)); });
+  expect(chat.calls).toEqual([brief.prompt_chips[0], 'cancel:1', '插话', '插话']);
+  await chat.finish();
+  expect(chat.calls).toHaveLength(4);
+  expect(host.textContent).not.toContain('回答未完成');
+});
+
+it('停止生成清空待发消息', async () => {
+  const chat = await startChat();
+  await chat.submit('不应发送');
+  await click('停止生成');
+  await chat.finish();
+  expect(chat.calls).toEqual([brief.prompt_chips[0], 'cancel:1']);
+  expect(host.textContent).not.toContain('不应发送');
+});
+
+it('队列满时保留输入，移除后可再次加入', async () => {
+  const chat = await startChat();
+  for (let i = 0; i < 5; i++) await chat.submit(String(i));
+  await type('#copilot-question', '第六条');
+  expect(button('加入排队').disabled).toBe(true);
+  await click('移除第1条');
+  expect(button('加入排队').disabled).toBe(false);
+  await click('加入排队');
+  expect(host.querySelector('.cp-queue')?.textContent).toContain('第六条');
+  await click('停止生成');
+  await chat.finish();
+});
