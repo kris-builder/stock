@@ -378,6 +378,28 @@ class ChatEntryStore:
                         payload={"through_seq": through_seq, "epoch_seq": turn.epoch_seq})
         return clean, through_seq
 
+    @staticmethod
+    def _active_watchlist(conn) -> list[dict]:
+        rows = conn.execute(
+            """SELECT symbol, name, watch_focus FROM watchlist_item
+               WHERE alert_enabled = TRUE
+               ORDER BY updated_at DESC, symbol
+               LIMIT 20"""
+        ).fetchall()
+        return [
+            {"symbol": row["symbol"], "name": row["name"], "watch_focus": row["watch_focus"] or ""}
+            for row in rows
+        ]
+
+    @staticmethod
+    def _merge_context(memory_context: dict | None, watchlist_alerts: list[dict]) -> dict | None:
+        if not memory_context and not watchlist_alerts:
+            return None
+        payload = dict(memory_context or {})
+        if watchlist_alerts:
+            payload["active_watchlist"] = watchlist_alerts
+        return payload
+
     def begin_turn(
         self, conversation_id: str, turn_id: str, message: str,
         symbol: str | None, request_id: str | None,
@@ -385,7 +407,6 @@ class ChatEntryStore:
     ) -> ChatTurn:
         from contextlib import nullcontext
 
-        from .goals import cursor, lock
         if connection is None:
             from .runs import conversation_for
             conversation_id = conversation_for(owner_id, conversation_id)
@@ -393,7 +414,6 @@ class ChatEntryStore:
             memory = self.memory_store
             if memory:
                 memory.lock(conn, owner_id)
-                lock(conn, owner_id)
             self._lock(conn, conversation_id)
             if request_id is not None:
                 duplicate = conn.execute(
@@ -417,16 +437,13 @@ class ChatEntryStore:
                     model_content += "\n[本会话研究索引，仅用于消歧]" + json.dumps(
                         recent, default=str
                     )
-            memory_context = None
-            before_goals = model_content
-            if memory:
-                memory_context = memory.active_memory_context(conn, owner_id)
-                before_goals = model_content
-                model_content += cursor(conn, owner_id, conversation_id)
+            memory_context = memory.active_memory_context(conn, owner_id) if memory else None
+            watchlist_alerts = self._active_watchlist(conn)
+            context_snapshot = self._merge_context(memory_context, watchlist_alerts)
             user = {"role": "user", "content": model_content}
             messages = self._project(handoff, rows, track_masks=True)
-            if memory_context:
-                messages.insert(1, {"role": "user", "content": _json({"type": "memory_context", **memory_context})})
+            if context_snapshot:
+                messages.insert(1, {"role": "user", "content": _json({"type": "memory_context", **context_snapshot})})
             previous = conn.execute(
                 """SELECT payload_json->'token_calibration' AS factor FROM chat_entry
                    WHERE conversation_id = %s AND entry_type = 'assistant_final'
@@ -449,8 +466,6 @@ class ChatEntryStore:
                     )
                 )
             if rotated:
-                if memory:
-                    model_content = user["content"] = before_goals
                 draft_summary = None
                 summary_max_chars = env_int("COPILOT_HANDOFF_SUMMARY_MAX_CHARS", 2400)
                 if memory:
@@ -477,14 +492,12 @@ class ChatEntryStore:
                 self._insert(conn, conversation_id, turn_id, epoch_seq, ChatEntry("handoff", payload=payload), now)
                 latest_seq = epoch_seq
                 messages = self._project({"payload_json": payload}, [])
-                if memory:
-                    memory_context = memory.active_memory_context(
-                        conn, owner_id, conversation=conversation_id, include_goals=True,
+                refreshed_memory = memory.active_memory_context(conn, owner_id) if memory else None
+                refreshed_snapshot = self._merge_context(refreshed_memory, watchlist_alerts)
+                if refreshed_snapshot:
+                    messages.insert(
+                        1, {"role": "user", "content": _json({"type": "memory_context", **refreshed_snapshot})}
                     )
-                    if memory_context:
-                        messages.insert(
-                            1, {"role": "user", "content": _json({"type": "memory_context", **memory_context})}
-                        )
 
             payload = {"model_content": model_content, "symbol": symbol}
             self._insert(conn, conversation_id, turn_id, latest_seq + 1,

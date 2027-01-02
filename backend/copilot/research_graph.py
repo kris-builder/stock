@@ -24,7 +24,6 @@ from backend.copilot.models import MarketError
 
 from .deadline import deadline_monotonic, remaining, timeout_for
 from .evidence import session_window
-from .goals import digest
 from .llm_provider import LLMProvider, OpenAICompatibleProvider
 from .research_budget import Exhausted, Lost, balance
 from .research_sources import (
@@ -41,6 +40,7 @@ from .research_sources import (
     visible,
 )
 from .sources import SourceFailure
+from .tasks import digest
 
 
 class ResearchState(TypedDict, total=False):
@@ -150,9 +150,7 @@ def _retrieve(ctx, r, q, source, version):
             if str(exc) in ("public_web_search_unconfigured", "dynamic_shell", "snippet_only", "fetch_failed")
             else type(exc).__name__
         }
-    # The trigger already contains the evidence. Replaying it needs no source step.
-    phase = "event" if q == r["spec"].get("_watch", {}).get("question") else "gather"
-    save(engine, t, r, key, phase, q, source, version, items, detail)
+    save(engine, t, r, key, "gather", q, source, version, items, detail)
     return False
 
 
@@ -320,9 +318,6 @@ def assemble(state, rows, errors):
         if gaps or errors or state.get("gaps")
         else "sufficient_evidence"
     )
-    from .notifications import changes
-
-    updates, fresh = changes(r["spec"].get("_watch"), rows, list(refs.values()), conflict)
     summary = "；".join(x["fact"] for x in findings[:3])
     all_gaps = list(
         dict.fromkeys(
@@ -340,8 +335,7 @@ def assemble(state, rows, errors):
     return {
         "markdown_report": markdown,
         "reflection_notes": state.get("reflection_notes", []),
-        "hypothesis_updates": updates,
-        "new_evidence": fresh,
+        "new_evidence": [],
         "summary": summary,
         "facts": findings,
         "interpretations": [],
@@ -388,9 +382,7 @@ def publish(c, r, body):
         and visible(x["published_at"], r["as_of"], x["published_precision"])
     }
     refs = body["evidence_refs"]
-    if not all(
-        isinstance(ref, dict) and ref.get("evidence_id") for ref in refs + body.get("new_evidence", [])
-    ):
+    if not all(isinstance(ref, dict) and ref.get("evidence_id") for ref in refs):
         raise PermissionError("missing citation")
     linked = set(_links(body))
     # Inline references in generated Markdown use the snapshot UUID in square brackets.
@@ -400,7 +392,7 @@ def publish(c, r, body):
     citations = {x["evidence_id"] for x in refs}
     if not citations or len(citations) != len(refs) or not linked <= citations <= valid.keys():
         raise PermissionError("invalid citation")
-    for ref in refs + body.get("new_evidence", []):
+    for ref in refs:
         snapshot = valid[ref["evidence_id"]]
         if (
             any(ref.get(k) != snapshot["content"][k] for k in ("title", "source_url"))
@@ -409,13 +401,6 @@ def publish(c, r, body):
             or ref.get("retrieved_at") != snapshot["content"].get("retrieved_at")
         ):
             raise PermissionError("citation mismatch")
-    if r["spec"].get("_watch"):
-        from .notifications import changes
-
-        conflict = any(q["status"] == "conflicted" for q in body["questions"])
-        updates, fresh = changes(r["spec"]["_watch"], list(valid.values()), refs, conflict)
-        if not fresh or fresh != body["new_evidence"] or updates != body["hypothesis_updates"]:
-            raise PermissionError("invalid event evidence")
     rid = c.execute(
         """insert into research_report(owner_id,task_id,run_id,symbol,as_of,parent_report_id,delivery_status,content,content_sha256)
  values(%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
@@ -437,7 +422,6 @@ def publish(c, r, body):
         "questions",
         "gaps",
         "evidence_refs",
-        *(["hypothesis_updates"] if body["hypothesis_updates"] else []),
     ):
         value = body[section]
         c.execute(
@@ -448,10 +432,10 @@ def publish(c, r, body):
         "update research_run set published_report_id=%s,stop_reason=%s where id=%s",
         (rid, body["stop_reason"], r["id"]),
     )
-    if r["spec"].get("_watch"):
-        from .notifications import complete
-
-        complete(c, r, rid, body)
+    c.execute(
+        "update proactive_notification set report_id=%s where payload_json->>'task_id'=%s and report_id is null",
+        (rid, str(r["task_id"])),
+    )
     return {"report_id": str(rid)}, {
         "task_id": str(r["task_id"]),
         "report_id": str(rid),
@@ -474,9 +458,6 @@ def _normalized(q):
 def _sources(run, question):
     scope = run["spec"]["scope"]
     primary = topic(question)
-    watch = run["spec"].get("_watch")
-    if watch and watch["question"] == question:
-        return [primary if primary in scope else scope[0]]
     if primary == ANN:
         candidates = [ANN, FINANCE] if needs_original(question) else [ANN, NEWS, WEB]
     else:
@@ -541,11 +522,8 @@ async def gather(state: ResearchState, config: RunnableConfig):
         # Select before fan-out so concurrent sources cannot overspend one remaining step.
         if ctx.steps_left is not None:
             pending = [item for item in pending if _step_key(*item) not in ctx.completed]
-            trigger = spec.get("_watch", {}).get("question")
-            inputs = [item for item in pending if item[0] == trigger]
-            sources = [item for item in pending if item[0] != trigger]
-            exhausted = len(sources) > ctx.steps_left
-            pending = inputs + sources[:ctx.steps_left]
+            exhausted = len(pending) > ctx.steps_left
+            pending = pending[:ctx.steps_left]
         results = await asyncio.gather(
             *(ctx.call(_retrieve, ctx, run, *item) for item in pending), return_exceptions=True
         )

@@ -21,7 +21,6 @@ from .db import CopilotDatabase
 from .embeddings import Embeddings, OpenAIEmbeddings
 from .financial_source import AKShareFinancials, FinancialSource
 from .financials import Financials
-from .goals import Goals
 from .local_runtime import LocalCache, LocalLockManager
 from .market import MarketCache
 from .market_intel import (
@@ -59,6 +58,7 @@ class CopilotService:
         research_llm: LLMProvider | None = None,
         chat_llm: ChatLLMProtocol | None = None,
         dreaming_llm: Callable[[dict], dict] | None = None,
+        alert_llm: Callable[[dict], str] | None = None,
         tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
         etf_source: EtfProfileSource | None = None,
         announcement_source: AnnouncementSyncSource | None = None,
@@ -117,14 +117,13 @@ class CopilotService:
         self.chat_store = ChatEntryStore(
             self.database, SYSTEM_PROMPT, self.toolbox.openai_tool_schemas, memory_store=self.memory_store,
         )
-        self.goals = Goals(self)
         self.tasks = Tasks(self)
         from .research import Research
         self.research_llm = research_llm
         self.research = Research(self)
         from .proactive import Proactive
 
-        self.proactive = Proactive(self)
+        self.proactive = Proactive(self, alert_llm=alert_llm)
         self.runs = RunRegistry(self)
         self.workers = []
         self.artifact_store = build_artifact_store(

@@ -5,11 +5,10 @@ from psycopg.types.json import Jsonb
 
 from backend.copilot.models import MarketError
 
-from .goals import digest, missing, uid
 from .research_budget import Budget, balance, limits, research_owner_lock
 from .research_graph import execute_graph
 from .research_sources import SH, TOOLS
-from .tasks import event, now
+from .tasks import digest, event, missing, now, uid
 
 
 def invalid(code="INVALID_PLAN", status=400):
@@ -177,9 +176,6 @@ class Research(Budget):
                 invalid("INVALID_SYMBOL")
             data = {**data, "symbol": items[0]["symbol"]}
         with self.db.connect() as c:
-            from .goals import lock
-
-            lock(c, owner)
             research_owner_lock(c, owner)
             if context:
                 # Keep the server-bound turn and ownership checks independent of message text.
@@ -261,8 +257,6 @@ class Research(Budget):
                 or data["expected_version"] != v
             ):
                 invalid("VERSION_CONFLICT", 409)
-            if p["spec"].get("_watch"):
-                invalid("WATCH_SCOPE_LOCKED", 409)
             if action == "edit":
                 if data.keys() - editable - {"expected_version"}:
                     invalid()
@@ -276,17 +270,6 @@ class Research(Budget):
             if set(data) != {"expected_version"}:
                 invalid()
             return self.start(c, p)
-        candidate = owned(c, "background_task", owner, id)
-        if candidate["goal_id"]:
-            from .proactive import guard
-
-            if not guard(c, candidate, retry=action == "retry"):
-                invalid("WATCH_SCOPE_LOCKED", 409)
-            if (
-                action == "supplement"
-                and data.get("question") not in self.run(c, candidate["id"])["spec"]["questions"]
-            ):
-                invalid("WATCH_SCOPE_LOCKED", 409)
         t = owned(c, "background_task", owner, id, for_update=True)
         r = self.run(c, t["id"], for_update=True) or missing()
         if r["owner_id"] != owner:
@@ -307,24 +290,12 @@ class Research(Budget):
             left = balance(c, r)["remaining"]
             if min(left.values()) <= 0:
                 invalid("BUDGET_EXHAUSTED", 409)
-            watch = None
-            if t["goal_id"]:
-                watch = c.execute(
-                    "select * from proactive_event_log where id=%s", (t["event_log_id"],)
-                ).fetchone()
-            result = self.enqueue(
+            return self.enqueue(
                 c,
                 owned(c, "research_plan", owner, r["plan_id"], for_update=True),
                 r["plan_version"],
                 r,
-                watch=watch,
             )
-            if watch:
-                c.execute(
-                    "update proactive_event_log set task_id=%s,status='dispatched',attempts=attempts+1 where id=%s",
-                    (result["task_id"], watch["id"]),
-                )
-            return result
         if t["status"] not in ("pending", "running") or t["cancel_requested_at"]:
             raise MarketError(
                 409, "TASK_ALREADY_FINISHED", "Use /reports/{id}/continue"
@@ -403,56 +374,16 @@ class Research(Budget):
         )
         return result
 
-    def incremental(self, c, g, e):
-        p = g["task_payload_json"]
-        detail = e["detail_json"]
-        question = "本次公告披露" if detail["kind"] == "announcement" else "本次收盘行情"
-        spec = specification({**p, "questions": list(dict.fromkeys([question, *p["questions"]]))})
-        from .notifications import identity
-
-        parent = owned(c, "research_report", g["owner_id"], g["latest_report_id"])
-        prior = [identity(ref) for ref in parent["content"]["evidence_refs"]]
-        spec.update(
-            as_of_mode="explicit",
-            _watch={
-                "prior": prior,
-                "event_id": str(e["id"]),
-                "question": question,
-                "detail": detail,
-                "hypotheses": p["hypotheses"],
-                "counter_conditions": p["counter_conditions"],
-                "watch_items": p["watch_items"],
-                "origin_report_id": p["origin_report_id"],
-            },
-        )
-        channel = "scheduler" if e["event_type"] == "schedule" else "event"
-        plan = c.execute(
-            """insert into research_plan(owner_id,symbol,as_of,parent_report_id,spec,source_channel)
-            values(%s,%s,%s,%s,%s,%s) returning *""",
-            (g["owner_id"], p["symbol"], now(c), g["latest_report_id"], Jsonb(spec), channel),
-        ).fetchone()
-        c.execute(
-            "insert into research_plan_version(plan_id,version,spec) values(%s,1,%s)",
-            (plan["id"], Jsonb(spec)),
-        )
-        result = self.enqueue(c, plan, 1, watch=e)
-        c.execute(
-            """update proactive_event_log set task_id=%s,status='dispatched',attempts=attempts+1,updated_at=now()
-            where id=%s""",
-            (result["task_id"], e["id"]),
-        )
-
-    def enqueue(self, c, p, v, prior=None, context=None, watch=None):
+    def enqueue(self, c, p, v, prior=None, context=None):
         instant = self.check_daily(c, p["owner_id"])
         run = c.execute("select copilot_uuidv7() id").fetchone()["id"]
         payload = validate({"plan_id": p["id"], "plan_version": v, "run_id": run})
-        channel = p["source_channel"] if watch else "agent" if context else "http"
+        channel = "agent" if context else "http"
         t = self.tasks._insert(
             c,
             p["owner_id"],
             "stock_research",
             payload,
-            watch["goal_id"] if watch else None,
             None,
             channel,
             digest([None, "stock_research", payload, channel]),
@@ -460,11 +391,6 @@ class Research(Budget):
             p["spec"].get("_origin_conversation_id"),
             instant,
         )
-        if watch:
-            c.execute(
-                "update background_task set goal_version=%s,event_log_id=%s where id=%s",
-                (watch["goal_version"], watch["id"], t["id"]),
-            )
         old = prior or {}
         return c.execute(
             """insert into research_run(id,owner_id,symbol,task_id,plan_id,plan_version,is_initial_start,retry_of_task_id,budget_id,as_of,total_deadline_at,supplement_version,supplements)
@@ -704,7 +630,6 @@ class Research(Budget):
                     "questions",
                     "gaps",
                     "evidence_refs",
-                    "hypothesis_updates",
                 ],
             )
         values = [body["summary"]] if section == "summary" else body.get(section, [])
@@ -720,7 +645,7 @@ class Research(Budget):
             ids = []
             if section in ("key_findings", "evidence_refs"):
                 ids = [item["evidence_id"]]
-            elif section in ("questions", "hypothesis_updates"):
+            elif section == "questions":
                 ids = item["evidence_ids"][:5]
                 item = {**item, "evidence_ids": ids}
             elif section == "summary":

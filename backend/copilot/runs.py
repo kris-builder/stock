@@ -9,7 +9,7 @@ from backend.copilot.models import MarketError
 
 from .chat_store import ChatEntry, env_int
 from .deadline import remaining, timeout_for
-from .goals import digest, missing, uid
+from .tasks import digest, missing, uid
 
 log = logging.getLogger(__name__)
 
@@ -98,10 +98,7 @@ class RunRegistry:
         acquired = self.locks.set("lock:chat:" + conv, f"{self.worker}:{run}", nx=True, ex=seconds)
         try:
             with self.db.connect() as c:
-                from .goals import lock
-
                 self.service.memory_store.lock(c, owner)
-                lock(c, owner)
                 self.store._lock(c, conv)
                 self.duplicate(c, conv, request)
                 if (

@@ -113,3 +113,155 @@ ALTER TABLE memory_document
 
 CREATE INDEX IF NOT EXISTS memory_document_embedding_idx
     ON memory_document USING hnsw (embedding vector_cosine_ops);
+
+-- Section 2: Light watchlist alerts + slim proactive_notification + drop legacy goal/event tables
+
+ALTER TABLE watchlist_item
+    ADD COLUMN IF NOT EXISTS watch_focus TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS alert_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS quiet_start TEXT NOT NULL DEFAULT '22:00',
+    ADD COLUMN IF NOT EXISTS quiet_end TEXT NOT NULL DEFAULT '08:00',
+    ADD COLUMN IF NOT EXISTS daily_limit INTEGER NOT NULL DEFAULT 3,
+    ADD COLUMN IF NOT EXISTS anomaly_pct_threshold NUMERIC(10,4) NOT NULL DEFAULT 3.0,
+    ADD COLUMN IF NOT EXISTS volume_ratio_threshold NUMERIC(10,4) NOT NULL DEFAULT 1.8,
+    ADD COLUMN IF NOT EXISTS observed_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
+
+ALTER TABLE watchlist_item
+    ALTER COLUMN updated_at SET DEFAULT clock_timestamp();
+
+CREATE INDEX IF NOT EXISTS watchlist_item_alert_enabled_idx
+    ON watchlist_item (symbol)
+    WHERE alert_enabled = TRUE;
+
+-- Clear foreign-key dependencies from background_task to copilot_goal / proactive_event_log.
+DO $$
+DECLARE
+    con RECORD;
+BEGIN
+    IF to_regclass(format('%I.background_task', current_schema())) IS NOT NULL THEN
+        FOR con IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_class rt ON rt.oid = c.confrelid
+            WHERE t.relname = 'background_task'
+              AND n.nspname = current_schema()
+              AND c.contype = 'f'
+              AND rt.relname IN ('copilot_goal', 'proactive_event_log')
+        LOOP
+            EXECUTE format('ALTER TABLE background_task DROP CONSTRAINT IF EXISTS %I', con.conname);
+        END LOOP;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'background_task'
+              AND column_name = 'goal_id'
+        ) THEN
+            UPDATE background_task SET goal_id = NULL WHERE goal_id IS NOT NULL;
+        END IF;
+
+        ALTER TABLE background_task
+            DROP COLUMN IF EXISTS event_log_id,
+            DROP COLUMN IF EXISTS goal_version;
+    END IF;
+END $$;
+
+-- Preserve core rows (if upgrading from 010/011) before rebuilding slim proactive_notification.
+DO $$
+DECLARE
+    has_legacy BOOLEAN;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'proactive_notification'
+          AND column_name = 'goal_id'
+    ) INTO has_legacy;
+
+    IF has_legacy THEN
+        CREATE TEMP TABLE _w4b_legacy_notifications ON COMMIT DROP AS
+        SELECT
+            id,
+            symbol,
+            'announcement'::text AS event_type,
+            event_fingerprint,
+            title,
+            summary,
+            ''::text AS source_url,
+            ''::text AS source_title,
+            report_id,
+            CASE
+                WHEN status IN ('delivered', 'deferred', 'suppressed') THEN status
+                ELSE 'suppressed'
+            END AS status,
+            deliver_after,
+            delivered_at,
+            read_at,
+            dismissed_at,
+            COALESCE(payload_json, '{}'::jsonb) AS payload_json,
+            created_at
+        FROM proactive_notification;
+
+        EXECUTE format('DROP TABLE IF EXISTS %I.proactive_notification CASCADE', current_schema());
+    END IF;
+
+    EXECUTE format('DROP TABLE IF EXISTS %I.proactive_event_log CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.conversation_goal_cursor CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.goal_revision CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.owner_goal_seq CASCADE', current_schema());
+    EXECUTE format('DROP TABLE IF EXISTS %I.copilot_goal CASCADE', current_schema());
+
+    EXECUTE format($sql$
+        CREATE TABLE IF NOT EXISTS %I.proactive_notification (
+            id UUID PRIMARY KEY DEFAULT copilot_uuidv7(),
+            symbol TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK (event_type IN ('announcement', 'price_anomaly')),
+            event_fingerprint TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            source_url TEXT NOT NULL DEFAULT '',
+            source_title TEXT NOT NULL DEFAULT '',
+            report_id UUID,
+            status TEXT NOT NULL DEFAULT 'delivered' CHECK (status IN ('delivered', 'deferred', 'suppressed')),
+            deliver_after TIMESTAMPTZ,
+            delivered_at TIMESTAMPTZ,
+            read_at TIMESTAMPTZ,
+            dismissed_at TIMESTAMPTZ,
+            payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+        )
+    $sql$, current_schema());
+
+    IF has_legacy THEN
+        INSERT INTO proactive_notification (
+            id, symbol, event_type, event_fingerprint, title, summary,
+            source_url, source_title, report_id, status,
+            deliver_after, delivered_at, read_at, dismissed_at, payload_json, created_at
+        )
+        SELECT
+            id, symbol, event_type, event_fingerprint, title, summary,
+            source_url, source_title, report_id, status,
+            deliver_after, delivered_at, read_at, dismissed_at, payload_json, created_at
+        FROM _w4b_legacy_notifications
+        ON CONFLICT (id) DO NOTHING;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS proactive_notification_due_idx
+    ON proactive_notification (status, deliver_after)
+    WHERE status = 'deferred';
+
+CREATE INDEX IF NOT EXISTS proactive_notification_dedup_idx
+    ON proactive_notification (symbol, event_fingerprint, delivered_at DESC);
+
+CREATE INDEX IF NOT EXISTS proactive_notification_delivered_idx
+    ON proactive_notification (delivered_at DESC)
+    WHERE status = 'delivered' AND dismissed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS proactive_notification_quota_idx
+    ON proactive_notification (delivered_at DESC)
+    WHERE delivered_at IS NOT NULL;

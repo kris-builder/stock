@@ -229,48 +229,29 @@ class MemoryUpdate(MemoryForget):
     category: ShortText | None = None
 
 
-class GoalList(ToolArgs):
-    """List current goals and approval state."""
+class WatchlistAlertUpdate(ToolArgs):
+    """Update a security's natural-language watch focus and light alert toggle on the watchlist."""
 
+    symbol: Symbol
+    watch_focus: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = Field(
+        None, description="One-sentence natural-language watch focus; empty string clears it"
+    )
+    alert_enabled: bool | None = Field(
+        None, description="Enable or disable lightweight announcement and close-anomaly alerts"
+    )
 
-class GoalFields(ToolArgs):
-    task_type: str | None = None
-    task_payload: dict | None = None
-    schedule_type: str | None = None
-    schedule_spec: dict | None = None
-    timezone: str | None = None
-
-
-class GoalCreate(GoalFields):
-    """Save a plan requiring explicit user approval."""
-
-    title: str
-    objective: str
-
-
-class GoalUpdate(GoalFields):
-    """Edit a plan, requiring renewed user approval."""
-
-    goal_id: str = Field(min_length=1)
-    expected_version: int
-    title: str | None = None
-    objective: str | None = None
-    status: str | None = None
-
-
-class TaskDispatch(ToolArgs):
-    """Dispatch an approved end-of-day brief."""
-
-    goal_id: str = Field(min_length=1)
-    task_type: Literal["eod_brief"]
-    payload: dict
+    @model_validator(mode="after")
+    def has_update(self):
+        if self.watch_focus is None and self.alert_enabled is None:
+            raise ValueError("Provide watch_focus or alert_enabled")
+        return self
 
 
 @dataclass(frozen=True)
 class Tool:
     model: type[BaseModel]
     label: str
-    group: Literal["market", "history", "memory", "goal", "research"] = "market"
+    group: Literal["market", "history", "memory", "watchlist", "research"] = "market"
     write: bool = False
 
 
@@ -299,10 +280,7 @@ TOOL_REGISTRY = {
     "memory_write": Tool(MemoryWrite, "正在记录个人记忆", "memory", write=True),
     "memory_update": Tool(MemoryUpdate, "正在修订个人记忆", "memory", write=True),
     "memory_forget": Tool(MemoryForget, "正在遗忘个人记忆", "memory", write=True),
-    "goal_list": Tool(GoalList, "正在查看目标", "goal"),
-    "goal_create": Tool(GoalCreate, "正在创建目标", "goal", write=True),
-    "goal_update": Tool(GoalUpdate, "正在修改目标", "goal", write=True),
-    "task_dispatch": Tool(TaskDispatch, "正在派发后台任务", "goal", write=True),
+    "update_watchlist_alert": Tool(WatchlistAlertUpdate, "正在更新关注清单与提醒设置", "watchlist", write=True),
     "get_research_status": _research_tool(research_tools.get_research_status, "正在查找研究任务或报告"),
     "read_research_report": _research_tool(research_tools.read_research_report, "正在核验报告章节"),
     "start_stock_research": _research_tool(research_tools.start_stock_research, "正在委派研究"),
@@ -314,7 +292,7 @@ READ_ONLY_TOOLS = ALLOWED_TOOLS - WRITE_TOOLS
 HISTORY_TOOLS = frozenset(name for name, tool in TOOL_REGISTRY.items() if tool.group == "history")
 MEMORY_TOOLS = frozenset(name for name, tool in TOOL_REGISTRY.items() if tool.group == "memory")
 MEMORY_WRITE_TOOLS = MEMORY_TOOLS & WRITE_TOOLS
-PERSONAL_TOOLS = frozenset(name for name, tool in TOOL_REGISTRY.items() if tool.group in {"memory", "goal", "research"})
+PERSONAL_TOOLS = frozenset(name for name, tool in TOOL_REGISTRY.items() if tool.group in {"memory", "watchlist", "research"})
 
 
 def validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
@@ -326,7 +304,7 @@ def validate_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     _reject_nul(args)
     if tool.group == "research":
         return research_tools.arguments(tool_name, args)
-    return tool.model.model_validate(args).model_dump(exclude_none=tool.group == "goal")
+    return tool.model.model_validate(args).model_dump(exclude_none=tool.group == "watchlist")
 
 
 def export_openai_tool_schemas() -> list[dict[str, Any]]:

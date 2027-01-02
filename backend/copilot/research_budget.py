@@ -164,11 +164,6 @@ class Budget:
             raise Lost()
 
     def lock_run(self, c, token, *, guarded=False):
-        if not guarded and token.get("goal_id"):
-            from .proactive import guard
-
-            if not guard(c, token):
-                raise Lost()
         t = c.execute(
             "select * from background_task where id=%s for update", (token["id"],)
         ).fetchone()

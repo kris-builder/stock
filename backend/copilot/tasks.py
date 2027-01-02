@@ -1,9 +1,10 @@
+import hashlib
 import json
 import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
@@ -11,9 +12,40 @@ from backend.copilot.models import MarketError
 
 from .chat_store import env_int
 from .deadline import deadline_scope, remaining
-from .goals import digest, get_goal, lock, missing, next_time, payload, uid
 
 log = logging.getLogger(__name__)
+
+
+def missing():
+    raise MarketError(404, "NOT_FOUND", "Resource not found")
+
+
+def uid(value):
+    try:
+        return UUID(str(value))
+    except ValueError:
+        missing()
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def payload(data):
+    if not isinstance(data, dict) or set(data) - {"trade_date"}:
+        raise MarketError(400, "INVALID_REQUEST", "Invalid payload")
+    day = data.get("trade_date")
+    if day is not None:
+        try:
+            if datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+                raise ValueError
+        except (TypeError, ValueError) as e:
+            raise MarketError(400, "INVALID_REQUEST", "Invalid trade date") from e
+    return {"trade_date": day}
+
+
+def _task_lock(c, owner):
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('copilot:task:' || %s, 0))", (owner,))
 
 
 class ApprovalWorkflowSeam(Protocol):
@@ -91,16 +123,6 @@ def retry(c, t, error):
     return row
 
 
-def authorized(g):
-    a = g["auth_scope_json"]
-    return (
-        g["status"] == "active"
-        and a.get("authorized") is True
-        and a["level"] == 4
-        and g["task_type"] in a["allowed_task_types"]
-    )
-
-
 class Tasks:
     def __init__(self, service):
         self.service = service
@@ -113,14 +135,7 @@ class Tasks:
         self.validators = {"eod_brief": payload}
         self.handlers = {"eod_brief": self.brief}
 
-    def dispatch_event_task(self, owner_id, goal_id, event_id, task_type, payload):
-        if not event_id or not goal_id:
-            missing()
-        return self.dispatch(
-            owner_id, task_type, payload, goal_id, f"goal:{uid(goal_id)}:event:{event_id}", "event"
-        )
-
-    def dispatch(self, owner, task_type, payload, goal_id=None, key=None, channel="http", context=None):
+    def dispatch(self, owner, task_type, payload, key=None, channel="http", context=None):
         if (
             channel == "http"
             and not context
@@ -134,24 +149,22 @@ class Tasks:
             owner = context.owner_id
             key = "agent:" + digest([context.conversation_id, context.turn_id, context.tool_call_id])
         with self.db.connect() as c:
-            lock(c, owner)
-            goal = get_goal(c, owner, goal_id, True) if goal_id is not None else None
-            result = self._enqueue(c, owner, task_type, payload, goal, key, channel, context)
+            _task_lock(c, owner)
+            result = self._enqueue(c, owner, task_type, payload, key, channel, context)
             if context:
                 from .runs import check_context
 
                 check_context(c, context)
             return result
 
-    def _enqueue(self, c, owner, kind, data, g, key, channel, context=None):
+    def _enqueue(self, c, owner, kind, data, key, channel, context=None):
         if kind != "eod_brief":
             raise MarketError(400, "INVALID_REQUEST", "Unsupported task")
-        return self.enqueue(c, owner, kind, data, g, key, channel, context)
+        return self.enqueue(c, owner, kind, data, key, channel, context)
 
-    def enqueue(self, c, owner, kind, data, g, key, channel, context=None):
+    def enqueue(self, c, owner, kind, data, key, channel, context=None):
         p = self.validators[kind](data)
-        gid = g and g["id"]
-        fingerprint = digest([gid, kind, p, channel])
+        fingerprint = digest([None, kind, p, channel])
         if key:
             prior = c.execute(
                 "SELECT * FROM background_task WHERE owner_id=%s AND idempotency_key=%s", (owner, key)
@@ -160,25 +173,13 @@ class Tasks:
                 if prior["request_hash"] != fingerprint:
                     raise MarketError(409, "IDEMPOTENCY_CONFLICT", "Request changed")
                 return prior
-        if not g and channel != "http":
-            raise MarketError(403, "UNAUTHORIZED", "Goal required")
-        if g:
-            if not authorized(g) or g["task_type"] != kind or p != g["task_payload_json"]:
-                raise MarketError(403, "UNAUTHORIZED", "Goal approval required")
-            if (
-                g["last_dispatched_at"]
-                and (now(c) - g["last_dispatched_at"]).total_seconds()
-                < g["auth_scope_json"]["min_interval_seconds"]
-            ):
-                raise MarketError(409, "RATE_LIMIT", "Goal interval")
-            c.execute("UPDATE copilot_goal SET last_dispatched_at=clock_timestamp() WHERE id=%s", (gid,))
         if kind == "eod_brief" and p["trade_date"] is None:
             latest = c.execute(
                 """SELECT max(trade_date) AS d FROM market_bar_cache JOIN watchlist_item USING(symbol)"""
             ).fetchone()["d"]
             if latest:
                 p["trade_date"] = latest.isoformat()
-        return self._insert(c, owner, kind, p, gid, key, channel, fingerprint, context)
+        return self._insert(c, owner, kind, p, key, channel, fingerprint, context)
 
     def _insert(
         self,
@@ -186,7 +187,6 @@ class Tasks:
         owner,
         kind,
         p,
-        gid,
         key,
         channel,
         fingerprint,
@@ -196,14 +196,13 @@ class Tasks:
     ):
         trigger = {"scheduler": "scheduled", "event": "event"}.get(channel, "once")
         t = c.execute(
-            """INSERT INTO background_task(owner_id,source_channel,trigger_type,goal_id,conversation_id,turn_id,
+            """INSERT INTO background_task(owner_id,source_channel,trigger_type,conversation_id,turn_id,
          task_type,idempotency_key,request_hash,payload_json,payload_summary,max_retries,created_at)
-         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now())) RETURNING *""",
+         VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,coalesce(%s,now())) RETURNING *""",
             (
                 owner,
                 channel,
                 trigger,
-                gid,
                 context.conversation_id if context else conversation,
                 context and context.turn_id,
                 kind,
@@ -218,37 +217,6 @@ class Tasks:
         event(c, t, "pending")
         return t
 
-    def schedule(self):
-        with self.db.connect() as c:
-            due = c.execute(
-                "SELECT owner_id,id FROM copilot_goal WHERE task_type='eod_brief' AND status='active' AND next_run_at<=now()"
-            ).fetchall()
-        for row in due:
-            try:
-                with self.db.connect() as c:
-                    owner = row["owner_id"]
-                    lock(c, owner)
-                    g = get_goal(c, owner, row["id"], True)
-                    ts = now(c)
-                    when = g["next_run_at"]
-                    if not authorized(g) or not when or when > ts:
-                        continue
-                    kind, spec, tz = g["schedule_type"], g["schedule_spec_json"], g["timezone"]
-                    future = None
-                    if kind == "interval":
-                        step = timedelta(seconds=spec["interval_seconds"])
-                        when += ((ts - when) // step) * step
-                        future = when + step
-                    elif kind == "cron":
-                        when = next_time(kind, spec, tz, ts + timedelta(microseconds=1), previous=True)
-                        future = next_time(kind, spec, tz, ts)
-                    key = f"goal:{g['id']}:sched:{when.astimezone(UTC).isoformat()}"
-                    self._enqueue(c, owner, g["task_type"], g["task_payload_json"], g, key, "scheduler")
-                    c.execute("UPDATE copilot_goal SET next_run_at=%s WHERE id=%s", (future, g["id"]))
-            except MarketError as exc:
-                if exc.code != "RATE_LIMIT":
-                    log.exception("Schedule rejected")
-
     def read(self, owner, tid=None, action=None):
         with self.db.connect() as c:
             if tid is None:
@@ -257,16 +225,6 @@ class Tasks:
                         "SELECT * FROM background_task WHERE owner_id=%s ORDER BY created_at DESC", (owner,)
                     ).fetchall()
                 }
-            if action == "cancel":
-                from .proactive import guard
-
-                candidate = (
-                    c.execute(
-                        "select * from background_task where owner_id=%s and id=%s", (owner, uid(tid))
-                    ).fetchone()
-                    or missing()
-                )
-                guard(c, candidate)
             t = (
                 c.execute(
                     "SELECT * FROM background_task WHERE owner_id=%s AND id=%s FOR UPDATE", (owner, uid(tid))
@@ -309,13 +267,6 @@ class Tasks:
                 )
             }
 
-    def cancel_goal(self, c, gid):
-        for t in c.execute(
-            "SELECT * FROM background_task WHERE goal_id=%s AND status IN ('pending','running') ORDER BY id FOR UPDATE",
-            (gid,),
-        ).fetchall():
-            self._cancel(c, t)
-
     def _signal(self, t):
         with self._signal_lock:
             return self._signals.get((t["id"], t["lease_epoch"]))
@@ -347,33 +298,12 @@ class Tasks:
 
     def _claim(self, candidate):
         with self.db.connect() as c:
-            valid = True
-            if candidate["goal_id"]:
-                if candidate["task_type"] == "stock_research":
-                    from .proactive import guard
-
-                    valid = guard(c, candidate)
-                else:
-                    g = c.execute(
-                        "select * from copilot_goal where id=%s and owner_id=%s for share skip locked",
-                        (candidate["goal_id"], candidate["owner_id"]),
-                    ).fetchone()
-                    if not g or not authorized(g) or g["task_type"] != candidate["task_type"]:
-                        return
-                    if (
-                        g["task_payload_json"].get("trade_date")
-                        and g["task_payload_json"] != candidate["payload_json"]
-                    ):
-                        return
             t = c.execute(
                 """select * from background_task where id=%s and status='pending'
                  and (next_retry_at is null or next_retry_at<=now()) for update skip locked""",
                 (candidate["id"],),
             ).fetchone()
             if not t:
-                return
-            if not valid:
-                terminal(c, t, "cancelled")
                 return
             deadline = now(c) + timedelta(seconds=cfg("EXECUTION_TIMEOUT_SECONDS", 300))
             if candidate["task_type"] == "stock_research":
@@ -407,9 +337,6 @@ class Tasks:
         self, token, stage=None, progress=0, *, result=None, error=None, retryable=True, publish_fn=None
     ):
         with self.db.connect() as c:
-            from .proactive import guard
-
-            valid = guard(c, token)
             t = c.execute("SELECT * FROM background_task WHERE id=%s FOR UPDATE", (token["id"],)).fetchone()
             if (
                 t["status"] != "running"
@@ -418,7 +345,7 @@ class Tasks:
                 or min(t["lease_expires_at"], t["execution_deadline_at"]) <= now(c)
             ):
                 return False
-            if not valid or t["cancel_requested_at"]:
+            if t["cancel_requested_at"]:
                 terminal(c, t, "cancelled")
                 return False
             if result and t["task_type"] == "stock_research":
@@ -453,11 +380,8 @@ class Tasks:
                 and (worker_id<>%s or least(lease_expires_at,execution_deadline_at)+%s<=now())""",
                 (self.worker, grace),
             ).fetchall()
-        from .proactive import guard
-
         for candidate in candidates:
             with self.db.connect() as c:
-                valid = guard(c, candidate)
                 t = c.execute(
                     """select * from background_task where id=%s and status='running'
                     and (worker_id<>%s or least(lease_expires_at,execution_deadline_at)+%s<=now())
@@ -467,10 +391,7 @@ class Tasks:
                 if t:
                     if signal := self._signal(t):
                         signal.set()
-                    if valid:
-                        retry(c, t, "TIMEOUT")
-                    else:
-                        terminal(c, t, "cancelled")
+                    retry(c, t, "TIMEOUT")
 
     def brief(self, t):
         if not self.advance(t, "collect", 10):
@@ -589,7 +510,6 @@ class Tasks:
         while not self.stop.is_set():
             try:
                 self.recover()
-                self.schedule()
                 self.service.proactive.tick()
                 while not self.stop.is_set() and self.launch():
                     pass
