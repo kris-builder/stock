@@ -3,7 +3,7 @@ import type { Transport } from './api';
 import { parseChatEvent } from './copilot-contract';
 import type {
   AddWatchlistItem, Breakdown, ChatEvent, ChatRequest, DailyBars, DeleteWatchlistItem, EodBrief,
-  SymbolSearch, WatchlistItem, WatchlistResponse,
+  SymbolSearch, WatchlistItem, WatchlistPatch, WatchlistResponse,
 } from './copilot-contract';
 
 export function createCopilotApi(transport: Transport = (path, init) => fetch(path, init)) {
@@ -29,12 +29,20 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
     messages: (id: string, options: {limit?:number;before_seq?:number}={}, signal?: AbortSignal) => json<{items: import('./copilot-contract').HistoryMessage[];next_before_seq?:number}>(
       '/conversations/' + encodeURIComponent(id) + '/messages' + (Object.keys(options).length ? '?' + new URLSearchParams(Object.entries(options).map(([k,v])=>[k,String(v)])) : ''), { signal }),
     cancelChat: (id:string)=>json('/chat/cancel/'+encodeURIComponent(id),{method:'POST'}),
-    personal: async <T>(path:string,body?:object,method='POST')=>{
-      if(!body)return json<T>('/'+path)
-      const scope=method+' '+path
-      const response=await json<T>('/'+path,{method,headers:{'Content-Type':'application/json','Idempotency-Key':keys.for(scope,body)},body:JSON.stringify(body)})
-      keys.complete(scope,body)
-      return response
+    personal: async <T>(path: string, body?: object, method?: string) => {
+      const verb = method ?? (body !== undefined ? 'POST' : 'GET');
+      if (verb === 'GET' && body === undefined) return json<T>('/' + path);
+      const payload = body ?? {};
+      const scope = verb + ' ' + path;
+      const headers: Record<string, string> = { 'Idempotency-Key': keys.for(scope, payload) };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      const response = await json<T>('/' + path, {
+        method: verb,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      keys.complete(scope, payload);
+      return response;
     },
     research: <T>(path: string, signal?: AbortSignal) => json<T>('/research/' + path, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) }),
     async writeResearch<T>(path: string, body: object, method = 'POST') {
@@ -58,6 +66,12 @@ export function createCopilotApi(transport: Transport = (path, init) => fetch(pa
       json<WatchlistItem>('/watchlist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(idempotencyKey && { 'Idempotency-Key': idempotencyKey }) },
+        body: JSON.stringify(body),
+      }),
+    patchWatch: (symbol: string, body: WatchlistPatch) =>
+      json<WatchlistItem>('/watchlist/' + encodeURIComponent(symbol), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       }),
     remove: (symbol: string, idempotencyKey?: string) =>

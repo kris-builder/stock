@@ -5,32 +5,33 @@ export const sources: Record<string, string> = {
   get_market_news: '新闻快讯',
   public_web_search: '公开网页搜索',
 };
+export const defaultScope = [
+  'get_market_snapshot',
+  'get_financial_metrics',
+  'search_announcements',
+  'get_market_news',
+];
 export const limits: Record<string, string> = {
   max_steps: '步数',
-  max_searches: '检索次数',
-  max_model_calls: '模型调用次数',
-  max_tokens: '词元数',
   max_duration_seconds: '时长（秒）',
-  max_cost_usd: '费用（美元）',
 };
 export const presets: Record<string, string[]> = {
-  全面研究: ['近期行情和成交如何？', '营收、利润与现金流如何变化？', '重大披露'],
-  财务质量: ['营收和毛利如何变化？', '经营现金流与利润是否背离？'],
-  竞争格局: ['竞争格局发生了哪些变化？', '海外产能有哪些进展？'],
-  风险排查: ['有哪些重大风险披露？', '应收与存货有哪些风险？'],
+  全面研究: ['近期行情与估值如何？', '营收、利润与现金流有哪些变化？', '近期有哪些重大公告与风险？'],
+  财务质量: ['营收、毛利与净利润如何变化？', '经营现金流与利润是否匹配？'],
+  竞争格局: ['行业竞争格局发生了哪些变化？', '海外或新业务产能有哪些进展？'],
+  风险排查: ['近期有哪些重大风险披露？', '应收账款、存货与现金流有哪些隐患？'],
 };
 export const sections: Record<string, string> = {
-  summary: '摘要',
-  hypothesis_updates: '假设更新',
+  summary: '核心判断',
   key_findings: '核心发现与已核实事实',
   questions: '逐问题核查',
-  gaps: '缺口与受限来源',
-  evidence_refs: '证据来源',
+  gaps: '关键风险与待核对',
+  evidence_refs: '编号来源清单',
 };
 const labels: Record<string, string> = {
   ...sources,
   ...limits,
-  quick: '快速',
+  quick: '快查',
   deep: '深度',
   custom: '自定义',
   official_disclosure: '法定披露',
@@ -48,6 +49,8 @@ const labels: Record<string, string> = {
   queued: '排队中',
   plan: '制定计划',
   gather: '收集证据',
+  reflect: '反思核验',
+  report: '撰写研报',
   follow: '补查',
   counter_evidence: '查找反证',
   verify: '核验',
@@ -59,7 +62,8 @@ const labels: Record<string, string> = {
   failed: '执行失败',
   partial: '部分完成（含缺口）',
   complete: '完整交付',
-  budget_exhausted: '预算耗尽，请新建计划调整预算',
+  budget_exhausted: '步数或时长预算已用完，请重新发起研究',
+  daily_limit_exceeded: '今日研究次数已达上限，请明天再试',
   zero_evidence: '无有效公开证据，已按护栏拒答，未生成报告',
   sufficient_evidence: '证据已满足要求',
   source_gap: '部分来源缺失',
@@ -79,9 +83,17 @@ const labels: Record<string, string> = {
   equity: '股东权益',
   timeout: '执行超时',
   source_error: '来源异常',
+  invalid_symbol: '仅支持 A 股个股深度研究，请重新选择标的',
+  ambiguous_symbol: '匹配到多个标的，请从候选中明确选择',
+  invalid_plan: '研究参数不完整，请检查标的与问题',
+  not_failed: '该任务不是失败状态，无需重试',
+  depth_not_allowed: '当前研究档位未开启自动直跑',
+  task_already_finished: '任务已结束，请前往报告继续研究',
 };
 export function label(key?: string, fallback = '未提供') {
-  return key && Object.hasOwn(labels, key) ? labels[key] : fallback;
+  if (!key) return fallback;
+  const normalized = key.trim().toLowerCase();
+  return Object.hasOwn(labels, normalized) ? labels[normalized] : fallback;
 }
 export function gapText(value: string) {
   return label(value, /^[a-z_]+$/i.test(value) ? '资料获取受限' : value);
@@ -91,35 +103,21 @@ export function shanghai(value?: string) {
   const date = new Date(value);
   return Number.isFinite(+date) ? new Date(+date + 28800000).toISOString().slice(0, 19).replace('T', ' ') : value;
 }
-export function cutoff(local: string) {
-  return local + (local.length === 16 ? ':00' : '') + '+08:00';
-}
 export type Security = { symbol: string; name?: string };
-export type Budget = Record<string, number>;
-export interface Plan extends Security {
-  id: string;
-  version: number;
-  depth: string;
-  as_of: string;
-  objective: string;
-  questions: string[];
-  focus_areas: string[];
-  scope: string[];
-  effective_budget: Budget;
-  pricing?: string;
-  parent_report_id?: string;
-}
+export type ResearchDepth = 'quick' | 'deep';
 export interface Task {
   source_channel?: string;
   as_of?: string;
   task_id: string;
   symbol: string;
+  depth?: string;
   status: string;
   stage: string;
   report_id?: string;
   remaining_questions?: string[];
   cancel_requested_at?: string;
   error_code?: string;
+  error_message?: string;
   stop_reason?: string;
   source_count?: number;
   created_at?: string;
@@ -150,7 +148,7 @@ export type Evidence = {
   title: string;
   source_url: string;
   document_id?: string;
-  cell?: Cell;
+  cell?: Cell | null;
   source_category?: string;
   page_number?: number;
   paragraph_index?: number;
@@ -169,20 +167,20 @@ export type Fact = {
 };
 export type Report = {
   open_questions?: string[];
-  hypothesis_updates?: import('./copilot-personal').Update[];
   id: string;
   symbol: string;
   as_of: string;
   created_at: string;
   delivery_status: string;
   summary: string;
+  markdown_report?: string;
   stop_reason?: string;
   parent_report_id?: string;
   scope?: string[];
   facts?: Fact[];
   key_findings?: Fact[];
   evidence_refs: Evidence[];
-  questions: {
+  questions?: {
     question: string;
     status: string;
     crosscheck?: string;
@@ -195,6 +193,19 @@ export type Report = {
   interpretations?: string[];
   hypotheses?: string[];
 };
+export type CompareResult = {
+  has_previous: boolean;
+  current_report_id: string;
+  previous_report_id: string | null;
+  symbol: string;
+  current_as_of?: string;
+  previous_as_of?: string;
+  comparison_summary: string;
+  conclusion_changes: string[];
+  metric_changes: string[];
+  new_sources: { title: string; source_url: string; published_at?: string | null }[];
+  mode: 'llm' | 'deterministic' | 'none';
+};
 const normalize = (s: string) => s.trim().replace(/\s+/g, ' ');
 export function facts(r: Report) {
   const unique = new Map<string, Fact>();
@@ -202,105 +213,8 @@ export function facts(r: Report) {
     unique.set(JSON.stringify([normalize(f.fact)]), f);
   return [...unique.values()];
 }
-export function branches(r: Report, list: Report[]) {
-  return list.filter(
-    (x) =>
-      x.id !== r.id &&
-      (x.parent_report_id === r.id || (!!r.parent_report_id && x.parent_report_id === r.parent_report_id)),
-  );
-}
-function identity(r: Report, f: Fact) {
-  const ref = r.evidence_refs.find((x) => x.evidence_id === f.evidence_id);
-  const c = ref?.cell;
-  const key = c
-    ? [r.symbol, ref?.report_period ?? c.period, c.table, c.row, c.columns, c.unit]
-    : [r.symbol, normalize(f.fact)];
-  const source = ref && [
-    ref.content_sha256 || ref.document_id || ref.source_url,
-    ref.content_sha256 ? null : ref.content_version,
-    ref.page_number,
-    ref.paragraph_index,
-  ];
-  return {
-    key: JSON.stringify(key),
-    source: JSON.stringify(source),
-    text: f.fact,
-    value: c ? [c.current, c.prior].join(' / ') + ' ' + c.unit : normalize(f.fact),
-    row: c?.row,
-  };
-}
-function basis(r: Report) {
-  const set = (a: unknown[]) => [...new Set(a.filter(Boolean))].sort();
-  return JSON.stringify([
-    r.as_of,
-    set(r.evidence_refs.map((e) => e.report_period ?? e.cell?.period)),
-    set(r.scope ?? r.questions.map((q) => [q.required, q.authorized].join(':'))),
-    set(r.evidence_refs.map((e) => e.source_category)),
-  ]);
-}
-export function compareReports(parent: Report, current: Report) {
-  const before = facts(parent).map((f) => identity(parent, f));
-  const after = facts(current).map((f) => identity(current, f));
-  const changes: string[] = [],
-    sources: string[] = [],
-    left: string[] = [],
-    right: string[] = [];
-  for (const a of before) {
-    const matches = after.filter((b) => a.key === b.key);
-    if (matches.length !== 1 || before.filter((b) => b.key === a.key).length !== 1) {
-      left.push(a.text);
-      continue;
-    }
-    const b = matches[0];
-    if (a.value !== b.value) changes.push(a.row + '：' + a.value + ' → ' + b.value);
-    if (a.source !== b.source) sources.push(b.text);
-  }
-  for (const b of after) {
-    if (before.filter((a) => a.key === b.key).length !== 1 || after.filter((a) => a.key === b.key).length !== 1)
-      right.push(b.text);
-  }
-  const questions = parent.questions.map((q) => {
-    const next = current.questions.find((x) => normalize(x.question) === normalize(q.question));
-    return (
-      q.question +
-      ' · ' +
-      (!next
-        ? '本版未覆盖'
-        : q.status !== 'answered' && next.status === 'answered'
-          ? '缺口已解决'
-          : label(q.status) + ' → ' + label(next.status))
-    );
-  });
-  for (const q of current.questions)
-    if (!parent.questions.some((p) => normalize(p.question) === normalize(q.question)))
-      questions.push(q.question + ' · 本版新增问题 · ' + label(q.status));
-  return { different: basis(parent) !== basis(current), changes, sources, left, right, questions };
-}
-export function followQuestion(r: Report, ref?: Evidence, question?: string) {
-  const c = ref?.cell;
-  if (c)
-    return (
-      r.symbol +
-      ' ' +
-      (c.period ?? ref?.report_period ?? c.columns[0]) +
-      ' 年报原表中，' +
-      c.table +
-      '的' +
-      c.row +
-      '（单位：' +
-      c.unit +
-      '）在第' +
-      ref?.page_number +
-      '页的本期与上期金额分别是多少？'
-    );
-  const subject = question ?? r.questions[0]?.question ?? '有哪些重大披露需要核对？';
-  return (
-    (subject.startsWith(r.symbol) ? '' : r.symbol + ' ') +
-    subject.replace(/ 请补查可核实的来源与反证。$/, '') +
-    ' 请补查可核实的来源与反证。'
-  );
-}
-export function external(url: string) {
+export function external(url?: string) {
+  if (!url) return undefined;
   try {
     const u = new URL(url);
     if (['https:', 'http:'].includes(u.protocol)) return u.href;

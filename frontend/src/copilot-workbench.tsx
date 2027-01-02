@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createCopilotApi, type CopilotApi } from './copilot-api';
 import { ResearchPage } from './copilot-research';
-import { WatchlistPage } from './copilot-watchlist';
-import { StockResearch, type Target, researchUrl } from './copilot-stock-research';
-import { label, type Security } from './copilot-research-model';
+import { personalTabs, researchUrl, type Hub, type Target } from './copilot-research-common';
+import { label, shanghai, type Report, type Security } from './copilot-research-model';
 import { useTaskMonitor } from './copilot-research-monitor';
 
-import { Personal, tabs, type Hub } from './copilot-personal';
+const StockResearch = lazy(() => import('./copilot-stock-research'));
+const WatchlistPage = lazy(() => import('./copilot-watchlist'));
+const Personal = lazy(() => import('./copilot-personal'));
+
 const defaultApi = createCopilotApi();
 const pages = [
   { id: 'research', title: '投研搭子' },
@@ -14,12 +16,13 @@ const pages = [
   { id: 'watchlist', title: '我的自选与持仓' },
 ] as const;
 type Page = (typeof pages)[number]['id'] | Hub;
+
 function route(): { page: Page; target: Target; seed?: Security } {
   const q = new URLSearchParams(location.search);
   const hub = q.get('hub');
-  if (hub && Object.hasOwn(tabs, hub)) return { page: hub as Hub, target: {} };
+  if (hub && Object.hasOwn(personalTabs, hub)) return { page: hub as Hub, target: {} };
   if (q.get('view') === 'watchlist') return { page: 'watchlist', target: {} };
-  for (const key of ['report', 'task', 'plan'] as const) {
+  for (const key of ['report', 'task'] as const) {
     const id = q.get(key);
     if (id)
       return {
@@ -29,6 +32,7 @@ function route(): { page: Page; target: Target; seed?: Security } {
   }
   return { page: q.get('view') === 'stock-research' ? 'stock-research' : 'research', target: {} };
 }
+
 export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
   const [current, setRoute] = useState(route);
   const { page, target, seed } = current;
@@ -38,49 +42,67 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
   }, [current]);
   const [watchlistVisited, setWatchlistVisited] = useState(page === 'watchlist');
   const [count, setCount] = useState(0);
-  useEffect(() => {
-    let active = true;
-    const refresh = () =>
-      api
-        .personal<{ unread_count: number }>('notifications')
-        .then((r) => {
-          if (active) setCount(r.unread_count || 0);
-        })
-        .catch(() => {});
-    void refresh();
-    const timer = setInterval(refresh, 30000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [api, page]);
   const [briefRevision, setBriefRevision] = useState(0);
   const [chatTasks, setChatTasks] = useState<string[]>([]);
+  const [pendingPrompt, setPendingPrompt] = useState<{ id: number; text: string } | null>(null);
+  const promptSeq = useRef(0);
   const monitor = useTaskMonitor(api, target.task || '');
+
+  // Event-driven unread badge sync: refresh only on route change or research task completion.
+  useEffect(() => {
+    let active = true;
+    api
+      .personal<{ unread_count: number }>('notifications')
+      .then((r) => {
+        if (active) setCount(r.unread_count || 0);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [api, page, monitor.completedCount]);
+
   useEffect(() => {
     const pop = () => setRoute(route());
     window.addEventListener('popstate', pop);
     return () => window.removeEventListener('popstate', pop);
   }, []);
-  function navigate(page: Page, target: Target = {}, seed?: Security) {
-    if (page === 'watchlist') setWatchlistVisited(true);
+
+  function navigate(nextPage: Page, nextTarget: Target = {}, nextSeed?: Security) {
+    if (nextPage === 'watchlist') setWatchlistVisited(true);
     history.pushState(
       null,
       '',
-      page === 'stock-research'
-        ? researchUrl(target)
-        : location.pathname + (page in tabs ? '?hub=' + page : page === 'watchlist' ? '?view=watchlist' : ''),
+      nextPage === 'stock-research'
+        ? researchUrl(nextTarget)
+        : location.pathname +
+            (nextPage in personalTabs
+              ? '?hub=' + nextPage
+              : nextPage === 'watchlist'
+                ? '?view=watchlist'
+                : ''),
     );
-    setRoute({ page, target, seed });
+    setRoute({ page: nextPage, target: nextTarget, seed: nextSeed });
   }
-  function open(target: Target = {}, seed?: Security) {
+
+  function open(nextTarget: Target = {}, nextSeed?: Security) {
     if (latest.current !== current) {
-      // A write can complete after the user has already left the editor.
-      if (target.task) monitor.watch([target.task]);
+      if (nextTarget.task) monitor.watch([nextTarget.task]);
       return;
     }
-    navigate('stock-research', target, seed);
+    navigate('stock-research', nextTarget, nextSeed);
   }
+
+  const chatWithReport = useCallback((report: Report) => {
+    const snippet = report.summary.trim().slice(0, 140);
+    const text = `结合 ${report.symbol} 研报（截止 ${shanghai(report.as_of)}，结论：${snippet}），请帮我进一步分析：`;
+    setPendingPrompt({ id: ++promptSeq.current, text });
+    history.pushState(null, '', location.pathname);
+    setRoute({ page: 'research', target: {} });
+  }, []);
+
+  const consumePrompt = useCallback(() => setPendingPrompt(null), []);
+
   return (
     <div className="cp-shell">
       <header className="cp-top">
@@ -126,9 +148,19 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
               </div>
             ))}
         </div>
-        <h1>{pages.find((p) => p.id === page)?.title ?? tabs[page as Hub]}</h1>
-        {Object.hasOwn(tabs, page) && (
-          <Personal key={page} api={api} tab={page as Hub} navigate={navigate} open={open} count={setCount} />
+        <h1>{pages.find((p) => p.id === page)?.title ?? personalTabs[page as Hub]}</h1>
+        {Object.hasOwn(personalTabs, page) && (
+          <Suspense fallback={<p className="cp-meta" role="status">正在加载个人中心…</p>}>
+            <Personal
+              key={page}
+              api={api}
+              tab={page as Hub}
+              navigate={navigate}
+              open={open}
+              watch={monitor.watch}
+              count={setCount}
+            />
+          </Suspense>
         )}
         <div hidden={page !== 'research'}>
           <ResearchPage
@@ -140,33 +172,38 @@ export function Workbench({ api = defaultApi }: { api?: CopilotApi }) {
             briefRevision={briefRevision}
             openStock={() => open()}
             openWatchlist={() => navigate('watchlist')}
+            pendingPrompt={pendingPrompt}
+            onConsumePrompt={consumePrompt}
           />
         </div>
         {page === 'stock-research' && (
-          <StockResearch
-            key={
-              target.task
-                ? 'task:' + target.task
-                : target.report
-                  ? 'report:' + target.report
-                  : target.plan
-                    ? 'plan:' + target.plan
+          <Suspense fallback={<p className="cp-meta" role="status">正在加载深度研究…</p>}>
+            <StockResearch
+              key={
+                target.task
+                  ? 'task:' + target.task
+                  : target.report
+                    ? 'report:' + target.report
                     : seed?.symbol || 'new'
-            }
-            api={api}
-            target={target}
-            open={open}
-            seed={seed}
-            monitor={monitor}
-          />
+              }
+              api={api}
+              target={target}
+              open={open}
+              seed={seed}
+              monitor={monitor}
+              onChatWithReport={chatWithReport}
+            />
+          </Suspense>
         )}
         {watchlistVisited && (
           <div hidden={page !== 'watchlist'}>
-            <WatchlistPage
-              api={api}
-              openStock={(item) => open({}, item)}
-              onChanged={() => setBriefRevision((n) => n + 1)}
-            />
+            <Suspense fallback={<p className="cp-meta" role="status">正在加载自选与持仓…</p>}>
+              <WatchlistPage
+                api={api}
+                openStock={(item) => open({}, item)}
+                onChanged={() => setBriefRevision((n) => n + 1)}
+              />
+            </Suspense>
           </div>
         )}
       </main>

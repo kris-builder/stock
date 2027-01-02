@@ -1,72 +1,65 @@
 import { useEffect, useState } from 'react';
-import type { CopilotApi } from './copilot-api';
-import type { Report } from './copilot-research-model';
-import type { Target } from './copilot-research-common';
-import { label } from './copilot-research-model';
 import { ApiError } from './api';
+import type { CopilotApi } from './copilot-api';
+import type { WatchlistItem, WatchlistPatch } from './copilot-contract';
+import { personalTabs, type Hub, type Target } from './copilot-research-common';
+import { external, shanghai, type Report } from './copilot-research-model';
 
-export const tabs = {
-  memory: '个人记忆',
-  goals: '目标与任务',
-  artifacts: '产物与报告',
-  notifications: '主动提醒',
+export const tabs = personalTabs;
+export type { Hub };
+
+type Props = { api: CopilotApi; open: (target: Target) => void; watch?: (ids: string[]) => void };
+
+export type MemoryKind = 'profile' | 'core' | 'episode';
+const memoryKinds: { key: MemoryKind; label: string; hint: string }[] = [
+  { key: 'profile', label: '个人画像', hint: '长期稳定的投资风格、持仓习惯与关注偏好' },
+  { key: 'core', label: '核心偏好', hint: '常看指标、研究纪律与重点跟踪线索' },
+  { key: 'episode', label: '历史经历', hint: '按日期沉淀的复盘事件与对话记忆' },
+];
+const kindLabels: Record<MemoryKind, string> = {
+  profile: '个人画像',
+  core: '核心偏好',
+  episode: '历史经历',
 };
-export type Hub = keyof typeof tabs;
-export type Update = {
-  hypothesis: string;
-  evidence_ids?: string[];
-  status: 'supported' | 'weakened' | 'uncertain';
-  prior_view: string;
-  new_evidence_summary: string;
-  reason: string;
-  next_checks: string[];
-};
-type Props = { api: CopilotApi; open: (target: Target) => void };
-type Preferences = { enabled?: boolean; quiet_start?: string; quiet_end?: string; daily_limit?: number };
-type Goal = {
-  id: string;
-  title: string;
-  version: number;
-  status: string;
-  auth_scope?: { level: number; authorized: boolean };
-  latest_report_id?: string;
-  origin_report_id?: string;
-  schedule_spec?: { interval_seconds?: number };
-  task_payload?: {
-    symbol: string;
-    event_types?: string[];
-    budget?: { max_cost_usd: number };
-    anomaly_pct_threshold: number;
-    volume_ratio_threshold: number;
-  };
-  notification_prefs?: Preferences;
-  next_run_at?: string;
-  sync_error?: string;
-  last_sync_at?: string;
-};
+
 type Memory = {
   id: string;
-  kind: string;
+  kind: MemoryKind;
+  title?: string;
+  category?: string;
   content: string;
   version: number;
-  status: string;
-  base_version?: number;
+  day_date?: string | null;
+  can_undo?: boolean;
+  updated_at?: string;
 };
-type Preview = { content: string; expected_version: number; base_version: number };
-type Notice = {
+
+type LightNotification = {
   id: string;
+  symbol: string;
+  event_type?: string;
   title: string;
   summary: string;
-  report_id: string;
-  parent_report_id: string;
-  read_at?: string;
-  payload_json: { hypothesis_updates?: Update[]; evidence_refs?: { title: string; published_at: string }[] };
+  source_url?: string;
+  source_title?: string;
+  report_id?: string | null;
+  read_at?: string | null;
+  delivered_at?: string | null;
+  created_at?: string | null;
+  payload_json?: { task_id?: string; watch_focus?: string };
 };
-type Task = { id: string; task_type: string; status: string; result_ref_json?: { artifact_id?: string } };
-type Artifact = { task_id: string; report_id?: string; summary: string; symbol?: string };
+
+type DeepResearchResult = {
+  notification_id: string;
+  symbol: string;
+  task_id?: string | null;
+  report_id?: string | null;
+  status: string;
+};
+
+type Artifact = { task_id: string; report_id?: string | null; summary: string; symbol?: string | null; created_at?: string };
 type List<T> = { items: T[] };
-const local = (s?: string) =>
-  s ? new Date(s).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '暂无';
+
 const feedback = (e: unknown) =>
   e instanceof ApiError && e.status === 409
     ? '内容已变更，请刷新后核对再提交'
@@ -74,303 +67,283 @@ const feedback = (e: unknown) =>
       ? e.message
       : '请求失败，请重试';
 
-export function Updates({ items }: { items?: Update[] }) {
-  return (
-    <>
-      {items?.map((u, i) => (
-        <article className="cp-update" key={i}>
-          <h3>
-            {{ supported: '获支持', weakened: '被削弱', uncertain: '仍存疑' }[u.status]} · {u.hypothesis}
-          </h3>
-          <p>原来怎么看 · {u.prior_view}</p>
-          <p>新证据 · {u.new_evidence_summary}</p>
-          <p>变化原因 · {u.reason}</p>
-          <p>待核实 · {u.next_checks.join('、')}</p>
-        </article>
-      ))}
-    </>
-  );
-}
-
-function NotificationFields({ prefs = {} }: { prefs?: Preferences }) {
-  return (
-    <>
-      {' '}
-      <label>
-        <input type="checkbox" name="notify" defaultChecked={prefs.enabled ?? true} />
-        重要变化站内提醒
-      </label>
-      <label>
-        静默开始
-        <input name="start" type="time" required defaultValue={prefs.quiet_start ?? '22:00'} />
-      </label>
-      <label>
-        静默结束
-        <input name="end" type="time" required defaultValue={prefs.quiet_end ?? '08:00'} />
-      </label>
-      <label>
-        每日最多
-        <input name="quota" type="number" min="0" max="3" required defaultValue={prefs.daily_limit ?? 3} />
-      </label>
-    </>
-  );
-}
-
-function readPrefs(f: FormData) {
-  return {
-    enabled: f.has('notify'),
-    quiet_start: f.get('start'),
-    quiet_end: f.get('end'),
-    daily_limit: Number(f.get('quota')),
-  };
-}
-
 export function WatchPanel({ api, report: r }: { api: CopilotApi; report: Report }) {
-  const [show, setShow] = useState(false),
-    [busy, setBusy] = useState(false),
-    [message, setMessage] = useState('');
-  const [saved, setSaved] = useState(false);
-  const [metric, setMetric] = useState(
-    r.evidence_refs.some((e) => e.cell) || r.questions.some((q) => q.question.includes('现金流'))
-      ? 'operating_cashflow'
-      : 'close',
-  );
-  const units: Record<string, string> = {
-    close: '元',
-    volume_ratio: '倍',
-    pct_chg: '%',
-    operating_cashflow: '千元',
-  };
+  const [show, setShow] = useState(false);
+  const [focus, setFocus] = useState(r.open_questions?.[0] || r.questions?.[0]?.question || '');
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setMessage('');
+    try {
+      await api.writeResearch('reports/' + encodeURIComponent(r.id) + '/watch', {
+        watch_focus: focus.trim(),
+        alert_enabled: enabled,
+      });
+      setShow(false);
+      setMessage(enabled ? '已开启该标的轻提醒，可在个人中心或自选页调整。' : '已更新关注设置。');
+    } catch (err) {
+      setMessage(feedback(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="cp-personal">
-      <button type="button" disabled={saved} aria-expanded={show} onClick={() => setShow(!show)}>
-        持续跟踪
+      <button type="button" aria-expanded={show} onClick={() => setShow((v) => !v)}>
+        {show ? '收起关注提醒' : '关注与轻提醒'}
       </button>
       {show && (
-        <form
-          className="cp-watch"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            const f = new FormData(e.currentTarget);
-            const hypothesis = String(f.get('view') || '').trim();
-            const event_types = f.getAll('events');
-            if (!event_types.length) {
-              setMessage('请选择跟踪事件');
-              return;
-            }
-            setBusy(true);
-            try {
-              await api.writeResearch('reports/' + encodeURIComponent(r.id) + '/watch', {
-                level: Number(f.get('level')),
-                authorized: true,
-                event_types,
-                interval_seconds: Number(f.get('hours')) * 3600,
-                watch_items: [metric],
-                questions: r.questions.length ? r.questions.map((q) => q.question) : ['公告披露'],
-                counter_conditions: f.get('counter') ? [f.get('counter')] : [],
-                hypotheses: hypothesis
-                  ? [
-                      {
-                        hypothesis,
-                        metric,
-                        unit: units[metric],
-                        support_gte: f.get('support') ? Number(f.get('support')) : null,
-                        counter_lte: f.get('against') ? Number(f.get('against')) : null,
-                      },
-                    ]
-                  : [],
-                budget: { max_cost_usd: Number(f.get('budget')) },
-                notification_prefs: readPrefs(f),
-              });
-              setSaved(true);
-              setShow(false);
-              setMessage('已开启跟踪，可在个人中心管理');
-            } catch (e) {
-              setMessage(feedback(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <p>
-            {r.symbol} · 原报告 {r.id} · 截止 {local(r.as_of)}。开启前的变化可通过追加调查补查。
-          </p>
+        <form className="cp-watch" onSubmit={(e) => void save(e)}>
           <label>
-            原假设
+            关注要点
             <input
-              name="view"
-              defaultValue={
-                r.hypothesis_updates?.[0]?.hypothesis ?? r.hypotheses?.[0] ?? r.questions[0]?.question
-              }
+              aria-label="关注要点"
+              value={focus}
+              maxLength={500}
+              placeholder="例如：跟踪毛利率变化、大额订单与现金流公告"
+              onChange={(e) => setFocus(e.target.value)}
             />
           </label>
           <label>
-            观察指标
-            <select value={metric} onChange={(e) => setMetric(e.target.value)}>
-              <option value="close">收盘价（元）</option>
-              <option value="pct_chg">涨跌幅（%）</option>
-              <option value="volume_ratio">量比（倍）</option>
-              <option value="operating_cashflow">经营现金流（千元）</option>
-            </select>
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+            />
+            开启异动/公告提醒
           </label>
-          <label>
-            支持条件 ≥<input name="support" type="number" step="any" />
-          </label>
-          <label>
-            反证条件 ≤<input name="against" type="number" step="any" />
-          </label>
-          <label>
-            待核实事项
-            <input name="counter" defaultValue={r.open_questions?.[0]} />
-          </label>
-          <label>
-            自主等级
-            <select name="level" defaultValue="3">
-              <option value="1">L1 仅关联</option>
-              <option value="2">L2 仅整理</option>
-              <option value="3">L3 范围内增量研究</option>
-              <option value="4">L4 显式授权研究</option>
-            </select>
-          </label>
-          {Object.entries({ announcement: '公告披露', price_anomaly: '收盘异动', schedule: '到期检查' }).map(
-            ([k, v]) => (
-              <label key={k}>
-                <input type="checkbox" name="events" value={k} defaultChecked />
-                {v}
-              </label>
-            ),
-          )}
-          <label>
-            到期间隔（小时）
-            <input name="hours" type="number" required min="1" defaultValue="24" />
-          </label>
-          <label>
-            每次预算（美元）
-            <input name="budget" type="number" required min="0" max="1" step=".01" defaultValue="1" />
-          </label>
-          <NotificationFields />
-          <p>
-            仅使用行情、财务、公告和新闻。收盘涨跌幅绝对值达到 3% 或量比达到 1.8
-            时检查，所有时间均为北京时间。
-          </p>
           <button className="cp-primary" disabled={busy}>
-            确认开启跟踪
+            {busy ? '保存中…' : '保存关注提醒'}
           </button>
         </form>
       )}
-      <span role="status">{message}</span>
+      {message && <p role="status" className="cp-meta">{message}</p>}
     </div>
   );
 }
 
-function MemoryRow({
-  m,
-  api,
-  write,
-  fail,
-}: {
-  m: Memory;
-  api: CopilotApi;
-  write: Write;
-  fail: (s: string) => void;
-}) {
-  const [text, setText] = useState(m.content),
-    [preview, setPreview] = useState<Preview>();
-  const path = 'memory/' + m.id;
-  const version = { expected_version: m.version };
+type Write = (path: string, body?: object, method?: string, successText?: string) => Promise<boolean>;
+
+function MemoryRow({ m, write }: { m: Memory; write: Write }) {
+  const [title, setTitle] = useState(m.title ?? '');
+  const [text, setText] = useState(m.content);
+  const path = 'memory/' + encodeURIComponent(m.id);
+
   return (
-    <article className="cp-paper">
-      <h3>
-        {{ profile: '用户画像', core: '长期记忆', daily: '日常经历' }[m.kind]} ·{' '}
-        {m.status === 'candidate' ? '待确认' : '已确认'} · v{m.version}
-      </h3>
-      <textarea aria-label="记忆内容" value={text} onChange={(e) => setText(e.target.value)} />
+    <article className="cp-paper cp-stack">
+      <div className="cp-section-head">
+        <h3>
+          {kindLabels[m.kind] ?? m.kind}
+          {m.day_date ? ` · ${m.day_date}` : ''} · v{m.version}
+        </h3>
+        {m.updated_at && <span className="cp-meta">更新于 {shanghai(m.updated_at)}</span>}
+      </div>
+      <input
+        aria-label="记忆标题"
+        value={title}
+        maxLength={120}
+        placeholder="可选标题"
+        onChange={(e) => setTitle(e.target.value)}
+      />
+      <textarea
+        aria-label="记忆内容"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
       <div className="cp-actions">
-        <button onClick={() => write(path, { ...version, content: text }, 'PATCH')}>保存修改</button>
-        {m.status === 'candidate' ? (
-          <>
-            {m.kind === 'profile' && !preview ? (
-              <button
-                onClick={() =>
-                  api
-                    .personal<Preview>(path + '/merge-preview')
-                    .then((p) => {
-                      setPreview(p);
-                      setText(p.content);
-                    })
-                    .catch((e) => fail(feedback(e)))
-                }
-              >
-                合并预览
-              </button>
-            ) : (
-              <button
-                onClick={() =>
-                  write(path + '/confirm', {
-                    expected_version: preview?.expected_version ?? m.version,
-                    expected_base_version: preview?.base_version ?? m.base_version,
-                    final_content: text,
-                  })
-                }
-              >
-                确认候选
-              </button>
-            )}
-            <button onClick={() => write(path + '/reject', version)}>拒绝</button>
-          </>
-        ) : (
-          <button onClick={() => write(path + '/forget', version)}>遗忘</button>
+        <button
+          disabled={!text.trim()}
+          onClick={() =>
+            void write(
+              path,
+              { expected_version: m.version, content: text.trim(), title: title.trim() },
+              'PATCH',
+              '已保存记忆修改',
+            )
+          }
+        >
+          保存修改
+        </button>
+        {m.can_undo && (
+          <button onClick={() => void write(path + '/undo', {}, 'POST', '已撤销上一步修改')}>
+            撤销
+          </button>
         )}
+        <button onClick={() => void write(path, undefined, 'DELETE', '已删除记忆')}>
+          删除
+        </button>
       </div>
     </article>
   );
 }
-type Write = (path: string, body: object, method?: string) => Promise<boolean>;
+
+function WatchSettingRow({
+  item,
+  onSave,
+}: {
+  item: WatchlistItem;
+  onSave: (symbol: string, patch: WatchlistPatch) => Promise<void>;
+}) {
+  const [focus, setFocus] = useState(item.watch_focus ?? '');
+  const [enabled, setEnabled] = useState(Boolean(item.alert_enabled));
+  const [quietStart, setQuietStart] = useState(item.quiet_start ?? '22:00');
+  const [quietEnd, setQuietEnd] = useState(item.quiet_end ?? '08:00');
+  const [dailyLimit, setDailyLimit] = useState(item.daily_limit ?? 3);
+  const [pctThreshold, setPctThreshold] = useState(item.anomaly_pct_threshold ?? 3);
+  const [volThreshold, setVolThreshold] = useState(item.volume_ratio_threshold ?? 1.8);
+  const [saving, setSaving] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onSave(item.symbol, {
+        watch_focus: focus.trim(),
+        alert_enabled: enabled,
+        quiet_start: quietStart,
+        quiet_end: quietEnd,
+        daily_limit: Number(dailyLimit),
+        anomaly_pct_threshold: Number(pctThreshold),
+        volume_ratio_threshold: Number(volThreshold),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <article className="cp-paper">
+      <form className="cp-stack" onSubmit={(e) => void submit(e)}>
+        <div className="cp-section-head">
+          <h3>
+            {item.name} <span className="cp-meta">{item.symbol}</span>
+          </h3>
+          <span className="cp-badge">{enabled ? '提醒已开启' : '提醒已关闭'}</span>
+        </div>
+        <div className="cp-watch">
+          <label>
+            关注要点
+            <input
+              aria-label={`${item.name}关注要点`}
+              value={focus}
+              maxLength={500}
+              placeholder="一句话写下最关心的变化，例如：毛利率、订单、现金流"
+              onChange={(e) => setFocus(e.target.value)}
+            />
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              aria-label={`${item.name}开启异动/公告提醒`}
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+            />
+            开启异动/公告提醒
+          </label>
+        </div>
+        <details>
+          <summary>默认设置（静默时段与日上限）</summary>
+          <div className="cp-watch">
+            <label>
+              静默开始
+              <input type="time" value={quietStart} onChange={(e) => setQuietStart(e.target.value)} />
+            </label>
+            <label>
+              静默结束
+              <input type="time" value={quietEnd} onChange={(e) => setQuietEnd(e.target.value)} />
+            </label>
+            <label>
+              单日上限
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={dailyLimit}
+                onChange={(e) => setDailyLimit(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              异动涨跌幅阈值（%）
+              <input
+                type="number"
+                min={0.1}
+                max={100}
+                step={0.1}
+                value={pctThreshold}
+                onChange={(e) => setPctThreshold(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              量比阈值
+              <input
+                type="number"
+                min={0.1}
+                max={100}
+                step={0.1}
+                value={volThreshold}
+                onChange={(e) => setVolThreshold(Number(e.target.value))}
+              />
+            </label>
+          </div>
+        </details>
+        <div className="cp-actions">
+          <button className="cp-primary" disabled={saving}>
+            {saving ? '保存中…' : '保存设置'}
+          </button>
+        </div>
+      </form>
+    </article>
+  );
+}
 
 export function Personal({
   api,
   open,
+  watch,
   tab,
   navigate,
   count,
 }: Props & { tab: Hub; navigate: (tab: Hub) => void; count: (n: number) => void }) {
   const [notice, setNotice] = useState('');
-  const [error, fail] = useState(''),
-    [revision, reload] = useState(0),
-    [busy, setBusy] = useState(false);
-  const [kind, setKind] = useState('profile'),
-    [query, setQuery] = useState(''),
-    [draft, setDraft] = useState('');
-  const [memory, setMemory] = useState<Memory[]>([]),
-    [goals, setGoals] = useState<Goal[]>([]),
-    [tasks, setTasks] = useState<Task[]>([]);
-  const [reports, setReports] = useState<Artifact[]>([]),
-    [notices, setNotices] = useState<Notice[]>([]),
-    [detail, setDetail] = useState<unknown>();
+  const [error, fail] = useState('');
+  const [revision, reload] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  const [filterKind, setFilterKind] = useState<'all' | MemoryKind>('all');
+  const [createKind, setCreateKind] = useState<MemoryKind>('core');
+  const [query, setQuery] = useState('');
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draft, setDraft] = useState('');
+
+  const [memory, setMemory] = useState<Memory[]>([]);
+  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+  const [reports, setReports] = useState<Artifact[]>([]);
+  const [notices, setNotices] = useState<LightNotification[]>([]);
+
   useEffect(() => {
     let live = true;
     const load = async () => {
       if (tab === 'memory') {
-        const r = await api.personal<List<Memory>>(
-          'memory?' + new URLSearchParams({ kind, q: query, limit: '50' }),
-        );
-        if (live) setMemory(r.items);
-      } else if (tab === 'goals') {
-        const [g, t] = await Promise.all([
-          api.personal<List<Goal>>('goals'),
-          api.personal<List<Task>>('tasks'),
-        ]);
-        if (live) {
-          setGoals(g.items);
-          setTasks(t.items);
-        }
+        const params = new URLSearchParams({ limit: '50' });
+        if (filterKind !== 'all') params.set('kind', filterKind);
+        if (query.trim()) params.set('q', query.trim());
+        const r = await api.personal<List<Memory>>('memory?' + params);
+        if (live) setMemory(r.items ?? []);
+      } else if (tab === 'watches') {
+        const r = await api.watchlist();
+        if (live) setWatchlist(r.items ?? []);
       } else if (tab === 'artifacts') {
         const r = await api.personal<List<Artifact>>('artifacts');
-        if (live) setReports(r.items);
+        if (live) setReports(r.items ?? []);
       } else {
-        const r = await api.personal<List<Notice> & { unread_count: number }>('notifications');
+        const r = await api.personal<List<LightNotification> & { unread_count: number }>('notifications');
         if (live) {
-          setNotices(r.items);
+          setNotices(r.items ?? []);
           count(r.unread_count || 0);
         }
       }
@@ -382,15 +355,20 @@ export function Personal({
     return () => {
       live = false;
     };
-  }, [api, kind, query, revision, tab, count]);
-  const write: Write = async (path, data, method) => {
+  }, [api, filterKind, query, revision, tab, count]);
+
+  const write: Write = async (path, data, method, successText = '已保存') => {
     setBusy(true);
     try {
       setNotice('');
+      fail('');
       await api.personal(path, data, method);
-      setNotice(path.endsWith('pause-goal') ? '已暂停跟踪' : '已保存');
+      setNotice(successText);
       reload((r) => r + 1);
-      if (path === 'memory') setDraft('');
+      if (path === 'memory' && method !== 'DELETE') {
+        setDraft('');
+        setDraftTitle('');
+      }
       return true;
     } catch (e) {
       fail(feedback(e));
@@ -399,12 +377,54 @@ export function Personal({
       setBusy(false);
     }
   };
-  function inspect(path: string) {
-    void api
-      .personal(path)
-      .then(setDetail)
-      .catch((e) => fail(feedback(e)));
+
+  async function saveWatch(symbol: string, patch: WatchlistPatch) {
+    setBusy(true);
+    setNotice('');
+    fail('');
+    try {
+      const updated = await api.patchWatch(symbol, patch);
+      setWatchlist((prev) => prev.map((item) => (item.symbol === updated.symbol ? updated : item)));
+      setNotice(`已更新 ${updated.name} 关注与提醒设置`);
+    } catch (e) {
+      fail(feedback(e));
+    } finally {
+      setBusy(false);
+    }
   }
+
+  async function triggerDeepResearch(item: LightNotification) {
+    setBusy(true);
+    setNotice('');
+    fail('');
+    try {
+      const res = await api.personal<DeepResearchResult>(
+        'notifications/' + encodeURIComponent(item.id) + '/deep-research',
+        {},
+        'POST',
+      );
+      if (res.report_id) {
+        open({ report: res.report_id });
+      } else if (res.task_id) {
+        watch?.([res.task_id]);
+        open({ task: res.task_id });
+      } else {
+        reload((r) => r + 1);
+      }
+    } catch (e) {
+      fail(feedback(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const groupedMemories = memoryKinds
+    .filter((g) => filterKind === 'all' || filterKind === g.key)
+    .map((g) => ({
+      ...g,
+      items: memory.filter((m) => m.kind === g.key),
+    }));
+
   return (
     <section className="cp-personal cp-stack">
       <div className="cp-actions">
@@ -413,280 +433,190 @@ export function Personal({
             {tabs[k]}
           </button>
         ))}
-        <button
-          onClick={() => {
-            setMemory([]);
-            reload((r) => r + 1);
-          }}
-        >
-          刷新
-        </button>
+        <button onClick={() => reload((r) => r + 1)}>刷新</button>
       </div>
       {error ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
-      {!error &&
-        !busy &&
-        {
-          memory: memory.length,
-          goals: goals.length + tasks.length,
-          artifacts: reports.length,
-          notifications: notices.length,
-        }[tab] === 0 && (
-          <p className="cp-meta">
-            {
-              {
-                memory: '暂无匹配记忆',
-                goals: '暂无目标或任务',
-                artifacts: '暂无可查看的产物',
-                notifications: '暂无已送达的提醒',
-              }[tab]
-            }
-          </p>
-        )}
+
       <fieldset disabled={busy} className="cp-stack">
         {tab === 'memory' && (
           <>
-            <div className="cp-actions">
-              <select aria-label="记忆类型" value={kind} onChange={(e) => setKind(e.target.value)}>
-                <option value="profile">用户画像</option>
-                <option value="core">长期记忆</option>
-                <option value="daily">日常经历</option>
-              </select>
-              <input placeholder="搜索记忆" value={query} onChange={(e) => setQuery(e.target.value)} />
-            </div>
-            <textarea aria-label="新记忆" value={draft} onChange={(e) => setDraft(e.target.value)} />
-            <button disabled={!draft.trim()} onClick={() => write('memory', { kind, content: draft })}>
-              新建记忆
-            </button>
-            {memory.map((m) => (
-              <MemoryRow key={m.id + ':' + m.version} m={m} api={api} write={write} fail={fail} />
-            ))}
-          </>
-        )}
-        {tab === 'goals' && (
-          <>
-            {goals.map((g) => {
-              const patch = (change: object) =>
-                write('goals/' + g.id, { expected_version: g.version, ...change }, 'PATCH');
-              return (
-                <article key={g.id + ':' + g.version} className="cp-paper">
-                  <h3>
-                    {g.title} · L{g.auth_scope?.level} ·{' '}
-                    {(
-                      {
-                        active: '跟踪中',
-                        paused: '已暂停',
-                        cancelled: '已取消',
-                        completed: '已完成',
-                      } as Record<string, string>
-                    )[g.status] || g.status}
-                  </h3>
-                  {g.latest_report_id && (
-                    <button onClick={() => open({ report: g.latest_report_id })}>最新报告</button>
-                  )}
-                  {g.origin_report_id && (
-                    <button onClick={() => open({ report: g.origin_report_id })}>原始报告</button>
-                  )}
-                  <p>
-                    {g.sync_error || '最近同步 ' + local(g.last_sync_at)} · 下次检查 {local(g.next_run_at)}
-                  </p>
-                  {['active', 'paused'].includes(g.status) && (
-                    <>
-                      <div className="cp-actions">
-                        <button
-                          onClick={() => patch({ status: g.status === 'active' ? 'paused' : 'active' })}
-                        >
-                          {g.status === 'active' ? '暂停' : '恢复'}
-                        </button>
-                        <button onClick={() => patch({ status: 'cancelled' })}>取消跟踪</button>
-                      </div>
-                      {g.task_payload?.symbol && (
-                        <>
-                          <details>
-                            <summary>通知偏好</summary>
-                            <form
-                              className="cp-watch"
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                patch({ notification_prefs: readPrefs(new FormData(e.currentTarget)) });
-                              }}
-                            >
-                              <NotificationFields prefs={g.notification_prefs} />
-                              <button>保存通知偏好</button>
-                            </form>
-                          </details>
-                          <details>
-                            <summary>编辑跟踪条件</summary>
-                            <form
-                              className="cp-watch"
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                const f = new FormData(e.currentTarget);
-                                const events = f.getAll('events');
-                                if (!events.length) {
-                                  fail('请至少保留一个事件');
-                                  return;
-                                }
-                                patch({
-                                  auth_scope: {
-                                    ...g.auth_scope,
-                                    level: Number(f.get('level')),
-                                    authorized: true,
-                                    allowed_task_types: ['stock_research'],
-                                  },
-                                  schedule_spec: { interval_seconds: Number(f.get('hours')) * 3600 },
-                                  task_payload: {
-                                    ...g.task_payload,
-                                    event_types: events,
-                                    budget: {
-                                      ...g.task_payload?.budget,
-                                      max_cost_usd: Number(f.get('budget')),
-                                    },
-                                    anomaly_pct_threshold: Number(f.get('pct')),
-                                    volume_ratio_threshold: Number(f.get('ratio')),
-                                  },
-                                });
-                              }}
-                            >
-                              <label>
-                                授权级别
-                                <select name="level" defaultValue={g.auth_scope?.level || 3}>
-                                  {[1, 2, 3, 4].map((l) => (
-                                    <option key={l} value={l}>
-                                      L{l} · {l < 3 ? '仅关联' : '允许增量研究'}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
-                              {Object.entries({
-                                announcement: '公告披露',
-                                price_anomaly: '收盘异动',
-                                schedule: '到期检查',
-                              }).map(([k, v]) => (
-                                <label key={k}>
-                                  <input
-                                    type="checkbox"
-                                    name="events"
-                                    value={k}
-                                    defaultChecked={g.task_payload?.event_types?.includes(k)}
-                                  />
-                                  {v}
-                                </label>
-                              ))}
-                              <label>
-                                到期间隔（小时）
-                                <input
-                                  name="hours"
-                                  type="number"
-                                  required
-                                  min="1"
-                                  defaultValue={(g.schedule_spec?.interval_seconds ?? 86400) / 3600}
-                                />
-                              </label>
-                              <label>
-                                每次预算（美元）
-                                <input
-                                  name="budget"
-                                  type="number"
-                                  required
-                                  min="0"
-                                  max="1"
-                                  step=".01"
-                                  defaultValue={g.task_payload.budget?.max_cost_usd ?? 1}
-                                />
-                              </label>
-                              <label>
-                                涨跌幅阈值（%）
-                                <input
-                                  type="number"
-                                  name="pct"
-                                  min=".01"
-                                  step="any"
-                                  required
-                                  defaultValue={g.task_payload.anomaly_pct_threshold}
-                                />
-                              </label>
-                              <label>
-                                量比阈值
-                                <input
-                                  type="number"
-                                  name="ratio"
-                                  min=".01"
-                                  step="any"
-                                  required
-                                  defaultValue={g.task_payload.volume_ratio_threshold}
-                                />
-                              </label>
-                              <button>确认修改并重新授权</button>
-                            </form>
-                          </details>
-                        </>
-                      )}
-                    </>
-                  )}
-                </article>
-              );
-            })}
-            <h2>后台任务</h2>
-            {tasks.map((t) => (
-              <article className="cp-paper" key={t.id}>
-                {t.task_type === 'stock_research' ? '个股研究' : '收盘简报'} · {label(t.status)}{' '}
+            <article className="cp-paper cp-stack">
+              <h2>随手记一条备忘</h2>
+              <div className="cp-actions">
+                <select
+                  aria-label="新建记忆分组"
+                  value={createKind}
+                  onChange={(e) => setCreateKind(e.target.value as MemoryKind)}
+                >
+                  {memoryKinds.map((g) => (
+                    <option key={g.key} value={g.key}>
+                      {g.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  aria-label="新记忆标题"
+                  placeholder="可选标题"
+                  value={draftTitle}
+                  maxLength={120}
+                  onChange={(e) => setDraftTitle(e.target.value)}
+                />
+              </div>
+              <textarea
+                aria-label="新记忆"
+                placeholder="记录你的投资偏好、关注逻辑或复盘心得…"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <div>
                 <button
+                  className="cp-primary"
+                  disabled={!draft.trim()}
                   onClick={() =>
-                    t.task_type === 'stock_research' ? open({ task: t.id }) : inspect('tasks/' + t.id)
+                    void write(
+                      'memory',
+                      { kind: createKind, content: draft.trim(), title: draftTitle.trim() },
+                      'POST',
+                      '已记录新记忆',
+                    )
                   }
                 >
-                  任务详情
+                  保存备忘
                 </button>
-              </article>
+              </div>
+            </article>
+
+            <div className="cp-actions">
+              <select
+                aria-label="筛选记忆分组"
+                value={filterKind}
+                onChange={(e) => setFilterKind(e.target.value as 'all' | MemoryKind)}
+              >
+                <option value="all">全部分组（2+1 备忘录）</option>
+                {memoryKinds.map((g) => (
+                  <option key={g.key} value={g.key}>
+                    {g.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="搜索记忆"
+                placeholder="搜索记忆关键词"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+
+            {groupedMemories.map((group) => (
+              <section key={group.key} className="cp-stack" aria-label={group.label}>
+                <div className="cp-section-head">
+                  <h2>{group.label}</h2>
+                  <span className="cp-meta">{group.hint}</span>
+                </div>
+                {group.items.length > 0 ? (
+                  group.items.map((m) => (
+                    <MemoryRow key={m.id + ':' + m.version} m={m} write={write} />
+                  ))
+                ) : (
+                  <p className="cp-meta">暂无{group.label}记录</p>
+                )}
+              </section>
             ))}
           </>
         )}
-        {tab === 'artifacts' &&
-          reports.map((r) => (
-            <article className="cp-paper" key={r.task_id}>
-              <h3>{r.symbol}</h3>
-              <p>{r.summary}</p>
-              {r.report_id ? (
-                <button onClick={() => open({ report: r.report_id })}>展开报告</button>
-              ) : (
-                <button onClick={() => inspect('tasks/' + r.task_id + '/artifact')}>预览产物</button>
-              )}
-            </article>
-          ))}
-        {tab === 'notifications' &&
-          notices.map((n) => {
-            const path = 'notifications/' + n.id + '/';
-            return (
-              <article className="cp-paper" key={n.id}>
-                <h3>
-                  {n.title} · {n.read_at ? '已读' : '未读'}
-                </h3>
-                <p>{n.summary}</p>
-                <Updates items={n.payload_json.hypothesis_updates} />
-                {n.payload_json.evidence_refs?.map((x, i) => (
-                  <p key={i}>
-                    {x.title} · {local(x.published_at)}
-                  </p>
-                ))}
-                <div className="cp-actions">
-                  <button
-                    onClick={async () => {
-                      if (!n.read_at && !(await write(path + 'read', {}))) return;
-                      open({ report: n.report_id });
-                    }}
-                  >
-                    展开报告
-                  </button>
-                  <button onClick={() => open({ report: n.parent_report_id })}>查看旧版报告</button>
-                  {!n.read_at && <button onClick={() => write(path + 'read', {})}>标为已读</button>}
-                  <button onClick={() => write(path + 'dismiss', {})}>忽略</button>
-                  <button onClick={() => write(path + 'pause-goal', {})}>暂停跟踪</button>
-                </div>
-              </article>
-            );
-          })}
+
+        {tab === 'watches' && (
+          <>
+            {watchlist.length === 0 ? (
+              <p className="cp-meta">暂无自选标的，请先在“我的自选与持仓”中添加关注标的。</p>
+            ) : (
+              watchlist.map((item) => (
+                <WatchSettingRow key={item.symbol} item={item} onSave={saveWatch} />
+              ))
+            )}
+          </>
+        )}
+
+        {tab === 'notifications' && (
+          <>
+            {notices.length === 0 ? (
+              <p className="cp-meta">暂无已送达的轻提醒。</p>
+            ) : (
+              notices.map((n) => {
+                const path = 'notifications/' + encodeURIComponent(n.id) + '/';
+                const href = external(n.source_url);
+                return (
+                  <article className="cp-paper cp-stack" key={n.id}>
+                    <div className="cp-section-head">
+                      <h3>
+                        {n.title}{' '}
+                        <span className="cp-badge">{n.read_at ? '已读' : '未读'}</span>
+                      </h3>
+                      <span className="cp-meta">
+                        {n.symbol} · {shanghai(n.delivered_at || n.created_at || undefined)}
+                      </span>
+                    </div>
+                    <p>{n.summary}</p>
+                    {href ? (
+                      <p className="cp-meta">
+                        来源：
+                        <a href={href} target="_blank" rel="noopener noreferrer">
+                          {n.source_title || '查看原始来源'} ↗
+                        </a>
+                      </p>
+                    ) : n.source_title ? (
+                      <p className="cp-meta">来源：{n.source_title}</p>
+                    ) : null}
+                    <div className="cp-actions">
+                      <button
+                        className="cp-primary"
+                        onClick={() => void triggerDeepResearch(n)}
+                      >
+                        一键展开深研
+                      </button>
+                      {n.report_id && (
+                        <button onClick={() => open({ report: n.report_id! })}>查看研报</button>
+                      )}
+                      {!n.read_at && (
+                        <button onClick={() => void write(path + 'read', {}, 'POST', '已标为已读')}>
+                          标为已读
+                        </button>
+                      )}
+                      <button onClick={() => void write(path + 'dismiss', {}, 'POST', '已忽略该提醒')}>
+                        忽略
+                      </button>
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </>
+        )}
+
+        {tab === 'artifacts' && (
+          <>
+            {reports.length === 0 ? (
+              <p className="cp-meta">暂无已生成的研究报告。</p>
+            ) : (
+              reports
+                .filter((r) => Boolean(r.report_id))
+                .map((r) => (
+                  <article className="cp-paper cp-stack" key={r.report_id || r.task_id}>
+                    <div className="cp-section-head">
+                      <h3>{r.symbol || '研究报告'}</h3>
+                      {r.created_at && <span className="cp-meta">{shanghai(r.created_at)}</span>}
+                    </div>
+                    <p>{r.summary}</p>
+                    <div>
+                      <button onClick={() => open({ report: r.report_id! })}>阅读报告</button>
+                    </div>
+                  </article>
+                ))
+            )}
+          </>
+        )}
       </fieldset>
-      {detail != null && <pre>{JSON.stringify(detail, null, 2)}</pre>}
     </section>
   );
 }
+export default Personal;

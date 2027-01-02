@@ -10,6 +10,7 @@ function recent() {
     return '';
   }
 }
+
 export function useTaskMonitor(api: CopilotApi, focus: string) {
   const [watched, setWatched] = useState(() => new Set([recent()].filter(Boolean)));
   const [detail, setDetail] = useState<Task>();
@@ -17,18 +18,13 @@ export function useTaskMonitor(api: CopilotApi, focus: string) {
   const [offline, setOffline] = useState(false);
   const [backgroundError, setBackgroundError] = useState(false);
   const [notices, setNotices] = useState<Task[]>([]);
+  const [completedCount, setCompletedCount] = useState(0);
   const seen = useRef(new Set<string>());
+  const watchedRef = useRef(watched);
   const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => setRevision((n) => n + 1), []);
-  const watch = useCallback(
-    (ids: string[]) =>
-      setWatched((prev) => {
-        if (ids.every((id) => prev.has(id))) return prev;
-        return new Set([...prev, ...ids]);
-      }),
-    [],
-  );
+
   useEffect(() => {
+    watchedRef.current = watched;
     try {
       const id = Array.from(watched).at(-1);
       if (id) sessionStorage.setItem('research-task', id);
@@ -37,6 +33,19 @@ export function useTaskMonitor(api: CopilotApi, focus: string) {
       /* URL 和服务端列表始终可用 */
     }
   }, [watched]);
+
+  const refresh = useCallback(() => setRevision((n) => n + 1), []);
+
+  const watch = useCallback(
+    (ids: string[]) =>
+      setWatched((prev) => {
+        const clean = ids.filter(Boolean);
+        if (!clean.length || clean.every((id) => prev.has(id))) return prev;
+        return new Set([...prev, ...clean]);
+      }),
+    [],
+  );
+
   const finish = useCallback((id: string, t?: Task) => {
     setWatched((prev) => {
       if (!prev.has(id)) return prev;
@@ -44,109 +53,122 @@ export function useTaskMonitor(api: CopilotApi, focus: string) {
       next.delete(id);
       return next;
     });
-    if (t && !['event','scheduler'].includes(t.source_channel || '') && !seen.current.has(id + ':' + t.status)) {
-      seen.current.add(id + ':' + t.status);
-      setNotices((prev) => [...prev, t]);
+    if (t) {
+      setCompletedCount((n) => n + 1);
+      if (
+        !['event', 'scheduler'].includes(t.source_channel || '') &&
+        !seen.current.has(id + ':' + t.status)
+      ) {
+        seen.current.add(id + ':' + t.status);
+        setNotices((prev) => [...prev, t]);
+      }
     }
   }, []);
+
   const generation = useRef(0);
+
   useEffect(() => {
     setDetail(undefined);
     setMissing('');
     setOffline(false);
     if (focus) watch([focus]);
   }, [focus, watch]);
-  const terminal = detail?.task_id === focus && !active(detail);
+
+  const focusTerminal = detail?.task_id === focus && !active(detail);
+  const needFocus = Boolean(focus && !focusTerminal && missing !== focus);
+  const activeKey = [...watched]
+    .filter((id) => (id === focus ? needFocus : true))
+    .sort()
+    .join(',');
+
+  // Single on-demand poller: polls only while active tasks exist; zero polling when idle.
   useEffect(() => {
-    if (!focus || terminal || missing === focus) return;
+    const ids = activeKey ? activeKey.split(',') : [];
+    if (needFocus && !ids.includes(focus)) ids.unshift(focus);
+    if (!ids.length) {
+      setBackgroundError(false);
+      return;
+    }
+
     const seq = ++generation.current;
     const ctrl = new AbortController();
-    let failures = 0,
-      timer: number;
+    let failures = 0;
+    let timer: number | undefined;
+
     async function poll() {
-      try {
-        const t = await api.research<Task>('tasks/' + encodeURIComponent(focus), ctrl.signal);
+      let hadFocusError = false;
+      let hadBackgroundError = false;
+      let remainingActive = 0;
+
+      for (const id of ids) {
         if (ctrl.signal.aborted || seq !== generation.current) return;
-        if (t.task_id !== focus) throw Error();
-        setDetail(t);
-        setOffline(false);
-        failures = 0;
-        if (!active(t)) {
-          finish(focus, t);
-          return;
+        const isFocus = id === focus;
+        try {
+          const t = await api.research<Task>('tasks/' + encodeURIComponent(id), ctrl.signal);
+          if (ctrl.signal.aborted || seq !== generation.current) return;
+          if (t.task_id !== id) throw new Error('task_id mismatch');
+          if (isFocus) {
+            setDetail(t);
+            setOffline(false);
+          }
+          if (!active(t)) {
+            finish(id, t);
+          } else {
+            remainingActive++;
+          }
+        } catch (e) {
+          if (ctrl.signal.aborted || seq !== generation.current) return;
+          if (e instanceof ApiError && e.status === 404) {
+            finish(id);
+            if (isFocus) {
+              setMissing(id);
+              setOffline(false);
+            }
+            continue;
+          }
+          remainingActive++;
+          if (isFocus) {
+            hadFocusError = true;
+            setOffline(true);
+          } else {
+            hadBackgroundError = true;
+          }
         }
-      } catch (e) {
-        if (ctrl.signal.aborted) return;
-        if (e instanceof ApiError && e.status === 404) {
-          finish(focus);
-          setMissing(focus);
-          setOffline(false);
-          return;
-        }
-        setOffline(true);
-        failures++;
       }
-      timer = window.setTimeout(poll, Math.min(15000, 2000 * 2 ** failures));
+
+      if (ctrl.signal.aborted || seq !== generation.current) return;
+      setBackgroundError(hadBackgroundError);
+      if (remainingActive === 0) return;
+
+      if (hadFocusError || hadBackgroundError) failures++;
+      else failures = 0;
+
+      const baseMs = needFocus ? 2000 : 3000;
+      timer = window.setTimeout(poll, Math.min(15000, baseMs * 2 ** failures));
     }
-    void poll();
+
+    const immediate = needFocus || revision > 0;
+    if (immediate) void poll();
+    else timer = window.setTimeout(poll, 3000);
+
     return () => {
       ctrl.abort();
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [api, focus, revision, terminal, missing, finish]);
+  }, [api, activeKey, focus, needFocus, revision, finish]);
 
   useEffect(() => {
-    setBackgroundError(false);
-    const ids = [...watched].filter((id) => id !== focus);
-    if (!ids.length) return;
-    const ctrl = new AbortController();
-    let failures = 0,
-      timer: number;
-    async function poll() {
-      try {
-        const { items } = await api.research<{ items: Task[] }>('tasks?limit=20', ctrl.signal);
-        if (ctrl.signal.aborted) return;
-        for (const id of ids) {
-          let t = items.find((x) => x.task_id === id);
-          // A long-running task can fall off the newest page.
-          if (!t) {
-            try {
-              t = await api.research<Task>('tasks/' + encodeURIComponent(id), ctrl.signal);
-            } catch (e) {
-              if (ctrl.signal.aborted) return;
-              if (e instanceof ApiError && e.status === 404) {
-                finish(id);
-                continue;
-              }
-              throw e;
-            }
-          }
-          if (ctrl.signal.aborted) return;
-          if (t.task_id === id && !active(t)) finish(id, t);
-        }
-        setBackgroundError(false);
-        failures = 0;
-      } catch {
-        if (ctrl.signal.aborted) return;
-        setBackgroundError(true);
-        failures++;
-      }
-      timer = window.setTimeout(poll, Math.min(15000, 5000 * 2 ** failures));
-    }
-    timer = window.setTimeout(poll, revision ? 0 : 5000);
-    return () => {
-      ctrl.abort();
-      clearTimeout(timer);
+    const onWake = () => {
+      if (watchedRef.current.size > 0) refresh();
     };
-  }, [api, watched, focus, revision, finish]);
-  useEffect(() => {
-    window.addEventListener('online', refresh);
-    window.addEventListener('focus', refresh);
+    window.addEventListener('online', onWake);
+    window.addEventListener('focus', onWake);
     return () => {
-      window.removeEventListener('online', refresh);
-      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', onWake);
+      window.removeEventListener('focus', onWake);
     };
   }, [refresh]);
+
   return {
     watched,
     task: detail?.task_id === focus ? detail : undefined,
@@ -156,6 +178,7 @@ export function useTaskMonitor(api: CopilotApi, focus: string) {
     refresh,
     watch,
     notices,
+    completedCount,
     dismiss: (id: string) => setNotices((prev) => prev.filter((t) => t.task_id !== id)),
   };
 }
