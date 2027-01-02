@@ -4,7 +4,7 @@
 
 ## 当前进度
 
-- **当前里程碑**：Phase 5.5 **Wave 0 + Wave 1（PR #36）、Wave 2（PR #37）与 Wave 3（PR #38）均已合入 `main`**；**Wave 4（方案 B 终局收口：记忆 2+1 + Dreaming v2 + 关注轻提醒 + 彻底压表至 14 张核心表 + 前端一键直跑/方案 B 研报/单通道同步/拆包）已完成并待合入 PR**，Phase 5.5 全仓瘦身全部 5 个波次收官，下一步按 `ROADMAP.md` 进入 **Phase 6**。
+- **当前里程碑**：Phase 5.5 **Wave 0–4（PR #36–#39）全部已合入 `main`**（14 张核心表、0 Redis、18 工具、主包 36.3 kB）；当前已切入 **`feat/phase6-generalized-research`（Phase 6：主聊插话、双图 PG Checkpointer、记忆双时间戳与 1 套泛化深研底座 + 3 个 Skill）**，权威规格见 `docs/specs/0007-phase6-generalized-research-and-checkpointer.md`。
 - **运行边界**：**本地单人使用，永远只有一个主对话（类似 Muse）**，不按多用户、多机微服务或强合规审计终端设计。早期量化/模拟盘/ML/旧前端死代码与双 Redis 均已在 PR #36 彻底移除。
 
 ## 已生效的长期决策与隐性约束
@@ -28,4 +28,4 @@
 - **Wave 1（已合入 `main` · PR #36）**：删旧量化/前端 10 死文件与 4 旧依赖（保留 `pypdf`）；彻底 0 Redis 改进程内 `LocalCache` + `LocalLockManager`。
 - **Wave 2（已合入 `main` · PR #37）**：`tool_registry.py` 统一 24 个工具（含新增 `web_search`）并移除 FastMCP 与假评测集；`011_wave2_storage_slimming.sql` 删 `financial_metric_revision`/`public_web_document`/`raw_bytes`、PDF 迁 `.data/disclosures/`、停公告默认向量化（通用 RAG 3 文件零改动保留备用）、修冷启动财报 Bug；接入 `Tavily 优先 -> 博查自动降级` 双搜索并统一 `httpx` 与 3 档超时。
 - **Wave 3（已合入 `main` · PR #38）**：主聊改为静态编译 `async` 2 节点真流式（`AsyncOpenAI` 直出，删 `evidence.py` `UNSAFE`/重写、`socket.shutdown` 与 05D 正则保安，主聊研究工具 6→3、总工具 21 个）；研究改为静态编译 `async` 3 节点真 LLM 反思闭环（`gather → reflect → report` + `markdown_report`，解锁 Tavily 网页检索去 9 词过滤并兼容无日期 `retrieved_at`）；预算简化为上海日任务数上限 + 步数/时长（默认开启直跑、同标的在途直复），单进程取消取代逐轮/逐任务 DB 心跳。
-- **Wave 4（已完成待合入 PR · 方案 B 终局收口）**：`012_wave4_schema_slimming.sql` 一次性清理 22 张旧表将全库从 35 张峰值压至 **14 张核心表**（含 `kv_cache`）；落地 2+1 备忘录记忆 + Dreaming v2 + Episode 混合回忆与历史闭区间修复（删 `memory_recovery.py`/敏感词黑名单/候选审批）；落地关注清单合一 + LLM 2 句快评轻提醒（删 `goals.py`/L1–L4/4 指标规则）；前端落地一键直跑、方案 B 高熵减研报、单通道同步、错误边界与 `React.lazy` 按需拆包（主业务包 642 KB→**36.3 kB**，零 >500 kB 告警）。
+- **Wave 4（已合入 `main` · PR #39 · 方案 B 终局收口）**：`012_wave4_schema_slimming.sql` 一次性清理 22 张旧表将全库从 35 张峰值压至 **14 张核心表**（含 `kv_cache`）；落地 2+1 备忘录记忆 + Dreaming v2 + Episode 混合回忆与历史闭区间修复（删 `memory_recovery.py`/敏感词黑名单/候选审批）；落地关注清单合一 + LLM 2 句快评轻提醒（删 `goals.py`/L1–L4/4 指标规则）；前端落地一键直跑、方案 B 高熵减研报、单通道同步、错误边界与 `React.lazy` 按需拆包（主业务包 642 KB→**36.3 kB**，零 >500 kB 告警）。
