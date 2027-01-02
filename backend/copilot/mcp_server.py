@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from . import research_tools, tool_registry
+from . import tool_registry
 from .artifacts import ARTIFACT_ID, PREVIEWERS, paginate_utf8
 from .catalog import canonical_symbol
 from .chat_store import env_int
@@ -216,7 +216,7 @@ class CopilotToolbox:
             if context is None:
                 raise ValueError("A server-bound conversation is required")
             args = _validate_tool_args(tool_name, args)
-            if tool_name in research_tools.VALIDATORS:
+            if tool_registry.TOOL_REGISTRY[tool_name].group == "research":
                 from fastapi.encoders import jsonable_encoder
 
                 data = jsonable_encoder(

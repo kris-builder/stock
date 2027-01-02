@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from .announcements import Announcements
+from .deadline import deadline_monotonic
 from .financial_source import REPORT_TYPES
 from .financials import Financials, compute_metric, growth_pct, visible_valuation
 from .market import SHANGHAI as SH
@@ -20,7 +21,6 @@ MARKET, FINANCE, ANN, NEWS, WEB = TOOLS = (
     "get_market_news",
     "public_web_search",
 )
-FOLLOW = "应收账款、存货与回款变化能否解释利润与经营现金流背离"
 
 
 def stamp(x):
@@ -31,6 +31,8 @@ def visible(ts, end, precision=None):
     ts = stamp(ts)
     if not ts or not ts.tzinfo or ts > end or precision == "unknown":
         return False
+    if precision == "retrieved_at":
+        return True
     local = ts.astimezone(SH)
     return local.date() < end.astimezone(SH).date() or (precision != "date_only" and local.time() != time.min)
 
@@ -69,22 +71,21 @@ def topic(q):
 
 
 def related(q, item):
-    if item.get("directory"):
-        return bool(re.search("公告|披露", q)) and q in ("公告", "重大披露", "披露")
-    text = item.get("excerpt", "")
-    if not text:
-        return False
-    if "巨潮资讯网法定信息披露" in text:
-        return q in ("公告", "重大披露", "披露")
-    if q == FOLLOW:
-        return bool(re.search("应收|存货|回款", text))
-    if "海外" in q or "境外" in q:
-        return bool(
-            re.search("海外|境外|国外|出海|欧洲|北美", text)
-            and ("产能" not in q or re.search("产能|工厂|投产", text))
-            and ("风险" not in q or re.search("风险|延期|推迟|压力|关税|延误|下滑|停产", text))
-        )
-    return any(q[i : i + 2] in text for i in range(max(1, len(q) - 1)))
+    """The provider scopes by issuer. Let reflection judge the relevance of its text."""
+    return bool(
+        item.get("title") and item.get("source_url") and (item.get("excerpt") or item.get("directory"))
+    )
+
+
+def _web_time(item, end):
+    if item.get("published_at") or not item.get("retrieved_at"):
+        return item
+    retrieved = stamp(item["retrieved_at"])
+    if not retrieved.tzinfo:
+        retrieved = retrieved.replace(tzinfo=SH)
+    return dict(
+        item, published_at=min(retrieved.astimezone(SH), end).isoformat(), published_precision="retrieved_at"
+    )
 
 
 class Meter:
@@ -152,7 +153,7 @@ def financial(rows, end):
     return items
 
 
-def collect(engine, t, r, tool, q, phase, *, steps=0):
+def collect(engine, t, r, tool, q, phase, *, steps=0, limit=5):
     if tool not in TOOLS or tool not in r["spec"]["scope"]:
         raise PermissionError(tool)
     s = engine.service
@@ -160,10 +161,21 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
     sym = r["symbol"]
     listing = s.catalog.get(sym)
 
+    deadline = deadline_monotonic.get()
+
     def fetch(fn):
         nonlocal steps
         charge, steps = steps, 0
-        return engine.call(t, fn, steps=charge, searches=1)
+
+        def request():
+            # The budget runner may use its own worker pool after the graph's to_thread hop.
+            token = deadline_monotonic.set(deadline)
+            try:
+                return fn()
+            finally:
+                deadline_monotonic.reset(token)
+
+        return engine.call(t, request, steps=charge, searches=1)
 
     watch = r["spec"].get("_watch")
     if watch and q == watch["question"]:
@@ -171,16 +183,29 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
     if tool == WEB:
         from .public_web import web_items
 
-        pages = web_items(engine.db, listing, fetch, end, query=q)
-        terms = [
-            v for v in ("海外", "产能", "风险", "利润", "现金流", "营收", "年报", "投产", "竞争") if v in q
-        ]
+        # web_items checks visibility before returning, so normalize provider rows at its fetch boundary.
+        def fetch_pages(fn):
+            result = fetch(fn)
+            return {**result, "items": [_web_time(page, end) for page in result["items"]]}
+
+        pages = web_items(engine.db, listing, fetch_pages, end, query=q)
+        normalized = (_web_time(page, end) for page in pages)
+        hits = [p for p in normalized if visible(p.get("published_at"), end, p.get("published_precision"))]
+        # Prefer the dated original over a second, undated copy of the same publisher's snippet.
+        dated = [p for p in hits if p.get("published_precision") != "retrieved_at"]
         return [
             p
-            for p in pages
-            if all(v in p["excerpt"] + p["title"] for v in terms)
-            and (terms or q in ("公开搜索", "网页", "联网"))
-        ]
+            for p in hits
+            if p.get("published_precision") != "retrieved_at"
+            or not any(
+                d.get("source_domain")
+                and d["source_domain"] == p.get("source_domain")
+                and d["title"] == p["title"]
+                and d.get("excerpt")
+                and p.get("excerpt", "").startswith(d["excerpt"])
+                for d in dated
+            )
+        ][:limit]
     if tool == ANN and (needs_original(q) or re.search("公告|披露", q)):
         from .disclosures import original
 
@@ -254,39 +279,10 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
             if "operating_cashflow" in required:
                 required.add("operating_cashflow_yoy_pct")
         return [item for item in items if all(item["metric"].get(k) is not None for k in required)][:4]
-    # Never send the original supplement to an embedding or rerank endpoint.
-    public_terms = [
-        word
-        for word in (
-            "海外",
-            "竞争",
-            "产能",
-            "应收",
-            "回款",
-            "存货",
-            "风险",
-            "公告",
-            "增长",
-            "利润",
-            "现金流",
-            "营收",
-        )
-        if word in q
-    ]
-    query = " ".join(public_terms or ["公告"]) + (
-        " 风险 下滑 延期 反证" if phase == "counter_evidence" else ""
-    )
     if tool == NEWS:
         if not s.market_news.source:
             return []
-        rows = fetch(
-            lambda: s.market_news.source.fetch(
-                sys.maxsize,
-                query=listing.name
-                + (" 海外" if "海外" in q else "")
-                + (" 风险" if phase == "counter_evidence" else ""),
-            )
-        )["items"]
+        rows = fetch(lambda: s.market_news.source.fetch(sys.maxsize, query=listing.name))["items"]
         items = [
             dict(x, excerpt=x["summary"], source_category="media_news", content_kind="media_summary")
             for x in rows
@@ -298,7 +294,7 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         local = Announcements(engine.db, meter if a.embeddings else None, meter if a.reranker else None)
         items = local.search(
             sym,
-            query,
+            listing.name if a.embeddings or a.reranker else q,
             10,
             until=end + timedelta(microseconds=1),
             exclude_instant=end.replace(hour=0, minute=0, second=0, microsecond=0),
@@ -328,6 +324,4 @@ def collect(engine, t, r, tool, q, phase, *, steps=0):
         x["directory"] = "来源：巨潮资讯网法定信息披露" in x.get("excerpt", "")
         if related(q, x):
             result.append(x)
-    if phase == "counter_evidence":
-        result = [x for x in result if re.search("风险|下滑|延期|否认|下降|压力|不及|减少", x["excerpt"])]
-    return result[:5]
+    return result[:limit]

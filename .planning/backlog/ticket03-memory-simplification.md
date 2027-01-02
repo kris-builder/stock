@@ -18,7 +18,7 @@
 
 1. **1 张极简记忆表（2+1 结构）**：
    - **`Profile` + `Core`**（常驻偏好与纪律，直接生效，**无敏感词黑名单、无候选审批、无全网遗忘打码**，备忘录随手改删，可选保留 `prev_content` 支持单步撤销）；
-   - **`Episode`（取代鸡肋的 `Daily Memory`）**：只把有长期回忆价值的决策/深度讨论沉淀为经历卡（`title` + `content` 含经过/决策/原因 + **`start_seq` / `end_seq`** 原始消息区间），普通查股价闲聊不生成。
+   - **`Episode`（取代鸡肋的 `Daily Memory`）**：只把有长期回忆价值的决策/深度讨论沉淀为经历卡（`title` + `content` 含经过/结论/核心原因/关键数字 + 紧凑 **`seq_ranges`** 数组如 `[[start_seq, end_seq]]`），普通查股价闲聊不生成；**禁止跨天强行把多段讨论硬合并为单一长区间**（隔天新讨论直接新建带时间的 Episode 自然排前，避免回读时夹杂中间无关闲聊）。
    - 砍掉 `memory_revision`、`epoch_memory_snapshot`、`memory_recovery.py` 与实时变更通知游标（仅保留极简水位线/草稿存储）。
 2. **缓存友好型双时机解耦（保 Prefix Cache，缓存冷了再翻页）**：
    - **后台 Dreaming 整理时机**：默认停聊空闲 **30 分钟**（可配 `COPILOT_DREAMING_IDLE_MINUTES`）且累计新增 ≥ 4–6 个闭合回合，或当前篇章逼近 **75%** 窗口时提前预热 1 次；作为独立后台请求，绝不打断热聊期主对话的 Prefix Cache。
@@ -28,9 +28,11 @@
    - **产出 1（重写完整 `Handoff Draft`）**：由模型结合上版草稿直接重写一份干净完整的续聊交接稿覆盖旧稿（彻底删除 600 字机械拼接）；
    - **产出 2（`Profile/Core` 精炼修订）**：对照旧记忆执行结构化 `add / update / delete` 去重消冲突，直接生效（显式忽略一次性查股噪音）；
    - **产出 3（高价值 `Episode` 总结入混合检索库）**：仅对总结提炼后的 `Episode` 算向量（**严禁把原始聊天消息逐条入向量库**）。
-4. **两级回忆（复用已保留的通用 RAG 组件）**：
-   - 一级检索：复用仓库保留的高质量通用 `embeddings.py` + `reranker.py`（Embedding 不可用时自动回退 PostgreSQL 全文检索），按语义+关键词精准捞出对应 `Episode`；
-   - 二级溯源（Source Expansion）：若需精确核对当年讨论细节，直接调用已有的 `read_chat_history(after_seq, before_seq)` 按 `start_seq..end_seq` 回读 `chat_entry` 完整原文。
+4. **两级回忆与确定性直搜闭环（复用已保留的通用 RAG 组件与现有两把历史工具，零新增工具）**：
+   - 一级检索：`memory_search` 复用仓库保留的高质量通用 `embeddings.py` + `reranker.py`（Embedding 不可用时自动回退 PostgreSQL 全文检索），按语义+关键词返回对应 `Episode`（含结论、原因、关键数字与 `seq_ranges` 指针）；工具描述明确 **“摘要够用即停”** 门槛，仅当用户追问具体原话、反驳细节或摘要缺失精确数字时才展开原文。
+   - 二级溯源与确定性直搜微修（`backend/copilot/chat_store.py`）：
+     - `read_chat_history` 增加**闭区间参数（`start_seq` / `end_seq`）或按 `turn_id` 精确读取**，修复现行严格开区间（`seq > after_seq AND seq < before_seq`）直接传区间会切掉首尾两条消息的边界问题；
+     - `search_chat_history` 返回字段补上 `seq`，使关键词/日期区间直搜命中后可直接衔接 `read_chat_history` 上下翻读完整上下文。
 
 ## 已知边界
 

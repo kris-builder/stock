@@ -1,11 +1,14 @@
 import logging
 import threading
 from datetime import timedelta
+from math import ceil
+from time import monotonic
 from uuid import uuid4
 
 from backend.copilot.models import MarketError
 
 from .chat_store import ChatEntry, env_int
+from .deadline import remaining, timeout_for
 from .goals import digest, missing, uid
 
 log = logging.getLogger(__name__)
@@ -41,7 +44,8 @@ def check_turn(c, conv, turn, owner=None):
 
 
 class Control:
-    def __init__(self):
+    def __init__(self, deadline=float("inf")):
+        self.deadline = deadline
         self.done = threading.Event()
         self.cancelled = threading.Event()
         self.hook = None
@@ -64,6 +68,8 @@ class Control:
     def check(self):
         if self.cancelled.is_set():
             raise MarketError(409, "RUN_CANCELLED", "Cancelled")
+        if monotonic() >= self.deadline:
+            raise TimeoutError("chat deadline")
 
 
 class RunRegistry:
@@ -72,8 +78,9 @@ class RunRegistry:
         self.store = service.chat_store
         self.db = service.database
         self.locks = service.locks
-        self.worker = str(uuid4())
-        self.local = {}
+        registry = getattr(service, "runs", None)
+        self.worker = registry.worker if registry else str(uuid4())
+        self.local = registry.local if registry else {}
         self.stop = threading.Event()
 
     def release(self, conv, worker, run):
@@ -85,7 +92,9 @@ class RunRegistry:
             with self.db.connect() as c:
                 self.duplicate(c, conv, request)
         self.recover(conv)
-        seconds = env_int("COPILOT_CHAT_LEASE_SECONDS", 30)
+        turn_limit = timeout_for("turn")
+        seconds = remaining(min(turn_limit, env_int("COPILOT_CHAT_EXECUTION_TIMEOUT_SECONDS", ceil(turn_limit))))
+        control = Control(monotonic() + seconds)
         acquired = self.locks.set("lock:chat:" + conv, f"{self.worker}:{run}", nx=True, ex=seconds)
         try:
             with self.db.connect() as c:
@@ -108,7 +117,7 @@ class RunRegistry:
                             run,
                             self.worker,
                             timedelta(seconds=seconds),
-                            duration("CHAT_EXECUTION_TIMEOUT_SECONDS", 180),
+                            timedelta(seconds=seconds),
                         ),
                     ).fetchone()
                 ):
@@ -116,12 +125,12 @@ class RunRegistry:
                 turn = self.store.begin_turn(
                     conv, run, message, symbol, request, owner_id=owner, connection=c
                 )
+                self.local[run] = control
         except BaseException:
+            self.local.pop(run, None)
             if acquired:
                 self.release(conv, self.worker, run)
             raise
-        control = self.local[run] = Control()
-        threading.Thread(target=self.monitor, args=(turn, control), daemon=True).start()
         return turn
 
     @staticmethod
@@ -132,34 +141,6 @@ class RunRegistry:
             ).fetchone()
             if row:
                 raise MarketError(409, "DUPLICATE_REQUEST", "Request already accepted", [row])
-
-    def monitor(self, turn, control):
-        seconds = env_int("COPILOT_CHAT_LEASE_SECONDS", 30)
-        while not control.done.wait(min(seconds / 3, env_int("COPILOT_CANCEL_POLL_INTERVAL_SECONDS", 1))):
-            if self.stop.is_set():
-                return
-            try:
-                with self.db.connect() as c:
-                    row = c.execute(
-                        """UPDATE chat_run_lease SET heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+%s
-                     WHERE run_id=%s AND worker_id=%s AND status='running' AND cancel_requested_at IS NULL
-                     AND least(lease_expires_at,execution_deadline_at)>clock_timestamp() RETURNING run_id""",
-                        (timedelta(seconds=seconds), turn.turn_id, self.worker),
-                    ).fetchone()
-                if not row:
-                    if not control.done.is_set():
-                        control.cancel()
-                        self.finalize_chat_run(
-                            turn, ChatEntry("turn_failed", payload={"error": "RUN_CANCELLED"})
-                        )
-                    control.done.set()
-                    self.local.pop(turn.turn_id, None)
-                    return
-                self.locks.renew(
-                    "lock:chat:" + turn.conversation_id, f"{self.worker}:{turn.turn_id}", seconds
-                )
-            except Exception:
-                log.exception("Chat heartbeat failed")
 
     def cancel(self, owner, run):
         with self.db.connect() as c:
@@ -174,7 +155,7 @@ class RunRegistry:
             )
         control = self.local.get(str(row["run_id"]))
         if control and row["status"] == "running":
-            threading.Thread(target=control.cancel, daemon=True).start()
+            control.cancel()
         return row
 
     def finalize_chat_run(self, turn, entry, *, recovery=False):
@@ -191,10 +172,14 @@ class RunRegistry:
                     return False
                 expiry = min(row["lease_expires_at"], row["execution_deadline_at"])
                 if recovery:
-                    if expiry + duration("CHAT_LEASE_GRACE_SECONDS", 10) > ts:
+                    if row["worker_id"] == self.worker and expiry > ts:
                         return False
-                elif row["worker_id"] != self.worker or expiry <= ts:
+                elif row["worker_id"] != self.worker:
                     return False
+                elif expiry <= ts:
+                    entry = ChatEntry(
+                        "turn_failed", payload={"error": "TURN_FAILED", "reason": "TimeoutError"}, usage=entry.usage
+                    )
                 if row["cancel_requested_at"]:
                     entry = ChatEntry("turn_failed", payload={"error": "RUN_CANCELLED"}, usage=entry.usage)
                 status = (
@@ -265,10 +250,10 @@ class RunRegistry:
                 """SELECT u.conversation_id,u.turn_id FROM chat_entry u
              LEFT JOIN chat_run_lease l USING(conversation_id,turn_id)
              WHERE u.entry_type='user_message' AND (%s::text IS NULL OR u.conversation_id=%s)
-             AND ((l.status='running' AND least(l.lease_expires_at,l.execution_deadline_at)+%s<=now())
+             AND ((l.status='running' AND (l.worker_id<>%s OR least(l.lease_expires_at,l.execution_deadline_at)<=now()))
              OR (l.run_id IS NULL AND NOT EXISTS (SELECT 1 FROM chat_entry e WHERE e.conversation_id=u.conversation_id
              AND e.turn_id=u.turn_id AND e.entry_type IN ('assistant_final','turn_failed'))))""",
-                (conv, conv, duration("CHAT_LEASE_GRACE_SECONDS", 10)),
+                (conv, conv, self.worker),
             ).fetchall()
         for r in rows:
             self.finalize_chat_run(

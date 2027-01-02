@@ -1,5 +1,4 @@
-import re
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
@@ -7,10 +6,9 @@ from psycopg.types.json import Jsonb
 from backend.copilot.models import MarketError
 
 from .goals import digest, missing, uid
-from .research_budget import PRICING, Budget, balance, limits, research_owner_lock
+from .research_budget import Budget, balance, limits, research_owner_lock
 from .research_graph import execute_graph
 from .research_sources import SH, TOOLS
-from .research_tools import CANCEL_REQUEST
 from .tasks import event, now
 
 
@@ -68,8 +66,6 @@ def specification(data, old=None):
         "scope": scope,
         "depth": depth,
         "budget": b,
-        "pricing_version": PRICING,
-        "pricing": "本地规划与核验免费，向量化/重排按输入字节上界每百万 1 USD 估算",
     }
 
 
@@ -185,22 +181,19 @@ class Research(Budget):
 
             lock(c, owner)
             research_owner_lock(c, owner)
-            message = ""
             if context:
-                row = (
-                    c.execute(
-                        """select e.content,e.payload_json->>'symbol' symbol from chat_entry e join chat_run_lease l
-                  using(conversation_id,turn_id) where e.conversation_id=%s and e.turn_id=%s and l.owner_id=%s
-                  and e.entry_type='user_message'""",
-                        (context.conversation_id, context.turn_id, owner),
-                    ).fetchone()
-                    or missing()
-                )
+                # Keep the server-bound turn and ownership checks independent of message text.
+                if not c.execute(
+                    """select 1 from chat_entry e join chat_run_lease l using(conversation_id,turn_id)
+                       where e.conversation_id=%s and e.turn_id=%s and l.owner_id=%s
+                       and e.entry_type='user_message'""",
+                    (context.conversation_id, context.turn_id, owner),
+                ).fetchone():
+                    missing()
                 check_context(c, context)
-                message = row["content"] + " " + (row["symbol"] or "")
             if key and (result := replay(c)):
                 return result
-            result = self.change(c, owner, action, id, data, context, message)
+            result = self.change(c, owner, action, id, data, context)
             if context:
                 check_context(c, context)
             if key:
@@ -210,14 +203,16 @@ class Research(Budget):
                 )
             return result
 
-    def change(self, c, owner, action, id, data, context=None, message=""):
+    def change(self, c, owner, action, id, data, context=None):
         editable = {"questions", "scope", "budget", "objective", "focus_areas"}
         if action in ("create", "continue"):
-            refresh = context and data.pop("force_refresh", False)
+            refresh = data.get("force_refresh", False)
+            if type(refresh) is not bool:
+                invalid()
             if (
                 data.keys()
                 - editable
-                - {"symbol", "depth", "parent_report_id", "as_of"}
+                - {"symbol", "depth", "parent_report_id", "as_of", "force_refresh"}
             ):
                 invalid()
             try:
@@ -230,39 +225,16 @@ class Research(Budget):
                 invalid()
             spec = specification(data)
             spec["as_of_mode"] = "explicit" if "as_of" in data else "default"
+            if refresh:
+                spec["_refresh"] = True
             if context:
                 spec["_origin_conversation_id"] = context.conversation_id
-                spec["_refresh"] = bool(refresh)
-                if action == "create":
-                    listing = c.execute(
-                        "select name from symbol_catalog where symbol=%s",
-                        (data["symbol"],),
-                    ).fetchone()
-                    if data["symbol"][:6] not in message and not (
-                        listing and listing["name"] in message
-                    ):
-                        return {"status": "clarify"}
-                if (
-                    action == "continue"
-                    and re.search("新公告|最新披露|重查一版", message)
-                    and not re.search(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", message)
-                ):
-                    cut = now(c)
-                    spec["as_of_mode"] = "explicit"
-                    spec["_refresh"] = True
-                if not re.search(
-                    "研究|调研|核验|跨期|竞争|持续|对比|多期|冲突|分析|追加|重查|更新|再查|调查|方案|续研|追查|重做|查一版",
-                    message,
-                ):
-                    return {"status": "ordinary"}
                 # Reuse before creating a new chat draft, including when daily limits are exhausted.
                 request = {
                     "owner_id": owner,
                     "symbol": data["symbol"],
                     "spec": spec,
-                    "as_of": cut,
-                    "parent_report_id": uid(id) if action == "continue" else None,
-                    "source_channel": "agent",
+                    "parent_report_id": data.get("parent_report_id"),
                 }
                 if matched := self.candidate(c, request):
                     return matched
@@ -278,13 +250,8 @@ class Research(Budget):
                     "agent" if context else "http",
                 ),
             ).fetchone()
-            c.execute(
-                """insert into research_budget_ledger(owner_id,scope_type,scope_id,attempt_no,lease_epoch,pricing_version,usage_source,status,settled_at)
-    values(%s,'plan',%s,1,0,%s,'actual','settled',clock_timestamp())""",
-                (owner, p["id"], PRICING),
-            )
             if context:
-                return self.start(c, p, context, message)
+                return self.start(c, p, context)
             return view(p)
         if action in ("edit", "start"):
             p = owned(c, "research_plan", owner, id, for_update=action == "edit")
@@ -327,27 +294,6 @@ class Research(Budget):
         if action == "cancel":
             if data:
                 invalid()
-            if context:
-                if not CANCEL_REQUEST.search(message) or re.search(
-                    "不要停|别停|不要取消|别取消|不用停|暂不|先别|不想停", message
-                ):
-                    return {"status": "clarify"}
-                if str(id) not in message:
-                    targets = c.execute(
-                        """with named as (select symbol from symbol_catalog
-                             where strpos(%s,name)>0 or strpos(%s,code)>0)
-                        select r.task_id from research_run r join background_task t on t.id=r.task_id
-                        where r.owner_id=%s and t.status in ('pending','running')
-                          and (r.symbol in (select symbol from named)
-                               or (not exists(select from named) and t.conversation_id=%s))""",
-                        (message, message, owner, context.conversation_id),
-                    ).fetchall()
-                    if t["status"] in ("pending", "running") and [
-                        x["task_id"] for x in targets
-                    ] != [t["id"]]:
-                        return {"status": "clarify"}
-                self.tasks._cancel(c, t)
-                return {"task_id": t["id"]}
             return self.tasks._cancel(c, t)
         if action == "retry":
             if t["status"] != "failed":
@@ -359,7 +305,7 @@ class Research(Budget):
             ).fetchone():
                 return prior
             left = balance(c, r)["remaining"]
-            if min(left[k] for k in ("steps", "searches", "duration_seconds")) <= 0:
+            if min(left.values()) <= 0:
                 invalid("BUDGET_EXHAUSTED", 409)
             watch = None
             if t["goal_id"]:
@@ -392,101 +338,25 @@ class Research(Budget):
         ).fetchone()
 
     def candidate(self, c, p):
-        spec = p["spec"]
-        if spec.get("_refresh"):
+        if p["spec"].get("_refresh") or p.get("parent_report_id"):
             return
-        # Only compare immutable versions. Lock the task before reading its run again.
-        rows = c.execute(
-            """select r.task_id from research_run r join background_task t on t.id=r.task_id
-             where t.goal_id is null and r.owner_id=%s and r.symbol=%s and (t.status in ('pending','running') or
-             (t.status='succeeded' and t.finished_at >= %s))
-             order by (t.status in ('pending','running')) desc,t.created_at desc""",
-            (
-                p["owner_id"],
-                p["symbol"],
-                now(c) - timedelta(seconds=self.policy(p["owner_id"]).freshness_seconds),
-            ),
-        ).fetchall()
-        for row in rows:
-            t = owned(
-                c, "background_task", p["owner_id"], row["task_id"], for_update=True
-            )
-            r = self.run(c, t["id"], for_update=True)
-            if (
-                t["cancel_requested_at"]
-                or r["supplements"]
-                or r["parent_report_id"] != p["parent_report_id"]
-            ):
-                continue
-            if any(
-                spec.get(k) != r["spec"].get(k)
-                for k in (
-                    "objective",
-                    "questions",
-                    "focus_areas",
-                    "depth",
-                    "budget",
-                    "as_of_mode",
+        task = c.execute(
+            """select t.id, t.conversation_id from background_task t join research_run r on r.task_id=t.id
+            where t.owner_id=%s and r.owner_id=t.owner_id and r.symbol=%s and t.task_type='stock_research'
+            and t.goal_id is null and t.status in ('pending','running') and t.cancel_requested_at is null
+            order by t.created_at desc limit 1 for update of t""",
+            (p["owner_id"], p["symbol"]),
+        ).fetchone()
+        if task:
+            conversation = p["spec"].get("_origin_conversation_id")
+            if conversation and not task["conversation_id"]:
+                c.execute(
+                    "update background_task set conversation_id=%s where id=%s",
+                    (conversation, task["id"]),
                 )
-            ) or sorted(spec["scope"]) != sorted(r["spec"]["scope"]):
-                continue
-            if spec.get("as_of_mode") == "explicit":
-                if p["as_of"] != r["as_of"]:
-                    continue
-            else:
-                # A cached intraday bar is not a new closing observation until 15:00.
-                # Unexpected future trading dates still invalidate reuse conservatively.
-                cut = min(r["as_of"], p["as_of"])
-                if c.execute(
-                    """select 1 where exists(select from announcement_directory where symbol=%s and published_at>%s)
-                  or exists(select from announcement_parent where symbol=%s and published_at>%s)
-                  or exists(select from financial_metric_snapshot where symbol=%s and (updated_at>%s or published_at>%s))
-                  or exists(select from market_bar_cache where symbol=%s and (trade_date+time '15:00') at time zone 'Asia/Shanghai'>%s
-                  and (trade_date<>(now() at time zone 'Asia/Shanghai')::date or (now() at time zone 'Asia/Shanghai')::time>=time '15:00'))""",
-                    (
-                        p["symbol"],
-                        cut,
-                        p["symbol"],
-                        cut,
-                        p["symbol"],
-                        cut,
-                        cut,
-                        p["symbol"],
-                        cut,
-                    ),
-                ).fetchone():
-                    continue
-            if t["status"] in ("pending", "running"):
-                if spec.get("_origin_conversation_id") and not t["conversation_id"]:
-                    c.execute(
-                        "update background_task set conversation_id=%s where id=%s",
-                        (spec["_origin_conversation_id"], t["id"]),
-                    )
-            elif t["status"] == "succeeded" and r["published_report_id"]:
-                # Confirming a distinct continuation explicitly requests its own branch.
-                if p["parent_report_id"] and p["source_channel"] == "http":
-                    continue
-                report = owned(
-                    c, "research_report", p["owner_id"], r["published_report_id"]
-                )
-                body = report["content"]
-                if digest(body) != report["content_sha256"]:
-                    continue
-                covered = {
-                    q["question"]
-                    for q in body["questions"]
-                    if q["status"] == "answered" and q["evidence_ids"]
-                }
-                requested = set(spec["questions"] + spec["focus_areas"])
-                if not requested <= covered and not (
-                    p["source_channel"] == "agent" and requested & covered
-                ):
-                    continue
-            else:
-                continue
-            return {"task_id": t["id"]}
+            return {"task_id": task["id"]}
 
-    def start(self, c, p, context=None, message=""):
+    def start(self, c, p, context=None):
         owner, v, spec = p["owner_id"], p["version"], p["spec"]
         key = f"~plan_start~:{p['id']}:{v}"
         prior = c.execute(
@@ -503,24 +373,7 @@ class Research(Budget):
             ).fetchone() or self.candidate(c, p)
         if not result:
             policy = self.policy(owner)
-            if context and (
-                not policy.enabled
-                or spec["depth"]
-                not in {
-                    "quick": {"quick"},
-                    "deep": {"quick", "deep"},
-                    "custom": {"quick", "deep", "custom"},
-                }.get(policy.max_depth, set())
-                or "public_web_search" in spec["scope"]
-                or re.search(
-                    "先别|不要|别跑|只给|只要方案|暂不|不启动|不执行|不委派|不调研|不研究|别启动|仅.*方案",
-                    message,
-                )
-                or (
-                    spec.get("_refresh")
-                    and not re.search("重查|重新|刷新|更新|新公告|最新披露", message)
-                )
-            ):
+            if context and not policy.enabled:
                 return {
                     "status": "needs_confirmation",
                     "plan_id": p["id"],
@@ -531,7 +384,13 @@ class Research(Budget):
                     "questions": spec["questions"],
                     "scope": spec["scope"],
                 }
-            limits(spec["depth"], spec["budget"])
+            if context and spec["depth"] not in {
+                "quick": {"quick"},
+                "deep": {"quick", "deep"},
+                "custom": {"quick", "deep", "custom"},
+            }.get(policy.max_depth, set()):
+                invalid("DEPTH_NOT_ALLOWED", 409)
+            spec = {**spec, "budget": limits(spec["depth"], {}, spec["budget"])}
             owned(c, "research_plan", owner, p["id"], for_update=True)
             c.execute(
                 "insert into research_plan_version(plan_id,version,spec) values(%s,%s,%s)",
@@ -584,12 +443,7 @@ class Research(Budget):
         )
 
     def enqueue(self, c, p, v, prior=None, context=None, watch=None):
-        left = (
-            balance(c, prior)["remaining"]
-            if prior
-            else {k.removeprefix("max_"): v for k, v in p["spec"]["budget"].items()}
-        )
-        instant = self.check_daily(c, p["owner_id"], left)
+        instant = self.check_daily(c, p["owner_id"])
         run = c.execute("select copilot_uuidv7() id").fetchone()["id"]
         payload = validate({"plan_id": p["id"], "plan_version": v, "run_id": run})
         channel = p["source_channel"] if watch else "agent" if context else "http"
@@ -792,45 +646,16 @@ class Research(Budget):
     def tool(self, ctx, name, args):
         owner = ctx.owner_id
         if name == "read_research_report":
-            data = self.report_page(owner, **args)
-            with self.db.connect() as c:
-                source = c.execute(
-                    """select content from chat_entry where conversation_id=%s and turn_id=%s
-                    and entry_type='user_message'""",
-                    (ctx.conversation_id, ctx.turn_id),
-                ).fetchone()
-                if (
-                    source
-                    and re.search("它的|刚才|那份|这份", source["content"])
-                    and args["report_id"] not in source["content"]
-                ):
-                    recent = self.service.chat_store.recent_research(
-                        c, owner, ctx.conversation_id
-                    )
-                    choices = [x for x in recent if x["report_id"]]
-                    if len(choices) > 1:
-                        named = c.execute(
-                            """select symbol from symbol_catalog where symbol=any(%s)
-                            and (strpos(%s,name)>0 or strpos(%s,code)>0)""",
-                            (
-                                [x["symbol"] for x in choices],
-                                source["content"],
-                                source["content"],
-                            ),
-                        ).fetchall()
-                        matches = [
-                            x["report_id"]
-                            for x in choices
-                            if {"symbol": x["symbol"]} in named
-                        ]
-                        if matches != [uid(args["report_id"])]:
-                            return {"status": "clarify"}
-            return data
+            return self.report_page(owner, **args)
         if name == "get_research_status" and "task_id" in args:
             return self.task_card(self.read(owner, "tasks", args["task_id"]))
-        if name in ("get_research_status", "list_research_reports"):
-            tasks = name == "get_research_status"
-            rows = self.list(owner, "tasks" if tasks else "reports", **args)["items"]
+        if name == "get_research_status":
+            kind = args.get("kind", "tasks")
+            tasks = kind == "tasks"
+            filters = ("symbol", "status") if tasks else ("symbol", "from_date", "to_date")
+            rows = self.list(
+                owner, kind, args["limit"], args["page"], **{k: args[k] for k in filters if k in args}
+            )["items"]
             return {
                 "items": [
                     self.task_card(x)
@@ -841,18 +666,13 @@ class Research(Budget):
                 "page": args["page"],
                 "limit": args["limit"],
             }
-        action = {
-            "start_stock_research": "create",
-            "continue_research": "continue",
-            "cancel_research": "cancel",
-        }[name]
+        if name != "start_stock_research":
+            invalid("INVALID_REQUEST")
         key = "~call~:" + digest([ctx.conversation_id, ctx.turn_id, ctx.tool_call_id])
-        target = args.pop("parent_report_id", None) or args.pop("task_id", None)
-        if action == "continue" and not args.get("questions"):
-            invalid()
-        if action != "cancel":
-            args.setdefault("scope", list(TOOLS[:-1]))
-        result = self.write(owner, action, target, args, key, context=ctx)
+        data = {"scope": list(TOOLS[:-1]), **args}
+        parent = data.pop("parent_report_id", None)
+        action = "continue" if parent is not None else "create"
+        result = self.write(owner, action, parent, data, key, context=ctx)
         if "task_id" in result:
             card = self.task_card(self.read(owner, "tasks", result["task_id"]))
             if card.get("report_id"):

@@ -56,6 +56,7 @@ class CopilotService:
         financial_source: FinancialSource | None = None, embeddings: Embeddings | None = None,
         reranker: Reranker | None = None,
         breakdown_llm: LLMProvider | None = None,
+        research_llm: LLMProvider | None = None,
         chat_llm: ChatLLMProtocol | None = None,
         dreaming_llm: Callable[[dict], dict] | None = None,
         tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
@@ -111,6 +112,7 @@ class CopilotService:
         self.goals = Goals(self)
         self.tasks = Tasks(self)
         from .research import Research
+        self.research_llm = research_llm
         self.research = Research(self)
         from .proactive import Proactive
 

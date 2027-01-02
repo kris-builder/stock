@@ -32,16 +32,14 @@ EXAMPLES = {
     "goal_update": {"goal_id": "g", "expected_version": 1},
     "task_dispatch": {"goal_id": "g", "task_type": "eod_brief", "payload": {}},
     "start_stock_research": {"symbol": "600519.SH", "objective": "分析收入"},
-    "continue_research": {"parent_report_id": "r", "questions": ["利润变化"]},
-    "cancel_research": {"task_id": "t"},
     "get_research_status": {},
-    "list_research_reports": {},
     "read_research_report": {"report_id": "r"},
 }
 
 
 def test_schema_labels_and_permissions():
     schemas = tool_registry.export_openai_tool_schemas()
+    assert len(schemas) == 21
     assert CopilotToolbox(None).openai_tool_schemas() == schemas
     assert json.loads(json.dumps(schemas)) == schemas
     assert [s["function"]["name"] for s in schemas] == list(TOOL_REGISTRY)
@@ -120,10 +118,12 @@ def test_normalized_values_defaults_and_omissions():
     ("task_dispatch", {"task_type": "unknown"}),
     ("task_dispatch", {"payload": {"items": ["a\x00b"]}}),
     ("get_research_status", {"page": True}),
-    ("list_research_reports", {"from_date": "2025-02-29"}),
+    ("get_research_status", {"kind": "reports", "from_date": "2025-02-29"}),
+    ("get_research_status", {"kind": "plans"}),
+    ("start_stock_research", {"scope": ["unknown"]}),
+    ("start_stock_research", {"parent_report_id": 42}),
     ("read_research_report", {"page_size": 21}),
     ("start_stock_research", {"force_refresh": 1}),
-    ("continue_research", {"scope": ["unknown"]}),
 ])
 def test_rejected_arguments(name, changes):
     with pytest.raises((TypeError, ValueError)):

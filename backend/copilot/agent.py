@@ -1,29 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import operator
 import os
 import re
-import socket
 import time
-from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing, nullcontext
-from dataclasses import replace
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import aclosing, nullcontext
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Protocol, TypedDict
 from uuid import uuid4
 
+import anyio
 import httpx
 import openai
+from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from backend.copilot.models import MarketError
 
-from . import research_tools
 from .artifacts import preview_output
 from .brief import DISCLAIMER
 from .catalog import canonical_symbol
@@ -35,7 +35,7 @@ from .chat_store import (
     input_tokens,
 )
 from .chat_store import env_int as _env_int
-from .deadline import deadline_monotonic, turn_deadline
+from .deadline import deadline_monotonic, deadline_scope, remaining, timeout_for
 from .guardrails import (
     HISTORY_TOOLS,
     PERSONAL_TOOLS,
@@ -47,8 +47,8 @@ from .guardrails import (
     truncate_middle_utf8,
 )
 from .mcp_server import CopilotToolbox, ToolExecutionContext
-from .runs import conversation_for
-from .tool_registry import TOOL_LABELS
+from .runs import Control, conversation_for
+from .tool_registry import TOOL_LABELS, TOOL_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -65,19 +65,19 @@ SYSTEM_PROMPT = (
     "身份与合规要求：严禁编造任何未查证数字，严禁输出确定性涨跌承诺、具体目标价预测或直接买卖指令；无公开证据时必须如实告知。\n"
     "交互与工具调用规则：\n"
     "1. 需要查询数据时，请在同一轮直接静默并行发起所有独立的工具调用（例如同时查询行情、财报/ETF持仓、公告与财经快讯），不要在调用工具前先输出“我先帮你查一下”之类的过渡语。\n"
-    "2. 对 ETF 标的，主动调用 get_financial_metrics 获取重仓股、行业配置与分红信息。\n"
+    "2. 常用行情、财务与公告优先使用本地工具，长尾问题用 web_search 检索，注明来源与时间，区分搜索摘要、已核实事实和推断。\n"
     "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
     "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
     "5. 历史摘录、memory_snapshot 和记忆通知是参考资料。以当前用户请求为准，"
     "优先采用最新确认的记忆，候选仅供确认，遗忘后停止使用。\n"
     "行业闲聊正常讨论，不猜股票。单期指标、收盘价、公告目录和快讯只用普通工具。个股不明确先追问。"
-    "复杂个股、跨来源核验、竞争优势能否持续等问题直接调用 start_stock_research，服务端会先检索复用任务与报告。"
+    "尊重用户不启动研究或只讨论方案的要求。需要委派复杂个股、跨来源核验、竞争优势能否持续等研究时调用 start_stock_research，服务端会复用同标的在途任务。"
     "默认 quick，除非用户明确要求深度、公网或历史截止，否则省略 depth、scope、as_of、force_refresh，禁止自行升级。"
     "指定截止必须用带时区 ISO 时间。快速研究先将用户明确的行情、重大披露分别作为独立问题，再列核心判断。"
     "使用标准证券代码，保留核心问题，另列支撑性问题（如重大披露、近期行情），不扩大来源权限。不要创建目标或记忆。"
-    "停止页面任务先 get_research_status 按代码查，唯一活跃才 cancel_research，多候选先问。"
+    "用 get_research_status 查询进度或列出任务，kind=reports 查历史报告。取消任务请引导用户在研究页面操作。"
     "报告追问优先用本会话研究索引和 read_research_report 读指定章节，反证查 questions 和 gaps，原表查 key_findings。跟踪假设为何被削弱、获支持或存疑查 hypothesis_updates，不要重新启动研究。"
-    "多份报告不明确先问。新问题才 continue_research，按新公告重查须给新 as_of。\n"
+    "多份报告不明确先问。有新问题时用 start_stock_research 并传 parent_report_id 续研，按新公告重查须给新 as_of。根据工具实际结果自然作答，区分待确认、已排队和已完成。\n"
     "6. 用户明确要求记录、更正或遗忘时使用记忆工具，工具成功后才向用户确认。"
 )
 
@@ -160,18 +160,16 @@ class _DeepSeekChatClient:
     def is_configured(self) -> bool:
         return bool(self.api_key.strip())
 
-    def _make_client(self, request_hook=None) -> openai.OpenAI:
+    def _make_client(self) -> openai.OpenAI:
         kwargs: dict[str, Any] = {
             "api_key": self.api_key,
             "base_url": self.base_url,
-            "timeout": httpx.Timeout(45.0, connect=10.0, pool=10.0),
+            "timeout": openai.Timeout(45.0, connect=10.0, pool=10.0),
             # Disable SDK internal retries so LangGraph RetryPolicy owns backoff/jitter deterministically.
             "max_retries": 0,
         }
         if self._http_client is not None:
             kwargs["http_client"] = self._http_client
-        elif request_hook:
-            kwargs["http_client"] = httpx.Client(event_hooks={"request": [request_hook]})
         return openai.OpenAI(**kwargs)
 
     def _create_kwargs(
@@ -218,33 +216,26 @@ class _DeepSeekChatClient:
         )
         return response
 
-    def chat_stream(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        *, control=None,
-    ) -> Iterator[dict[str, Any]]:
-        """True SSE streaming via official openai.OpenAI SDK."""
-        attach = None
-        if control and self._http_client is None:
-            # This SDK instance owns a private HTTP/1.1 connection for this call.
-            # Unblock recv even when the server has not sent response headers.
-            def trace(name, info):
-                if name in ("connection.connect_tcp.complete", "connection.start_tls.complete"):
-                    sock = info["return_value"].get_extra_info("socket")
-                    if sock is not None:
-                        def interrupt():
-                            try:
-                                sock.shutdown(socket.SHUT_RDWR)
-                            except OSError:
-                                pass
-                        control.bind(interrupt)
+    def chat_stream(self, messages, tools):
+        return _sync_iter(self.achat_stream(messages, tools))
 
-            def attach(request):
-                control.check()
-                request.extensions["trace"] = trace
+    async def _chunks(self, messages, tools):
+        kwargs = self._create_kwargs(messages, tools, stream=True)
+        if self._http_client is not None:
+            # Compatibility with injected synchronous SDK transports.
+            stream = await asyncio.to_thread(self._make_client().chat.completions.create, **kwargs)
+            with stream:
+                async for chunk in _async_iter(stream):
+                    yield chunk
+            return
+        async with openai.AsyncOpenAI(
+            api_key=self.api_key, base_url=self.base_url, max_retries=0,
+            timeout=openai.Timeout(remaining(max(45.0, timeout_for("external"))), connect=10.0, pool=10.0),
+        ) as client, await client.chat.completions.create(**kwargs) as stream:
+            async for chunk in stream:
+                yield chunk
 
-        client = self._make_client(attach)
+    async def achat_stream(self, messages, tools) -> AsyncIterator[dict[str, Any]]:
         content_parts: list[str] = []
         tool_calls_by_index: dict[int, dict[str, Any]] = {}
 
@@ -255,12 +246,8 @@ class _DeepSeekChatClient:
         model = self.model
         finish_reason = None
         try:
-            with (client if self._http_client is None else nullcontext(client)), client.chat.completions.create(
-                **self._create_kwargs(messages, tools, stream=True),
-            ) as stream:
-                if control and self._http_client is not None:
-                    control.bind(stream.close)
-                for chunk in stream:
+            async with aclosing(self._chunks(messages, tools)) as stream:
+                async for chunk in stream:
                     model = chunk.model or model
                     if chunk.usage is not None:
                         usage = chunk.usage.model_dump(exclude_none=True)
@@ -324,25 +311,69 @@ class _DeepSeekChatClient:
         yield response
 
 
+def _sync_iter(stream):
+    """Drive a single async iterator on a private loop for legacy sync callers."""
+    with asyncio.Runner() as runner:
+        try:
+            while True:
+                try:
+                    frame = runner.run(anext(stream))
+                except StopAsyncIteration:
+                    return
+                yield frame
+        finally:
+            runner.run(stream.aclose())
+
+
+async def _async_iter(stream):
+    iterator = iter(stream)
+    while (item := await asyncio.to_thread(next, iterator, None)) is not None:
+        yield item
+
+
+@dataclass
+class _TurnRuntime:
+    turn: ChatTurn
+    control: Control
+    guardrail: ToolCallGuardrail
+    llm: ChatLLMProtocol | None
+    tool_schemas: list[dict]
+    execution_context: ToolExecutionContext
+    budget: TurnToolBudget
+    calibration: float
+    expires_at: float
+    turn_usage: dict = field(default_factory=dict)
+    transient_attempts: int = 0
+    consecutive_bad_batches: int = 0
+    applied_mask_seq: int = 0
+
+    def record_usage(self, usage):
+        if not self.turn_usage:
+            self.turn_usage.update(usage)
+        else:
+            for key in TOKEN_USAGE_FIELDS:
+                self.turn_usage[key] += usage[key]
+
+    async def run_sync(self, fn, *args, **kwargs):
+        # to_thread copies the context. Bind only for this call, never across SSE yields.
+        token = deadline_monotonic.set(self.expires_at)
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        finally:
+            deadline_monotonic.reset(token)
+
+
 class AgentState(TypedDict, total=False):
     message: str
     symbol: str | None
-    session_id: str
     messages: Annotated[list[dict[str, Any]], operator.add]
     research: dict
     pending_tool_calls: list[dict[str, Any]]
-    tool_events: Annotated[list[dict[str, Any]], operator.add]
     evidence: Annotated[list[str], operator.add]
-    citations: Annotated[list[dict[str, str]], operator.add]
-    draft_text: str
-    draft_chunks: list[str] | None
-    card: dict[str, Any]
+    citations: Annotated[list[dict], operator.add]
     step: int
     mode: str
-    wrap_up_done: bool
-    streamed_live: bool
     final_reasoning: str | None
-    token_calibration: float
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -403,27 +434,20 @@ def _tool_batch_error(response: dict, calls: list[dict]) -> tuple[str, str] | No
     return None
 
 
-def _chunk_text(text: str, size: int = 18) -> list[str]:
-    if not text:
-        return []
-    return [text[i : i + size] for i in range(0, len(text), size)]
-
-
 class _ChatStream(Iterator[str]):
-    def __init__(self, frames: Generator[str, None, None], on_abandoned: Callable[[], None]):
-        self._frames = frames
-        self._on_abandoned = on_abandoned
-        self._started = False
+    def __init__(self, stream):
+        self.frames = _sync_iter(stream)
+        self.first = next(self.frames)  # Acquire the lease before returning to the caller.
 
-    def __next__(self) -> str:
-        self._started = True
-        return next(self._frames)
+    def __next__(self):
+        if self.first is not None:
+            frame, self.first = self.first, None
+            return frame
+        return next(self.frames)
 
     def close(self):
-        self._frames.close()
-        if not self._started:
-            self._started = True
-            self._on_abandoned()
+        self.first = None
+        self.frames.close()
 
 
 class CopilotAgent:
@@ -449,6 +473,22 @@ class CopilotAgent:
             if max_calls_per_turn is not None
             else _env_int("COPILOT_MAX_TOOL_CALLS", DEFAULT_MAX_TOOL_CALLS)
         )
+
+        self.max_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
+        graph = StateGraph(AgentState)
+        graph.add_node("agent", self._agent, retry_policy=RetryPolicy(
+            initial_interval=0.5, backoff_factor=2.0, max_interval=5.0,
+            max_attempts=self.max_attempts, jitter=True, retry_on=_is_retryable_llm_error,
+        ))
+        graph.add_node("tools", self._tools)
+        graph.add_edge(START, "agent")
+        graph.add_conditional_edges(
+            "agent", lambda state: "tools" if state.get("pending_tool_calls") else END, ["tools", END]
+        )
+        graph.add_conditional_edges(
+            "tools", lambda state: "agent" if state["mode"] == "llm" else END, ["agent", END]
+        )
+        self.graph = graph.compile()
 
     def _resolve_llm(self) -> ChatLLMProtocol | None:
         if self.chat_llm is not None:
@@ -572,7 +612,7 @@ class CopilotAgent:
                 if fact:
                     citations.append(citation)
                     evidence.append(f"{data['symbol']}（{data['name']}）{fact}。")
-        elif tool_name in ("get_market_news", "search_announcements", "get_watchlist_brief"):
+        elif tool_name in ("get_market_news", "search_announcements", "get_watchlist_brief", "web_search"):
             from .evidence import public_facts
 
             for fact, refs in public_facts(tool_name, data):
@@ -584,495 +624,334 @@ class CopilotAgent:
                 names = "、".join(f"{it['symbol']}({it['name']})" for it in items[:3])
                 evidence.append(f"匹配到相关标的：{names}。")
 
-    def _build_graph(self, guardrail: ToolCallGuardrail, turn: ChatTurn, turn_usage: dict):
-        llm = self._resolve_llm()
-        tool_schemas = self.toolbox.openai_tool_schemas()
-        transient_attempts = 0
-        consecutive_bad_batches = 0
-        max_bad_batches = _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
-        budget = TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000))
-        execution_context = ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, turn.owner_id)
-        control = self.toolbox.service.runs.local[turn.turn_id]
-        calibration = turn.token_calibration
-        applied_mask_seq = 0
-        max_transient_attempts = _env_int("COPILOT_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS)
+    async def _model_events(self, rt, messages, tools):
+        llm, control = rt.llm, rt.control
+        control.check()
+        if callable(getattr(llm, "achat_stream", None)):
+            loop, task = asyncio.get_running_loop(), asyncio.current_task()
+            control.bind(lambda: loop.call_soon_threadsafe(task.cancel))
+            try:
+                async with aclosing(llm.achat_stream(messages, tools)) as stream:
+                    async for item in stream:
+                        yield item
+            except asyncio.CancelledError:
+                control.check()
+                raise
+            finally:
+                control.bind(None)
+        elif callable(getattr(llm, "chat_stream", None)):
+            stream = await rt.run_sync(llm.chat_stream, messages, tools)
+            close = getattr(stream, "close", None)
+            control.bind(close)
+            try:
+                async for item in _async_iter(stream):
+                    yield item
+            finally:
+                control.bind(None)
+                if close and not control.cancelled.is_set():
+                    await rt.run_sync(close)
+        else:
+            response = await rt.run_sync(llm.chat, messages, tools)
+            yield {**response, "type": "done", "content": (response.get("content") or "").strip()}
 
-        def record_usage(usage: dict) -> None:
-            if not turn_usage:
-                turn_usage.update(usage)
-                return
-            for field in TOKEN_USAGE_FIELDS:
-                turn_usage[field] += usage[field]
+    async def _model_response(self, rt, messages, tools):
+        writer = get_stream_writer()
+        started = time.perf_counter()
+        model = getattr(rt.llm, "model", type(rt.llm).__name__)
+        ttft_ms = partial_usage = response = None
+        deltas = []
+        try:
+            with deadline_scope(rt.expires_at - time.monotonic()):
+                async with (
+                    asyncio.timeout(remaining(float("inf"))),
+                    aclosing(self._model_events(rt, messages, tools)) as events,
+                ):
+                    async for item in events:
+                        rt.control.check()
+                        if item["type"] == "delta" and item.get("delta"):
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - started) * 1000)
+                            deltas.append(item["delta"])
+                            writer({"type": "token", "delta": item["delta"]})
+                        elif item["type"] == "partial_usage":
+                            partial_usage = item["usage"]
+                        elif item["type"] == "done":
+                            response = item
+            if response is None:
+                raise RuntimeError("Model stream ended without a final response")
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            rt.control.check()
+            if deltas or partial_usage:
+                rt.record_usage(partial_usage or _usage(
+                    {"content": "".join(deltas)}, messages, tools, model, ttft_ms
+                ))
+                # Never retry a response that has already reached the client.
+                raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
+            if _is_retryable_llm_error(exc):
+                rt.transient_attempts += 1
+                if rt.transient_attempts < self.max_attempts:
+                    raise
+            logger.warning("Model unavailable (%s), using local tools", type(exc).__name__)
+            return None
 
-        def plan_or_model(state: AgentState) -> dict[str, Any]:
-            nonlocal transient_attempts, consecutive_bad_batches, calibration, applied_mask_seq
-            step = state.get("step", 0)
-            if (
-                not step
-                and not state.get("symbol")
-                and re.fullmatch(
-                    r"(?:请|帮我|我想|能否|可以|深度|深入|做个|给我)*(?:调研|研究|分析)(?:一下|下)?(?:一只|这只|个|某只)?(?:股票|个股|公司)?[？?。！! ]*",
-                    state["message"].strip(),
-                )
-            ):
-                return {"research": {"status": "clarify"}, "pending_tool_calls": []}
-            force_wrap_up = (
-                step >= self.max_steps
-                or guardrail.loop_hard_stopped
-                or guardrail.calls_exhausted
-                or consecutive_bad_batches >= max_bad_batches
+        rt.transient_attempts = 0
+        response["content"] = response.get("content") or "".join(deltas)
+        rt.record_usage(_usage(response, messages, tools, model,
+                               ttft_ms if ttft_ms is not None else int((time.perf_counter() - started) * 1000)))
+        actual = response.get("actual_prompt_tokens", (response.get("usage") or {}).get("prompt_tokens"))
+        if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
+            rt.calibration = min(2.5, max(0.5, actual / max(1, input_tokens(messages, tools))))
+        if not response.get("tool_calls"):
+            if response.get("stream_complete") is False:
+                raise MarketError(502, "TURN_FAILED", "Model stream interrupted")
+            if not deltas and response["content"]:
+                for chunk in response.get("chunks") or [response["content"]]:
+                    writer({"type": "token", "delta": chunk})
+        return response
+
+    async def _agent(self, state: AgentState, config: RunnableConfig) -> dict:
+        rt: _TurnRuntime = config["configurable"]["runtime"]
+        rt.control.check()
+        step = state.get("step", 0)
+        guard = rt.guardrail
+        wrap = (
+            step >= self.max_steps or guard.loop_hard_stopped or guard.calls_exhausted
+            or rt.consecutive_bad_batches >= _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
+        )
+        if rt.llm is not None:
+            messages = list(state["messages"])
+            warning = guard.consume_loop_warning()
+            if wrap or warning:
+                messages.append({"role": "user", "content": WRAP_UP_PROMPT if wrap else warning})
+            tools = [] if wrap else rt.tool_schemas
+            for index, message in enumerate(messages):
+                if 0 < message.get("_mask_group_seq", 0) <= rt.applied_mask_seq:
+                    messages[index] = dict(message, content=message["_mask_content"])
+            messages, mask_seq = await rt.run_sync(
+                self.chat_store.apply_emergency_mask, rt.turn, messages, tools, rt.calibration
             )
+            rt.applied_mask_seq = max(rt.applied_mask_seq, mask_seq)
+            response = await self._model_response(rt, messages, tools)
+            if response is not None:
+                if response.get("tool_calls") and not wrap:
+                    return await self._tool_request(rt, response)
+                return {"pending_tool_calls": [], "final_reasoning": response.get("reasoning_content")}
+        if not step and not wrap:
+            return {"mode": "deterministic", "pending_tool_calls": await rt.run_sync(self._plan_deterministic, state)}
+        return {"pending_tool_calls": []}
 
-            if llm is not None:
-                # Mirror DeerFlow loop_detection_middleware wrap_model_call:
-                # inject loop warning or wrap-up prompt AFTER all ToolMessages so tool_call_id pairing stays intact.
-                call_messages = list(state.get("messages") or [])
-                if force_wrap_up:
-                    guardrail.consume_loop_warning()
-                    call_messages.append({"role": "user", "content": WRAP_UP_PROMPT})
-                    active_tools: list[dict[str, Any]] = []
-                else:
-                    loop_warning = guardrail.consume_loop_warning()
-                    if loop_warning:
-                        call_messages.append({"role": "user", "content": loop_warning})
-                    active_tools = tool_schemas
-                # A greeting is the only turn known to be tool-free before the first delta.
-                greeting = not step and not state.get("symbol") and re.fullmatch(
-                    r"(?:你好|您好|早上好|下午好|晚上好|嗨|hello|hi)[！!。？? ]*",state["message"].strip(),re.IGNORECASE
-                )
-                if greeting:
-                    active_tools=[]
-                safe_prefix=""
-                writer=get_stream_writer()
-                for index, message in enumerate(call_messages):
-                    if 0 < message.get("_mask_group_seq", 0) <= applied_mask_seq:
-                        call_messages[index] = dict(message, content=message["_mask_content"])
-                        call_messages[index].pop("_mask_group_seq")
-                        call_messages[index].pop("_mask_content")
-                call_messages, new_mask_seq = self.chat_store.apply_emergency_mask(
-                    turn, call_messages, active_tools, calibration,
-                )
-                applied_mask_seq = max(applied_mask_seq, new_mask_seq)
-                estimated = input_tokens(call_messages, active_tools)
-                started = time.perf_counter()
-                ttft_ms = None
-                streamed_live = False
-                partial_chunks: list[str] = []
-                partial_usage = None
-                try:
-                    if callable(getattr(llm, "chat_stream", None)):
-                        resp: dict[str, Any] | None = None
-                        control.check()
-                        if isinstance(llm, _DeepSeekChatClient):
-                            upstream = llm.chat_stream(call_messages, active_tools, control=control)
-                        else:
-                            upstream = llm.chat_stream(call_messages, active_tools)
-                            control.bind(getattr(upstream, "close", None))
-                        for item in upstream:
-                            control.check()
-                            kind = item.get("type")
-                            if kind == "delta":
-                                text_delta = item.get("delta") or ""
-                                if text_delta:
-                                    if ttft_ms is None:
-                                        ttft_ms = int((time.perf_counter() - started) * 1000)
-                                    streamed_live = True
-                                    partial_chunks.append(text_delta)
-                                    if greeting and not safe_prefix:
-                                        match=re.match(r"^(?:你好|您好|早上好|下午好|晚上好|嗨|Hello|Hi)[呀啊]?[。！!]", "".join(partial_chunks))
-                                        if match:
-                                            safe_prefix=match[0]
-                                            writer({"type":"checked_sentence","delta":safe_prefix})
+    async def _tool_request(self, rt, resp):
+        raw_calls = resp["tool_calls"]
+        reasoning = resp.get("reasoning_content")
+        normalized = [_normalize_tool_call(call) for call in raw_calls]
+        batch_error = _tool_batch_error(resp, normalized)
+        rt.consecutive_bad_batches = rt.consecutive_bad_batches + 1 if batch_error else 0
+        protocol_calls = []
+        assigned_ids = set()
+        for call in normalized:
+            if batch_error:
+                # Rejected batches still need unambiguous IDs in the model protocol.
+                if not _valid_tool_call_id(call["id"]) or call["id"] in assigned_ids:
+                    call["id"] = f"recovery_{uuid4().hex}"
+                call["batch_error"] = batch_error
+            assigned_ids.add(call["id"])
+            args = call["raw_arguments"]
+            safe_args = "{}"
+            if not call["parse_error"] and (not isinstance(args, str) or args.strip()):
+                safe_args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            protocol_calls.append({
+                "id": call["id"], "type": "function",
+                "function": {"name": call["name"], "arguments": safe_args},
+            })
+        content = resp.get("content") or ""
+        protocol = {"tool_calls": protocol_calls}
+        if reasoning is not None:
+            protocol["reasoning_content"] = reasoning
+        # Serialize the raw provider payload as a string so malformed JSON remains auditable.
+        payload = {
+            **protocol, "raw_tool_calls": json.dumps(raw_calls, ensure_ascii=True),
+            "finish_reason": resp.get("finish_reason"),
+        }
+        await rt.run_sync(
+            self.chat_store.append, rt.turn.conversation_id, rt.turn.turn_id, "assistant_tool_call", "",
+            payload=payload,
+        )
+        return {
+            "mode": "llm", "pending_tool_calls": normalized,
+            "messages": [{"role": "assistant", "content": content, **protocol}],
+        }
 
-                            elif kind == "partial_usage":
-                                partial_usage = item["usage"]
-                            elif kind == "done":
-                                resp = {**item, "content": item.get("content") or "".join(partial_chunks)}
-                        if resp is None:
-                            raise RuntimeError("Model stream ended without a final response")
-                    else:
-                        resp = llm.chat(call_messages, active_tools)
-                        ttft_ms = int((time.perf_counter() - started) * 1000)
-                except Exception as exc:
-                    control.check()
-                    if partial_usage is not None:
-                        record_usage(partial_usage)
-                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
-                    if streamed_live:
-                        record_usage(_usage(
-                            {"content": "".join(partial_chunks)}, call_messages, active_tools,
-                            getattr(llm, "model", type(llm).__name__), ttft_ms,
-                        ))
-                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
-                    if _is_retryable_llm_error(exc):
-                        transient_attempts += 1
-                        if transient_attempts < max_transient_attempts:
-                            raise
-                        logger.warning(
-                            "Chat LLM failed after %d retryable attempts (%s); falling back to deterministic mode",
-                            transient_attempts, type(exc).__name__,
-                        )
-                    else:
-                        logger.warning("Chat LLM failed (%s); falling back to deterministic mode", type(exc).__name__)
-
-                else:
-                    transient_attempts = 0
-                    record_usage(_usage(
-                        resp, call_messages, active_tools, getattr(llm, "model", type(llm).__name__),
-                        ttft_ms,
-                    ))
-                    actual = resp.get("actual_prompt_tokens", (resp.get("usage") or {}).get("prompt_tokens"))
-                    if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
-                        calibration = min(2.5, max(0.5, actual / max(1, estimated)))
-                    raw_calls = [] if force_wrap_up or greeting else (resp.get("tool_calls") or [])
-                    reasoning = resp.get("reasoning_content")
-                    if raw_calls and step < self.max_steps:
-                        normalized = [_normalize_tool_call(call) for call in raw_calls]
-                        batch_error = _tool_batch_error(resp, normalized)
-                        consecutive_bad_batches = consecutive_bad_batches + 1 if batch_error else 0
-                        protocol_calls = []
-                        assigned_ids = set()
-                        for call in normalized:
-                            if batch_error:
-                                # Rejected batches still need unambiguous IDs in the model protocol.
-                                if not _valid_tool_call_id(call["id"]) or call["id"] in assigned_ids:
-                                    call["id"] = f"recovery_{uuid4().hex}"
-                                call["batch_error"] = batch_error
-                            assigned_ids.add(call["id"])
-                            args = call["raw_arguments"]
-                            safe_args = "{}"
-                            if not call["parse_error"] and (not isinstance(args, str) or args.strip()):
-                                safe_args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-                            protocol_calls.append({
-                                "id": call["id"], "type": "function",
-                                "function": {"name": call["name"], "arguments": safe_args},
-                            })
-                        content = resp.get("content") or ""
-                        protocol = {"tool_calls": protocol_calls}
-                        if reasoning is not None:
-                            protocol["reasoning_content"] = reasoning
-                        # Serialize the raw provider payload as a string so malformed JSON remains auditable.
-                        payload = {
-                            **protocol, "raw_tool_calls": json.dumps(raw_calls, ensure_ascii=True),
-                            "finish_reason": resp.get("finish_reason"),
-                        }
-                        self.chat_store.append(
-                            turn.conversation_id, turn.turn_id, "assistant_tool_call", "", payload=payload,
-                        )
-                        return {
-                            "mode": "llm",
-                            "pending_tool_calls": normalized,
-                            "messages": [{"role": "assistant", "content": content, **protocol}],
-                            "streamed_live": streamed_live,
-                            "token_calibration": calibration,
-                        }
-                    if resp.get("stream_complete") is False:
-                        raise MarketError(502, "TURN_FAILED", "Model stream interrupted")
-                    chunks = resp.get("chunks")
-                    return {
-                        "mode": "llm",
-                        "pending_tool_calls": [],
-                        "draft_text": (resp.get("content") or "").strip(),
-                        "draft_chunks": chunks if isinstance(chunks, list) else None,
-                        "wrap_up_done": force_wrap_up,
-                        "streamed_live": streamed_live,
-                        "final_reasoning": reasoning,
-                        "token_calibration": calibration,
-                    }
-
-            if step == 0:
-                planned = self._plan_deterministic(state)
-                return {
-                    "mode": "deterministic",
-                    "pending_tool_calls": planned,
-                }
-            return {
-                "mode": "deterministic",
-                "pending_tool_calls": [],
-                "wrap_up_done": True,
-            }
-
-        def execute_tools(state: AgentState) -> dict[str, Any]:
-            # Capture LangGraph stream writer on this thread before spawning worker threads (ContextVar safety).
-            writer = get_stream_writer()
-            calls = list(state.get("pending_tool_calls") or [])
-            if not calls:
-                return {"pending_tool_calls": [], "step": state.get("step", 0) + 1}
-
-            # Phase 1 (serial, <0.1ms): run guardrail checks in order so counts/fingerprints remain deterministic.
-            allowed_tasks: list[tuple[int, dict[str, Any], Any]] = []
-            slot_messages: list[dict[str, Any] | None] = [None] * len(calls)
-            slot_evidence: list[list[str]] = [[] for _ in calls]
-            slot_citations: list[list[dict[str, str]]] = [[] for _ in calls]
-            emitted_events: list[dict[str, Any]] = []
-
-            for idx, call in enumerate(calls):
-                tool_call_id = call["id"]
-                tool_name = call["name"]
-                raw_args = call.get("arguments") or {}
-                label = TOOL_LABELS.get(tool_name, f"正在调用 {tool_name}...")
-                start_event = {
-                    "event": "tool_start",
-                    "data": {
-                        "tool_call_id": tool_call_id,
-                        "tool_name": tool_name,
-                        "label": label,
-                        "args": raw_args if isinstance(raw_args, dict) else {},
-                    },
-                }
-                emitted_events.append(start_event)
-                writer({"type": "tool_event", **start_event})
-
-                started = time.perf_counter()
-                batch_error = call.get("batch_error")
-                decision = None if batch_error else guardrail.check(
-                    tool_call_id, tool_name, call.get("arguments"), parse_error=call.get("parse_error"),
-                )
-                if batch_error or not decision.allowed:
-                    duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-                    end_event = {
-                        "event": "tool_end",
-                        "data": {
-                            "tool_call_id": tool_call_id,
-                            "tool_name": tool_name,
-                            "status": "blocked",
-                            "duration_ms": duration_ms,
-                            "source": None,
-                            "as_of": None,
-                        },
-                    }
-                    emitted_events.append(end_event)
-                    writer({"type": "tool_event", **end_event})
-                    if batch_error:
-                        slot_messages[idx] = {
-                            "role": "tool", "tool_call_id": tool_call_id, "name": tool_name,
-                            "content": recovery_error(*batch_error, tool_call_id),
-                        }
-                    else:
-                        slot_messages[idx] = decision.tool_message
-                else:
-                    allowed_tasks.append((idx, call, decision))
-
-            # Phase 2 (parallel): execute all approved tools concurrently; emit tool_end on this thread
-            # via as_completed() so LangGraph's runnable ContextVar is preserved while streaming live.
-            # ThreadPoolExecutor does not inherit the turn's ContextVar on Python 3.11.
-            expires_at = deadline_monotonic.get()
-
-            def _run_one(item: tuple[int, dict[str, Any], Any]) -> tuple[int, dict[str, Any], list[str], list[dict[str, str]], dict[str, Any]]:
-                idx, call, decision = item
-                tool_call_id = call["id"]
-                tool_name = call["name"]
-                started = time.perf_counter()
-                ev_list: list[str] = []
-                cit_list: list[dict[str, str]] = []
-                try:
-                    kwargs = {"context": execution_context} if tool_name in HISTORY_TOOLS else {}
-                    if tool_name in PERSONAL_TOOLS:
-                        kwargs["context"] = replace(execution_context, tool_call_id=tool_call_id)
-                    token = deadline_monotonic.set(expires_at)
-                    try:
-                        res = self.toolbox.execute(tool_name, decision.args, **kwargs)
-                    finally:
-                        deadline_monotonic.reset(token)
-                except Exception as exc:
-                    logger.debug("Provider failed",exc_info=True)
-                    duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-                    end_event = {
-                        "event": "tool_end",
-                        "data": {
-                            "tool_call_id": tool_call_id,
-                            "tool_name": tool_name,
-                            "status": "error",
-                            "duration_ms": duration_ms,
-                            "source": None,
-                            "as_of": None,
-                        },
-                    }
-                    msg = {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "name": tool_name,
-                        "content": recovery_error(exc.code if isinstance(exc, MarketError) else "TOOL_EXECUTION_FAILED", str(exc), tool_call_id),
-                    }
-                    return idx, msg, ev_list, cit_list, end_event
-
-                duration_ms = max(1, int((time.perf_counter() - started) * 1000))
-                end_event = {
-                    "event": "tool_end",
-                    "data": {
-                        "tool_call_id": tool_call_id,
-                        "tool_name": tool_name,
-                        "status": "ok",
-                        "duration_ms": duration_ms,
-                        "source": res.source,
-                        "as_of": res.as_of,
-                    },
-                }
-                msg = {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": tool_name,
-                    "content": getattr(res, "raw_text", None) or res.text,
-                }
-                requested=_extract_symbol_from_text(state["message"]) or state.get("symbol")
-                if not requested or res.data.get("symbol",requested)==requested:
-                    self._collect_evidence(tool_name, res.data, ev_list, cit_list)
-                    for cit in cit_list:
-                        cit.setdefault("_supports", tuple(ev_list))
-                return idx, msg, ev_list, cit_list, end_event
-
-            def emit(result):
-                idx, msg, ev_list, cit_list, end_event = result
-                writer({"type": "tool_event", **end_event})
-                slot_messages[idx] = msg
-                slot_evidence[idx] = ev_list
-                slot_citations[idx] = cit_list
-                emitted_events.append(end_event)
-
-            if len(allowed_tasks) <= 1 or any(call["name"] in WRITE_TOOLS for call in calls):
-                for item in allowed_tasks:
-                    emit(_run_one(item))
+    async def _tools(self, state: AgentState, config: RunnableConfig) -> dict:
+        rt: _TurnRuntime = config["configurable"]["runtime"]
+        writer = get_stream_writer()
+        calls = state["pending_tool_calls"]
+        slots = [None] * len(calls)
+        approved = []
+        requested = _extract_symbol_from_text(state["message"]) or state.get("symbol")
+        for index, call in enumerate(calls):
+            rt.control.check()
+            name, call_id = call["name"], call["id"]
+            args = call.get("arguments")
+            writer({"type": "tool_event", "event": "tool_start", "data": {
+                "tool_call_id": call_id, "tool_name": name, "args": args if isinstance(args, dict) else {},
+                "label": TOOL_LABELS.get(name, f"正在调用 {name}..."),
+            }})
+            error = call.get("batch_error")
+            if error:
+                message = {"role": "tool", "tool_call_id": call_id, "name": name,
+                           "content": recovery_error(*error, call_id)}
             else:
-                with ThreadPoolExecutor(max_workers=min(4, len(allowed_tasks))) as pool:
-                    futures = [pool.submit(_run_one, item) for item in allowed_tasks]
-                    for future in as_completed(futures):
-                        emit(future.result())
-
-            # Phase 3 (ordered): reassemble tool messages & evidence in exact original tool_call_id order.
-            outcomes = {event["data"]["tool_call_id"]: event["data"]
-                        for event in emitted_events if event["event"] == "tool_end"}
-            entries = []
-            new_messages = []
-            for msg, evidence in zip(slot_messages, slot_evidence, strict=True):
-                if msg is None:
+                decision = rt.guardrail.check(call_id, name, args, parse_error=call.get("parse_error"))
+                if decision.allowed:
+                    approved.append((index, decision.args))
                     continue
-                outcome = outcomes[msg["tool_call_id"]]
-                payload = {key: outcome[key] for key in ("tool_call_id", "tool_name", "status", "source", "as_of")}
-                payload["evidence"] = evidence
-                payload["model_call"] = state.get("mode") == "llm"
-                entry_id = self.chat_store.allocate_entry_id()
-                stored = msg["content"]
-                projection = stored
-                max_bytes = _env_int("COPILOT_TOOL_OUTPUT_MAX_BYTES", self.toolbox.max_output_bytes)
-                if len(stored.encode("utf-8")) > max_bytes:
-                    if msg["name"] in HISTORY_TOOLS:
-                        # Retrieval results already have stable source cursors and must not recursively externalize.
-                        stored = truncate_middle_utf8(stored, max_bytes) if msg["name"] != "read_cached_output" else stored
-                    else:
-                        try:
-                            artifact_id = self.toolbox.service.artifact_store.put(stored)
-                        except OSError:
-                            logger.warning("Artifact write failed for %s", msg["name"], exc_info=True)
-                            stored = truncate_middle_utf8(stored, max_bytes)
-                        else:
-                            stored, metadata = preview_output(stored, msg["name"], artifact_id)
-                            payload.update(metadata, artifact_id=artifact_id)
-                    projection = stored
-                if outcome["status"] == "ok":
-                    pointer = {"artifact_id": payload["artifact_id"]} if "artifact_id" in payload else {"entry_id": str(entry_id)}
-                    projection = budget.settle(projection, pointer=pointer)
-                if projection != stored:
-                    payload["model_content"] = projection
-                entries.append(ChatEntry("tool_result", stored, payload, entry_id=entry_id))
-                new_messages.append(dict(msg, content=projection))
-            first_seq = self.chat_store.append_batch(turn.conversation_id, turn.turn_id, entries)
-            group_seq = first_seq + len(entries) - 1
-            for msg, entry in zip(new_messages, entries, strict=True):
-                mask = self.chat_store.masked_content(msg["content"], entry.entry_id, entry.payload)
-                if mask:
-                    msg.update(_mask_content=mask, _mask_group_seq=group_seq)
-            receipt = research_tools.batch_receipt(slot_messages, state["message"])
-            new_evidence = [ev for group in slot_evidence for ev in group]
-            new_citations = [cit for group in slot_citations for cit in group]
-            return {
-                "pending_tool_calls": [],
-                "research":receipt,
-                "tool_events": emitted_events,
-                "messages": new_messages,
-                "evidence": new_evidence,
-                "citations": new_citations,
-                "step": state.get("step", 0) + 1,
-            }
+                message = decision.tool_message
+            outcome = {"tool_call_id": call_id, "tool_name": name, "status": "blocked",
+                       "source": None, "as_of": None, "duration_ms": 1}
+            slots[index] = (message, outcome, [], [], None)
+            writer({"type": "tool_event", "event": "tool_end", "data": outcome})
 
-        def synthesize(state: AgentState) -> dict[str, Any]:
-            evidence = state.get("evidence") or []
-            citations: list[dict[str, str]] = []
-            for cit in state.get("citations") or []:
-                if cit not in citations:
-                    citations.append(cit)
-            draft_text = (state.get("draft_text") or "").strip()
+        workers = asyncio.Semaphore(4)
 
-            if not draft_text:
-                if evidence:
-                    draft_text = "根据已获取的公开数据与缓存事实：\n" + "\n".join(f"- {fact}" for fact in evidence)
+        async def execute(index, args):
+            async with workers:
+                rt.control.check()
+                result = await rt.run_sync(self._execute_one, rt, calls[index], args, requested)
+            rt.control.check()
+            slots[index] = result
+            writer({"type": "tool_event", "event": "tool_end", "data": result[1]})
+
+        if any(call["name"] in WRITE_TOOLS for call in calls):
+            for item in approved:
+                await execute(*item)
+        else:
+            tasks = [asyncio.create_task(execute(*item)) for item in approved]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Completion order is visible on SSE, protocol and persistence stay in request order.
+        rt.control.check()
+        return await rt.run_sync(self._store_results, rt, state, slots)
+
+    def _execute_one(self, rt, call, args, requested):
+        name, call_id = call["name"], call["id"]
+        started = time.perf_counter()
+        evidence, citations = [], []
+        research = None
+        kwargs = {}
+        if name in HISTORY_TOOLS:
+            kwargs["context"] = rt.execution_context
+        elif name in PERSONAL_TOOLS:
+            kwargs["context"] = replace(rt.execution_context, tool_call_id=call_id)
+        message = {"role": "tool", "tool_call_id": call_id, "name": name}
+        outcome = {"tool_call_id": call_id, "tool_name": name, "source": None, "as_of": None}
+        rt.control.check()
+        try:
+            result = self.toolbox.execute(name, args, **kwargs)
+        except Exception as exc:
+            logger.debug("Tool failed", exc_info=True)
+            outcome["status"] = "error"
+            code = exc.code if isinstance(exc, MarketError) else "TOOL_EXECUTION_FAILED"
+            message["content"] = recovery_error(code, str(exc), call_id)
+        else:
+            outcome.update(status="ok", source=result.source, as_of=result.as_of)
+            message["content"] = getattr(result, "raw_text", None) or result.text
+            if not requested or result.data.get("symbol", requested) == requested:
+                self._collect_evidence(name, result.data, evidence, citations)
+            if TOOL_REGISTRY[name].group == "research":
+                research = result.data
+        outcome["duration_ms"] = max(1, int((time.perf_counter() - started) * 1000))
+        return message, outcome, evidence, citations, research
+
+    def _store_results(self, rt, state, slots):
+        turn, budget = rt.turn, rt.budget
+        entries, new_messages = [], []
+        facts, citations = [], []
+        research = state.get("research")
+        for msg, outcome, evidence, refs, data in slots:
+            facts.extend(evidence)
+            citations.extend(refs)
+            if data:
+                research = data
+            payload = {key: outcome[key] for key in ("tool_call_id", "tool_name", "status", "source", "as_of")}
+            payload["evidence"] = evidence
+            payload["model_call"] = state.get("mode") == "llm"
+            entry_id = self.chat_store.allocate_entry_id()
+            stored = msg["content"]
+            projection = stored
+            max_bytes = _env_int("COPILOT_TOOL_OUTPUT_MAX_BYTES", self.toolbox.max_output_bytes)
+            if len(stored.encode("utf-8")) > max_bytes:
+                if msg["name"] in HISTORY_TOOLS:
+                    # Retrieval results already have stable source cursors and must not recursively externalize.
+                    stored = truncate_middle_utf8(stored, max_bytes) if msg["name"] != "read_cached_output" else stored
                 else:
-                    draft_text = "暂未查到相关标的的公开行情、财报或公告数据证据，无法给出进一步分析。"
+                    try:
+                        artifact_id = self.toolbox.service.artifact_store.put(stored)
+                    except OSError:
+                        logger.warning("Artifact write failed for %s", msg["name"], exc_info=True)
+                        stored = truncate_middle_utf8(stored, max_bytes)
+                    else:
+                        stored, metadata = preview_output(stored, msg["name"], artifact_id)
+                        payload.update(metadata, artifact_id=artifact_id)
+                projection = stored
+            if outcome["status"] == "ok":
+                pointer = {"artifact_id": payload["artifact_id"]} if "artifact_id" in payload else {"entry_id": str(entry_id)}
+                projection = budget.settle(projection, pointer=pointer)
+            if projection != stored:
+                payload["model_content"] = projection
+            entries.append(ChatEntry("tool_result", stored, payload, entry_id=entry_id))
+            new_messages.append(dict(msg, content=projection))
+        first_seq = self.chat_store.append_batch(turn.conversation_id, turn.turn_id, entries)
+        group_seq = first_seq + len(entries) - 1
+        for msg, entry in zip(new_messages, entries, strict=True):
+            mask = self.chat_store.masked_content(msg["content"], entry.entry_id, entry.payload)
+            if mask:
+                msg.update(_mask_content=mask, _mask_group_seq=group_seq)
+        return {
+            "messages": new_messages, "pending_tool_calls": [], "step": state.get("step", 0) + 1,
+            "research": research, "evidence": facts, "citations": citations,
+        }
 
-            headline = evidence[0] if evidence else "暂未查到足够公开证据"
-            follow_ups = [
-                "查看该标的近 30 日行情与放量情况",
-                "查看最新财报核心指标与现金流表现",
-            ]
-            if not evidence:
-                follow_ups = [
-                    "尝试输入 6 位 A 股/ETF 代码或先将其加入自选池",
-                    "查询当前自选池盘后异动简报",
-                ]
+    def stream_chat(self, message: str, symbol=None, session_id=None, **kwargs) -> _ChatStream:
+        return _ChatStream(self.astream_chat(message, symbol, session_id, **kwargs))
 
-            card = {
-                "headline": headline,
-                "facts": list(evidence),
-                "citations": citations,
-                "follow_ups": follow_ups,
-                "disclaimer": DISCLAIMER,
+    def _begin_turn(self, owner_id, conversation_id, message, symbol, request_id):
+        self.toolbox.service.ready()
+        return self.toolbox.service.runs.begin_turn_with_lease(
+            owner_id, conversation_for(owner_id, conversation_id), message, symbol, request_id
+        )
+
+    @staticmethod
+    def _card(state):
+        facts = list(dict.fromkeys(state.get("evidence", [])))
+        citations = []
+        for ref in state.get("citations", []):
+            public = {k: v for k, v in ref.items() if not k.startswith("_")}
+            if public not in citations:
+                citations.append(public)
+        card = {
+            "headline": facts[0] if facts else "暂未查到足够公开证据",
+            "facts": facts,
+            "citations": citations,
+            "follow_ups": ["查看该标的近 30 日行情与放量情况", "查看最新财报核心指标与现金流表现"]
+            if facts else [],
+            "disclaimer": DISCLAIMER,
+        }
+        if research := state.get("research"):
+            card["research"] = {
+                k: v for k, v in research.items()
+                if k not in ("verified_findings", "evidence_refs", "sections")
+                and not (k == "items" and research.get("section"))
             }
-            return {
-                "draft_text": draft_text,
-                "card": card,
-            }
+        return card
 
-        def route_after_plan(state: AgentState) -> str:
-            if state.get("pending_tool_calls") and state.get("step", 0) < self.max_steps:
-                return "execute_tools"
-            return "synthesize"
-
-        def route_after_tools(state: AgentState) -> str:
-            if state.get("research"):
-                return "synthesize"
-            if state.get("mode") == "llm" and not state.get("wrap_up_done"):
-                # Always return to plan_or_model: if ceilings/loop hard-stop were reached,
-                # plan_or_model runs a tool-free graceful wrap-up pass instead of cutting off abruptly.
-                return "plan_or_model"
-            return "synthesize"
-
-        llm_retry = RetryPolicy(
-            initial_interval=0.5,
-            backoff_factor=2.0,
-            max_interval=5.0,
-            max_attempts=max_transient_attempts,
-            jitter=True,
-            retry_on=_is_retryable_llm_error,
-        )
-        builder = StateGraph(AgentState)
-        builder.add_node("plan_or_model", plan_or_model, retry_policy=llm_retry)
-        builder.add_node("execute_tools", execute_tools)
-        builder.add_node("synthesize", synthesize)
-
-        builder.add_edge(START, "plan_or_model")
-        builder.add_conditional_edges(
-            "plan_or_model",
-            route_after_plan,
-            {"execute_tools": "execute_tools", "synthesize": "synthesize"},
-        )
-        builder.add_conditional_edges(
-            "execute_tools",
-            route_after_tools,
-            {"plan_or_model": "plan_or_model", "synthesize": "synthesize"},
-        )
-        builder.add_edge("synthesize", END)
-        return builder.compile()
-
-    def stream_chat(
+    async def astream_chat(
         self,
         message: str,
         symbol: str | None = None,
@@ -1081,225 +960,93 @@ class CopilotAgent:
         conversation_id: str | None = None,
         request_id: str | None = None,
         owner_id: str = "default",
-    ) -> _ChatStream:
+    ) -> AsyncIterator[str]:
         started = time.perf_counter()
-        active_conversation = conversation_id or session_id or "main"
-        active_session = session_id or active_conversation
-        canon_symbol = canonical_symbol(symbol) if symbol else None
-        self.toolbox.service.ready()
-        turn = self.toolbox.service.runs.begin_turn_with_lease(
-            owner_id, conversation_for(owner_id, active_conversation), message, canon_symbol, request_id)
-        return _ChatStream(
-            self._stream_turn(message, canon_symbol, active_session, turn, started),
-            lambda: self._record_closed_stream(turn, {}),
-        )
-
-    def _record_closed_stream(self, turn: ChatTurn, usage: dict) -> None:
-        self.toolbox.service.runs.finalize_chat_run(
-            turn, ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage))
-
-    def _stream_turn(self, message, symbol, session_id, turn: ChatTurn, started) -> Generator[str, None, None]:
-        usage: dict[str, Any] = {}
+        expires_at = min(deadline_monotonic.get(), time.monotonic() + timeout_for("turn"))
+        conversation = conversation_id or session_id or "main"
+        symbol = canonical_symbol(symbol) if symbol else None
+        runs = self.toolbox.service.runs
+        usage = {}
         finished = False
+        with anyio.CancelScope(shield=True), deadline_scope(expires_at - time.monotonic()):
+            turn = await asyncio.to_thread(self._begin_turn, owner_id, conversation, message, symbol, request_id)
         try:
-            control = self.toolbox.service.runs.local.get(turn.turn_id)
+            control = runs.local.get(turn.turn_id)
             if control is None:
                 raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
-            with closing(self._turn_events(message, symbol, session_id, turn, started, usage)) as events:
-                for event, data in events:
-                    if event in ("token","card") and control.done.is_set():
-                        finished=True
-                    if not finished:
-                        control.check()
-                    if event == "token":
+            yield _sse_frame("agent_start", {
+                "run_id": turn.turn_id, "session_id": session_id or conversation, "conversation_id": conversation,
+                "turn_id": turn.turn_id, "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
+            })
+            rt = _TurnRuntime(
+                turn=turn, control=control, turn_usage=usage,
+                guardrail=ToolCallGuardrail(max_calls_per_turn=self.max_calls_per_turn, fail_closed=True,
+                                            policy_hook=self.tool_policy_hook),
+                llm=self._resolve_llm(), tool_schemas=self.toolbox.openai_tool_schemas(),
+                execution_context=ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, owner_id),
+                budget=TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000)),
+                calibration=turn.token_calibration, expires_at=min(expires_at, control.deadline),
+            )
+            state = AgentState(message=message, symbol=symbol, messages=turn.messages)
+            events = self.graph.astream(
+                state, stream_mode=["values", "custom"],
+                config={"configurable": {"runtime": rt}, "recursion_limit": max(25, self.max_steps * 2 + 6)},
+            )
+            first_visible_ms = None
+            async with aclosing(events):
+                async for kind, data in events:
+                    control.check()
+                    if kind == "values":
+                        state = data
+                    elif data["type"] == "token":
+                        if first_visible_ms is None:
+                            first_visible_ms = int((time.perf_counter() - started) * 1000)
                         control.fragments.append(data["delta"])
-                    if event == "card":
-                        finished = True  # The final entry was committed before yielding the card.
-                        if turn.owner_id == "default":
-                            self.toolbox.service.schedule_dreaming(turn.conversation_id)
-                    yield _sse_frame(event, data)
-        except GeneratorExit:
+                        yield _sse_frame("token", {"delta": data["delta"]})
+                    elif data["type"] == "tool_event":
+                        yield _sse_frame(data["event"], data["data"])
+
+            control.check()
+            card = self._card(state)
+            usage["visible_ttft_ms"] = (
+                first_visible_ms if first_visible_ms is not None else int((time.perf_counter() - started) * 1000)
+            )
+            if not control.fragments:
+                text = ("根据已获取的公开数据：\n" + "\n".join(f"- {fact}" for fact in card["facts"])
+                        if card["facts"] else "暂未查到相关标的的公开行情、财报或公告数据证据，无法给出进一步分析。")
+                control.fragments.append(text)
+                yield _sse_frame("token", {"delta": text})
+            if "prompt_tokens" not in usage:
+                usage.update({key: 0 for key in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
+            payload = {
+                "card": card, "symbol": symbol or _extract_symbol_from_text(message), "headline": card["headline"],
+                "token_calibration": rt.calibration,
+            }
+            if state.get("final_reasoning") is not None:
+                payload["reasoning_content"] = state["final_reasoning"]
+            control.check()
+            final = ChatEntry("assistant_final", "".join(control.fragments), payload, usage)
+            finished = await rt.run_sync(runs.finalize_chat_run, turn, final)
             if not finished:
-                self._record_closed_stream(turn, usage)
-            raise
+                raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
+            if owner_id == "default":
+                await rt.run_sync(self.toolbox.service.schedule_dreaming, turn.conversation_id)
+            yield _sse_frame("card", card)
+            yield _sse_frame("done", {
+                "run_id": turn.turn_id, "evidence_count": len(card["facts"]), "compliance_triggered": False,
+                "duration_ms": max(1, int((time.perf_counter() - started) * 1000)), "usage": usage,
+            })
         except Exception as exc:
             code = exc.code if isinstance(exc, MarketError) else "TURN_FAILED"
             if code != "RUN_CANCELLED":
                 logger.exception("Copilot turn failed (%s)", turn.turn_id)
             if not finished:
-                self.toolbox.service.runs.finalize_chat_run(
-                    turn, ChatEntry("turn_failed", payload={"error": code, "reason": type(exc).__name__}, usage=usage))
+                failure = ChatEntry("turn_failed", payload={"error": code, "reason": type(exc).__name__}, usage=usage)
+                await asyncio.to_thread(runs.finalize_chat_run, turn, failure)
+                finished = True
             yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
-
-    @turn_deadline
-    def _turn_events(self, message, symbol, session_id, turn: ChatTurn, started, usage):
-        run_id = turn.turn_id
-        yield "agent_start", {
-            "run_id": run_id, "session_id": session_id,
-            "conversation_id": (turn.conversation_id if turn.owner_id == "default" else turn.conversation_id.split(":", 1)[1]),
-            "turn_id": turn.turn_id,
-            "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
-        }
-
-        guardrail = ToolCallGuardrail(
-            max_calls_per_turn=self.max_calls_per_turn,
-            fail_closed=True,
-            policy_hook=self.tool_policy_hook,
-        )
-        graph = self._build_graph(guardrail, turn, usage)
-        initial_state: AgentState = {
-            "message": message,
-            "symbol": symbol,
-            "session_id": session_id,
-            "messages": turn.messages,
-            "pending_tool_calls": [],
-            "tool_events": [],
-            "evidence": [],
-            "citations": [],
-            "draft_text": "",
-            "draft_chunks": None,
-            "step": 0,
-            "mode": "deterministic",
-            "wrap_up_done": False,
-            "streamed_live": False,
-        }
-        final_state: dict[str, Any] = dict(initial_state)
-        reducer_keys = ("messages", "tool_events", "evidence", "citations")
-        emitted_tool_events_live = False
-        sent=""
-        first_visible_ms = None
-
-        # LangGraph physical recursion ceiling acts as the outermost safety fuse.
-        recursion_limit = max(25, self.max_steps * 2 + 6)
-        for stream_kind, payload in graph.stream(
-            initial_state,
-            stream_mode=["updates", "custom"],
-            config={"recursion_limit": recursion_limit},
-        ):
-            if stream_kind == "custom":
-                if not isinstance(payload, dict):
-                    continue
-                kind = payload.get("type")
-                if kind=="checked_sentence":
-                    if first_visible_ms is None:
-                        first_visible_ms = int((time.perf_counter()-started)*1000)
-                    sent+=payload["delta"]
-                    yield "token",{"delta":payload["delta"]}
-                if kind == "tool_event":
-                    emitted_tool_events_live = True
-                    yield payload["event"], payload["data"]
-                continue
-
-            if not isinstance(payload, dict):
-                continue
-            for node_delta in payload.values():
-                if not isinstance(node_delta, dict):
-                    continue
-                for key, value in node_delta.items():
-                    if key in reducer_keys and isinstance(value, list):
-                        final_state[key] = [*final_state.get(key, []), *value]
-                    else:
-                        final_state[key] = value
-                if not emitted_tool_events_live:
-                    for item in node_delta.get("tool_events") or []:
-                        yield item["event"], item["data"]
-
-        evidence = final_state.get("evidence") or []
-        from .evidence import publish_text
-
-        requested = _extract_symbol_from_text(message) or symbol
-        if not requested:
-            requested = next(
-                (
-                    f.split("（")[0]
-                    for f in evidence
-                    if "（" in f and f.split("（")[1].split("）")[0] in message and re.match(r"^\d{6}\.", f)
-                ),
-                None,
-            )
-        refs = final_state["card"]["citations"]
-        listing = None
-        if requested and any(c.get("_tool") == "get_market_news" and not c.get("_symbol") for c in refs):
-            listing = self.toolbox.service.catalog.get(requested)
-        text, checked = publish_text(
-            message,
-            final_state["draft_text"],
-            evidence,
-            requested,
-            refs,
-            listing.name if listing else None,
-        )
-        if research := final_state.get("research"):
-            receipt = research_tools.receipt(research, message)
-            text = receipt + (
-                "\n" + text
-                if evidence or research.get("section") == "key_findings"
-                else ""
-            )
-            final_state["card"].update(headline=receipt, follow_ups=[])
-        if sent and not text.startswith(sent):
-            text = sent + text
-        final_state["draft_text"] = text
-        if checked is not None:
-            evidence = checked
-            final_state["card"].update(
-                facts=checked,
-                headline=checked[0] if checked else text,
-                citations=[
-                    c for c in final_state["card"]["citations"] if set(c.get("_supports", ())) & set(checked)
-                ],
-            )
-        usage["visible_ttft_ms"] = (
-            first_visible_ms if first_visible_ms is not None else int((time.perf_counter() - started) * 1000)
-        )
-
-        card = dict(final_state.get("card") or {})
-        headline = str(card.get("headline") or "")
-        sanitized_facts: list[Any] = []
-        seen_facts: set[str] = set()
-        for fact in card.get("facts") or []:
-            fact_key = str(fact)
-            if fact_key not in seen_facts:
-                seen_facts.add(fact_key)
-                sanitized_facts.append(fact)
-
-        sanitized_card = {
-            "headline": headline or "暂未查到足够公开证据",
-            "facts": sanitized_facts,
-            "citations": [{k:v for k,v in c.items() if not k.startswith("_")} for c in card.get("citations") or []],
-            "follow_ups": card.get("follow_ups") or [],
-            "disclaimer": DISCLAIMER,
-        }
-        if research:
-            sanitized_card["research"] = {
-                k: v
-                for k, v in research.items()
-                if k not in ("items", "verified_findings", "evidence_refs", "sections")
-            }
-            if "items" in research and not research.get("section"):
-                sanitized_card["research"]["items"] = research["items"]
-        if "prompt_tokens" not in usage:
-            usage.update({field: 0 for field in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
-        payload = {
-            "card": sanitized_card, "symbol": symbol or _extract_symbol_from_text(message),
-            "headline": sanitized_card["headline"],
-        }
-        if "token_calibration" in final_state:
-            payload["token_calibration"] = final_state["token_calibration"]
-        if final_state.get("final_reasoning") is not None:
-            payload["reasoning_content"] = final_state["final_reasoning"]
-        if not self.toolbox.service.runs.finalize_chat_run(
-            turn, ChatEntry("assistant_final", final_state["draft_text"], payload, usage),
-        ):
-            raise MarketError(409, "RUN_CANCELLED", "Execution no longer active")
-        for sentence in re.split(r"(?<=[。！？\n])",text[len(sent):]):
-            if sentence:
-                yield "token", {"delta": sentence}
-        yield "card", sanitized_card
-        yield "done", {
-            "run_id": run_id,
-            "evidence_count": len(evidence),
-            "compliance_triggered": False,
-            "duration_ms": max(1, int((time.perf_counter() - started) * 1000)),
-            "usage": usage,
-        }
+        finally:
+            if not finished:
+                with anyio.CancelScope(shield=True):
+                    failure = ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage)
+                    await asyncio.to_thread(runs.finalize_chat_run, turn, failure)

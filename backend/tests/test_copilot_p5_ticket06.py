@@ -87,13 +87,14 @@ def test_delivery(stack, monkeypatch):
     from datetime import datetime, timedelta
 
     from backend.copilot import notifications as n
+    from backend.copilot.market import SHANGHAI
 
     c, s, *_ = stack
     g = watch(stack)
     disclose(s)
     s.proactive.scan()
     t = s.tasks.claim()
-    night = datetime.fromisoformat("2027-01-01T23:10:00+08:00")
+    night = (datetime.now(SHANGHAI) + timedelta(days=1)).replace(hour=23, minute=10, second=0, microsecond=0)
     monkeypatch.setattr(n, "now", lambda c: night)
     s.research.execute(t)
     with s.database.connect() as db:

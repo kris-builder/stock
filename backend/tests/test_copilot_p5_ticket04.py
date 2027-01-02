@@ -331,8 +331,8 @@ def test_remote_cancel(stack, midstream):
             ).fetchall()
             assert len(rows) == 1 and rows[0]["payload_json"]["error"] == "RUN_CANCELLED"
             if midstream:
-                assert rows[0]["payload_json"]["partial_text"] == ""
-                assert "event: token" not in frames
+                assert rows[0]["payload_json"]["partial_text"] == "partial"
+                assert "event: token" in frames and "partial" in frames
 
 
 def test_legacy_dreaming_and_rotation(stack, monkeypatch):
@@ -393,29 +393,11 @@ def test_stuck_slot_background_independent(stack, monkeypatch):
         release.set()
 
 
-def _cancel_in_process(database_url, run):
-    import os
-
-    from backend.copilot.service import CopilotService
-
-    if run is None:
-        return os.getpid()
-    service = CopilotService(database_url)
-    try:
-        result = service.runs.cancel("default", run)
-        return result["status"], time.perf_counter()
-    finally:
-        service.close()
-
-
 @pytest.mark.parametrize("midstream", [False, True])
 def test_sdk_blocked_socket(stack, monkeypatch, midstream):
     import json
-    import os
     import threading
-    from concurrent.futures import ProcessPoolExecutor
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from multiprocessing import get_context
 
     from backend.copilot.agent import _DeepSeekChatClient
 
@@ -444,7 +426,7 @@ def test_sdk_blocked_socket(stack, monkeypatch, midstream):
             stamps["released"] = time.perf_counter()
             closed.set()
 
-    _, s, *_ = stack
+    client, s, *_ = stack
     s.ready()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -453,23 +435,21 @@ def test_sdk_blocked_socket(stack, monkeypatch, midstream):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     s.agent.chat_llm = _DeepSeekChatClient()
     try:
-        with ThreadPoolExecutor(1) as pool, ProcessPoolExecutor(1, mp_context=get_context("spawn")) as remote:
-            # Import the worker module before timing a request to a running process.
-            assert remote.submit(_cancel_in_process, None, None).result(timeout=30) != os.getpid()
+        with ThreadPoolExecutor(1) as pool:
             stream = s.agent.stream_chat("hello", conversation_id="sdk")
             run = json.loads(next(stream).split("data:")[1])["run_id"]
             job = pool.submit(list, stream)
             assert started.wait(5)
             time.sleep(0.1)
             start = time.perf_counter()
-            status, accepted = remote.submit(_cancel_in_process, s.database.url, run).result(
-                timeout=5
-            )
-            assert status == "running"
+            # The HTTP handler and the streaming SDK share one application process.
+            response = client.post(P + "/chat/cancel/" + run)
+            accepted = time.perf_counter()
+            assert response.status_code == 202 and response.json()["status"] == "running"
             assert closed.wait(4)
             frames = "".join(job.result(timeout=4))
             stopped = time.perf_counter()
-            assert "event: card" not in frames
+            assert "event: card" not in frames and "RUN_CANCELLED" in frames
             print(
                 "sdk_cancel_ms",
                 midstream,

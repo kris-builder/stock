@@ -9,12 +9,11 @@ import test_copilot_p4_wave1 as wave
 
 from backend.copilot.api import get_owner_id
 from backend.copilot.market_intel import AnnouncementSyncItem
-from backend.copilot.research_budget import Exhausted, Lost
+from backend.copilot.research_budget import Lost
 from backend.copilot.research_graph import publish
 from backend.copilot.research_sources import (
     ANN,
     FINANCE,
-    FOLLOW,
     MARKET,
     NEWS,
     SH,
@@ -144,46 +143,21 @@ def test_migrations(stack, base):
         assert len(rows) == 9 and all("copilot_uuidv7" in r["column_default"] for r in rows)
 
 
-def test_budget_race_and_retry(stack):
+def test_legacy_budget_and_retry(stack):
     c, s, *_ = stack
     path = P + "/tasks/" + start(c, plan(c, budget={"max_model_calls": 1, "max_cost_usd": 0.1}))
     t = s.tasks.claim()
-
-    def reserve(_):
-        try:
-            return s.research.reserve(t, model_calls=1, cost_usd=Decimal(".1"))
-        except Exhausted:
-            return None
-
-    with ThreadPoolExecutor(2) as pool:
-        ids = list(filter(None, pool.map(reserve, range(2))))
-    assert len(ids) == 1
+    assert c.get(path).json()["effective_budget"] == {"max_steps": 3, "max_duration_seconds": 180}
     s.tasks.advance(t, error="invalid_plan", retryable=False)
-    assert not s.research.settle(ids[0], "settled")
     h = {"Idempotency-Key": "again"}
     new = c.post(path + "/retry", headers=h).json()
     assert new == c.post(path + "/retry", headers=h).json()
     assert c.get(path).json()["status"] == "failed"
     t = s.tasks.claim()
     assert str(t["id"]) == new["task_id"]
-    with pytest.raises(Exhausted):
-        s.research.reserve(t, model_calls=1)
+    s.research.execute(t)
     with s.database.connect() as db:
-        assert (
-            db.execute("select status from research_budget_ledger where scope_type='task'").fetchone()[
-                "status"
-            ]
-            == "unknown_held"
-        )
-        assert (
-            db.execute("select count(*) as n from research_budget_ledger where scope_type='plan'").fetchone()[
-                "n"
-            ]
-            == 1
-        )
-    rid = s.research.reserve(t, steps=1)
-    assert s.research.settle(rid, "settled") == 1
-    assert s.research.settle(rid, "released") == 0
+        assert not db.execute("select 1 from research_budget_ledger").fetchone()
 
 
 def test_timeout_and_meter(stack, monkeypatch):
@@ -205,12 +179,7 @@ def test_timeout_and_meter(stack, monkeypatch):
         m.embed(["海外"])
     m.rerank("海外", ["产能"], 1)
     with s.database.connect() as db:
-        assert (
-            db.execute("select cost_usd from research_budget_ledger where status='unknown_held'").fetchone()[
-                "cost_usd"
-            ]
-            > 0
-        )
+        assert not db.execute("select 1 from research_budget_ledger").fetchone()
         db.execute(
             "update background_task set lease_expires_at=now()-interval '1 minute',started_at=now()-interval '301 seconds'"
         )
@@ -219,9 +188,9 @@ def test_timeout_and_meter(stack, monkeypatch):
         db.execute("update background_task set next_retry_at=null")
     fresh = s.tasks.claim()
     assert fresh["execution_deadline_at"] == t["execution_deadline_at"]
-    assert c.get(path).json()["used"]["model_calls"] == 2
-    with pytest.raises(Lost):
-        s.research.reserve(t, steps=1)
+    assert c.get(path).json()["used"] == {"steps": 0}
+    with pytest.raises(Lost), s.database.connect() as db:
+        s.research.lock_run(db, t)
     assert not s.tasks.advance_with_publish(t, lambda *_: 1 / 0)
     assert c.post(path + "/cancel").status_code == 200
     assert not s.tasks.advance_with_publish(fresh, lambda *_: 1 / 0)
@@ -307,7 +276,7 @@ def test_quality(stack, questions, scope, stop):
     if stop == "zero_evidence":
         assert not task["report_id"] and task["status"] == "failed"
     elif stop == "conflicted":
-        assert len({x["step_key"] for x in task["steps"]}) == 2
+        assert [x["phase"] for x in task["steps"]] == ["gather"]
         assert "未来" not in c.get(P + "/reports/" + task["report_id"]).text
 
 
@@ -384,8 +353,10 @@ def test_derived(stack, monkeypatch):
     path = P + "/tasks/" + start(c, plan(c, questions=["财务"], scope=[FINANCE, ANN]))
     s.research.execute(s.tasks.claim())
     task = c.get(path).json()
-    assert [x["phase"] for x in task["steps"] if x["question"] == FOLLOW] == ["gather", "counter_evidence"]
-    assert FOLLOW in c.get(P + "/reports/" + task["report_id"]).json()["open_questions"]
+    assert [x["question"] for x in task["steps"]] == ["财务"]
+    report = c.get(P + "/reports/" + task["report_id"]).json()
+    assert "经营现金流减少" in report["summary"]
+    assert report["reflection_notes"] == []
 
 
 def test_receipts_and_limits(stack, monkeypatch):
@@ -408,10 +379,9 @@ def test_receipts_and_limits(stack, monkeypatch):
     assert 199 < (token["execution_deadline_at"] - token["started_at"]).total_seconds() <= 200
     assert c.post(path + "/supplements", json={"question": "海外", "budget": {}}).status_code == 400
     assert c.post(path + "/supplements", json={"question": "海外", "symbol": "600519.SH"}).status_code == 400
-    rid = s.research.reserve(token, steps=1)
-    s.research.settle(rid, "settled")
     s.research.execute(token)
     task = c.get(path).json()
+    assert task["used"] == {"steps": 1} and task["remaining"]["steps"] == 0
     assert task["stop_reason"] == "budget_exhausted" and task["retry_count"] == 0
     assert c.post(path + "/retry").status_code == 409
 
@@ -499,22 +469,19 @@ def test_poll_read_only(stack, monkeypatch):
         assert c.get(path).status_code == 200
 
 
-def test_no_search_no_step(stack):
+def test_legacy_search_limit_ignored(stack):
     c, s, bars, _ = stack
     tid = start(c, plan(c, budget={"max_searches": 0}))
     s.research.execute(s.tasks.claim())
     task = c.get(P + "/tasks/" + tid).json()
-    assert not bars.calls and task["stop_reason"] == "budget_exhausted"
-    assert task["used"]["steps"] == task["used"]["searches"] == 0
+    assert bars.calls and task["status"] == "succeeded"
+    assert task["used"] == {"steps": 1}
 
 
 def test_no_empty_task_reservation(stack):
     c, s, *_ = stack
     tid = start(c, plan(c, questions=["海外"], scope=[ANN, NEWS]))
     s.research.execute(s.tasks.claim())
+    assert c.get(P + "/tasks/" + tid).json()["used"] == {"steps": 2}
     with s.database.connect() as db:
-        rows = db.execute(
-            "select * from research_budget_ledger where scope_type='task' and scope_id=%s", (tid,)
-        ).fetchall()
-    assert sum(r["steps"] for r in rows) == 2
-    assert all(any(r[k] for k in ("steps", "searches", "model_calls", "tokens", "cost_usd")) for r in rows)
+        assert not db.execute("select 1 from research_budget_ledger").fetchone()

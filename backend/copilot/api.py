@@ -1,4 +1,5 @@
 
+import asyncio
 import logging
 from datetime import date
 from typing import Annotated, Literal
@@ -23,6 +24,7 @@ from pydantic import AwareDatetime, BaseModel, HttpUrl, StrictInt, StringConstra
 from backend.copilot.models import Adjustment, MarketError
 
 from .catalog import canonical_symbol
+from .chat_store import env_int
 from .market import DEFAULT_DAYS, market_listing
 from .service import CopilotService
 
@@ -79,7 +81,7 @@ class MemoryConfirm(MemoryVersion):
 
 class ChatStreamRequest(BaseModel):
     message: Annotated[str, StringConstraints(
-        min_length=1, max_length=2000, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$",
+        min_length=1, max_length=env_int("COPILOT_CHAT_MAX_MESSAGE_CHARS", 20000), pattern=r"^[^\x00]*[^\s\x00][^\x00]*$",
     )]
     symbol: str | None = None
     session_id: ChatIdentifier | None = None
@@ -92,19 +94,39 @@ def error_response(status, code, message, details=None):
 
 
 class ChatStreamingResponse(StreamingResponse):
-    def __init__(self, stream):
+    def __init__(self, stream, first=None):
+        async def frames():
+            yield first
+            async for frame in stream:
+                yield frame
+
         super().__init__(
-            stream, media_type="text/event-stream; charset=utf-8",
+            frames() if first is not None else stream, media_type="text/event-stream; charset=utf-8",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
         self.stream = stream
+
+    async def stream_response(self, send):
+        # Starlette's disconnect listener repeatedly cancels its AnyIO scope.
+        # Forward one cancellation so LangGraph can await its pending node cleanup.
+        task = asyncio.create_task(super().stream_response(send))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(task, return_exceptions=True)
+            raise
 
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
         finally:
             with anyio.CancelScope(shield=True):
-                await run_in_threadpool(self.stream.close)
+                if hasattr(self.stream, "aclose"):
+                    await self.stream.aclose()
+                else:
+                    await run_in_threadpool(self.stream.close)
 
 
 class CopilotRoute(APIRoute):
@@ -445,14 +467,14 @@ def create_copilot_router() -> APIRouter:
         return run
 
     @router.post("/chat/stream")
-    def chat_stream(payload: ChatStreamRequest, service: Service, owner: Owner):
+    async def chat_stream(payload: ChatStreamRequest, service: Service, owner: Owner):
         symbol = canonical_symbol(payload.symbol) if payload.symbol is not None else None
-        return ChatStreamingResponse(
-            service.agent.stream_chat(
-                payload.message, symbol, payload.session_id,
-                conversation_id=payload.conversation_id, request_id=payload.request_id, owner_id=owner,
-            ),
+        stream = service.agent.astream_chat(
+            payload.message, symbol, payload.session_id,
+            conversation_id=payload.conversation_id, request_id=payload.request_id, owner_id=owner,
         )
+        # Acquire the lease before sending HTTP 200 so busy/duplicate requests still return 409.
+        return ChatStreamingResponse(stream, await anext(stream))
 
     @router.get("/conversations/{conversation_id:path}/messages")
     def conversation_messages(

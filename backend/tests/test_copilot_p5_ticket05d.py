@@ -5,8 +5,8 @@ import pytest
 import test_copilot_p5_ticket05a as a
 
 from backend.copilot.mcp_server import ToolExecutionContext
-from backend.copilot.research_sources import TOOLS
 from backend.copilot.models import MarketError
+from backend.copilot.research_sources import TOOLS
 
 stack = a.stack
 ARGS = {"symbol": "300750.SZ", "objective": "海外竞争优势", "questions": ["行情"]}
@@ -26,7 +26,15 @@ def context(s, message="宁德时代海外竞争优势能持续吗？"):
     return ToolExecutionContext(conv, turn.turn_id, 0, "default", "call")
 
 
-def test_default(stack):
+def test_default(stack, monkeypatch):
+    monkeypatch.delenv("COPILOT_RESEARCH_AUTO_ENABLED", raising=False)
+    _, s, *_ = stack
+    result = s.toolbox.execute(START, ARGS, context=context(s)).data
+    assert result["status"] == "pending" and result["task_id"]
+
+
+def test_explicit_confirmation(stack, monkeypatch):
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     _, s, *_ = stack
     ctx = context(s)
     result = s.toolbox.execute(START, ARGS, context=ctx).data
@@ -99,23 +107,19 @@ def test_permissions_and_route(stack, monkeypatch):
     with pytest.raises(MarketError):
         s.tasks.dispatch("default", "stock_research", {}, context=ctx)
     for i, change in enumerate(
-        [{"depth": "deep"}, {"scope": ["public_web_search"]}, {"force_refresh": True}]
+        [{"depth": "deep"}, {"scope": ["public_web_search"]}]
     ):
         result = s.toolbox.execute(
             START, {**ARGS, **change}, context=replace(ctx, tool_call_id=str(i))
         ).data
-        assert result["status"] == "needs_confirmation"
-    for message, status in [
-        ("AI陪伴会不会是个长期方向？", "clarify"),
-        ("调研一下这只股票", "clarify"),
-        ("宁德时代昨天收盘多少？", "ordinary"),
-        ("宁德时代调研先别跑，只给方案", "needs_confirmation"),
-    ]:
-        assert (
-            s.toolbox.execute(START, ARGS, context=context(s, message)).data["status"]
-            == status
-        )
-    assert not s.research.list("default", "tasks", 10, 1)["items"]
+        assert result["status"] == "pending"
+    # Once the model has selected a valid call, wording no longer overrides it.
+    ids = {
+        s.toolbox.execute(START, ARGS, context=context(s, message)).data["task_id"]
+        for message in ("调研一下这只股票", "宁德时代昨天收盘多少？", "先别跑，只给方案")
+    }
+    assert len(ids) == 1
+    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 1
     assert (
         c.post(
             a.P + "/plans", json=ARGS, headers={"Idempotency-Key": "~reserved"}
@@ -148,21 +152,17 @@ def test_chat_first_and_cancel(stack, monkeypatch):
         and not t["goal_id"]
     )
     stop = context(s, "网页上那个宁德时代任务做完了吗？帮我停掉")
-    for name in ("cancel_research", "get_research_status"):
-        with pytest.raises(MarketError) as ex:
-            s.toolbox.execute(
-                name, {"task_id": tid}, context=replace(stop, owner_id="other")
-            )
-        assert ex.value.status == 404
+    with pytest.raises(MarketError) as ex:
+        s.toolbox.execute("get_research_status", {"task_id": tid}, context=replace(stop, owner_id="other"))
+    assert ex.value.status == 404
     assert (
         s.toolbox.execute(
             "get_research_status", {"symbol": "300750.SZ"}, context=stop
         ).data["items"][0]["task_id"]
         == tid
     )
-    assert s.toolbox.execute("cancel_research", {"task_id": tid}, context=stop).data[
-        "cancel_requested_at"
-    ]
+    assert c.post(a.P + "/tasks/" + tid + "/cancel").status_code == 200
+    assert s.toolbox.execute("get_research_status", {"task_id": tid}, context=stop).data["cancel_requested_at"]
     assert not s.tasks.advance_with_publish(t, lambda *_: pytest.fail("cancel lost"))
     assert a.start(c, url, "again") == tid
     assert not s.research.read("default", "tasks", tid)["report_id"]
@@ -172,6 +172,7 @@ def test_draft_origin_callback_and_dreaming(stack, monkeypatch):
     from backend.copilot.chat_store import ChatEntry
 
     c, s, *_ = stack
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     ctx = context(s)
     p = s.toolbox.execute(START, ARGS, context=ctx).data
     url = a.P + "/plans/" + p["plan_id"]
@@ -220,28 +221,21 @@ def test_daily_transfer_and_rollover(stack, monkeypatch):
     from backend.copilot import research_budget as budget
 
     c, s, *_ = stack
-    s.research.default_policy = budget.ResearchAutonomyPolicy(
-        tasks=1, steps=4, searches=16, cost_usd=1
-    )
+    s.research.default_policy = budget.ResearchAutonomyPolicy(daily_max_tasks=1)
     tid = a.start(c, a.plan(c))
     t = s.tasks.claim()
-    rid = s.research.reserve(t, steps=1, searches=1, cost_usd=1)
-    assert s.research.settle(rid, "unknown_held")
-    s.research.reserve(t, steps=1, searches=1)
     s.tasks.advance(t, error="failed", retryable=False)
     path = a.P + "/tasks/" + tid
     assert c.post(path + "/retry").status_code == 409
-    assert c.get(path).json()["used"]["cost_usd"] in ("1.000000", 1)
+    assert c.get(path).json()["used"] == {"steps": 0}
     with s.database.connect() as db:
         tomorrow = budget.now(db) + timedelta(days=1)
     monkeypatch.setattr(budget, "now", lambda _: tomorrow)
     with s.database.connect() as db:
-        s.research.check_daily(
-            db, "default", {"steps": 4, "searches": 16, "cost_usd": 1}
-        )
+        s.research.check_daily(db, "default")
 
 
-def test_budget_no_tail_call(stack, monkeypatch):
+def test_budget_error_returns_to_model(stack, monkeypatch):
     from test_copilot_p5_ticket01r import send
 
     c, s, *_ = stack
@@ -253,6 +247,9 @@ def test_budget_no_tail_call(stack, monkeypatch):
 
         def chat(self, messages, tools):
             self.calls += 1
+            if self.calls == 2:
+                assert "DAILY_BUDGET_EXHAUSTED" in messages[-1]["content"]
+                return {"content": "今日预算不足，研究未启动。"}
             return {
                 "finish_reason": "tool_calls",
                 "tool_calls": [{"id": "start", "name": START, "arguments": ARGS}],
@@ -260,15 +257,13 @@ def test_budget_no_tail_call(stack, monkeypatch):
 
     model = s.agent.chat_llm = Model()
     result = send(c, "宁德时代海外竞争优势能持续吗？")
-    assert (
-        result["card"]["research"]["status"] == "budget_exhausted" and model.calls == 1
-    )
+    assert result["token"]["delta"] == "今日预算不足，研究未启动。" and model.calls == 2
     assert not s.tasks.claim()
     with s.database.connect() as db:
         assert not db.execute("select * from research_budget_ledger").fetchall()
 
 
-def test_different_and_fresh(stack, monkeypatch):
+def test_inflight_across_specifications(stack, monkeypatch):
     c, s, *_ = stack
     from datetime import datetime, timedelta
 
@@ -283,27 +278,31 @@ def test_different_and_fresh(stack, monkeypatch):
             {"as_of": "2025-12-02T15:00:00+08:00"},
         ]
     ):
-        assert a.start(c, a.plan(c, **{**same, **override}), str(i)) != tid
-    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 5
-    s.research.execute(s.tasks.claim())
+        assert a.start(c, a.plan(c, **{**same, **override}), str(i)) == tid
+    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 1
     monkeypatch.setenv("COPILOT_RESEARCH_DAILY_MAX_TASKS", "0")
     assert a.start(c, a.plan(c, **same), "reuse") == tid
 
 
-def test_restore_confirmed_plan_and_missing_target(stack):
+def test_restore_confirmed_plan_and_missing_target(stack, monkeypatch):
+    monkeypatch.setenv("COPILOT_RESEARCH_AUTO_ENABLED", "false")
     from test_copilot_p5_ticket01r import send
 
     c, s, *_ = stack
 
     class Model:
         def chat(self, messages, tools):
+            if messages[-1]["role"] == "tool":
+                return {"content": "方案待确认。"}
+            if "一只股票" in messages[-1]["content"]:
+                return {"content": "请指定标的。"}
             return {
                 "finish_reason": "tool_calls",
                 "tool_calls": [{"id": "draft", "name": START, "arguments": ARGS}],
             }
 
     s.agent.chat_llm = Model()
-    assert send(c, "帮我研究一只股票")["card"]["research"]["status"] == "clarify"
+    assert send(c, "帮我研究一只股票")["token"]["delta"] == "请指定标的。"
     card = send(c, "请调研宁德时代，只给方案")["card"]["research"]
     tid = a.start(c, a.P + "/plans/" + card["plan_id"])
     history = c.get("/api/copilot/conversations/main/messages").json()["items"]
@@ -323,19 +322,21 @@ def test_order_and_parallel_reads(stack, monkeypatch):
 
     def run(name, args, *, context):
         calls.append(name)
-        if name in ("list_research_reports", "get_research_status"):
+        if len(calls) <= 2:
             barrier.wait()
-        return ToolExecutionResult({}, '{"items":[]}', None, None)
+        return ToolExecutionResult({"items": []}, '{"items":[]}', None, None)
 
     monkeypatch.setattr(s.toolbox, "execute", run)
 
     class Model:
         def chat(self, messages, tools):
+            if messages[-1]["role"] == "tool":
+                return {"content": "查询完成"}
             available = {tool["function"]["name"] for tool in tools}
             assert {
                 "get_research_status",
-                "cancel_research",
-                "continue_research",
+                START,
+                "read_research_report",
                 "get_financial_metrics",
             } <= available
             return {
@@ -347,11 +348,11 @@ def test_order_and_parallel_reads(stack, monkeypatch):
             }
 
     s.agent.chat_llm = Model()
-    batch = [("list_research_reports", {}), ("get_research_status", {})]
+    batch = [("get_research_status", {"kind": "reports"}), ("get_research_status", {})]
     assert send(c, "查看任务")["card"]["research"]["items"] == []
-    batch = [(START, ARGS), ("cancel_research", {"task_id": "id"})]
-    send(c, "宁德时代海外竞争优势的调研取消掉")
-    assert calls[2:] == [START, "cancel_research"]
+    batch = [(START, ARGS), ("get_research_status", {"symbol": "300750.SZ"})]
+    send(c, "宁德时代海外竞争优势的调研及进度")
+    assert calls[2:] == [START, "get_research_status"]
 
 
 def test_agent_refresh_and_ambiguity(stack, monkeypatch):
@@ -364,10 +365,6 @@ def test_agent_refresh_and_ambiguity(stack, monkeypatch):
         START, {**ARGS, "force_refresh": True}, context=context(s, "重新调研宁德时代")
     ).data
     assert refresh["task_id"] != tid
-    cancel = s.toolbox.execute(
-        "cancel_research", {"task_id": tid}, context=context(s, "停止宁德时代研究")
-    ).data
-    assert cancel["status"] == "clarify"
     assert (
         len(s.research.list("default", "tasks", 10, 1, status="pending")["items"]) == 2
     )
@@ -427,77 +424,46 @@ def test_bounded_report_pages(stack, monkeypatch):
     assert ex.value.status == 404
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "insert into announcement_directory(symbol,title,source_name,detail_url,published_at,published_precision) values (%s,'披露','test','url',clock_timestamp(),'timestamp')",
-        "insert into announcement_parent(symbol,title,source_url,published_at,source_name,parent_index,content_markdown) values (%s,'新公告','url',clock_timestamp(),'test',1,'正文')",
-        "insert into financial_metric_snapshot(source_name,symbol,report_period,source_title,source_url) values ('test',%s,current_date,'年报','url')",
-        "insert into market_bar_cache(symbol,trade_date,adjust,open,high,low,close) values (%s,(now() at time zone 'Asia/Shanghai')::date+1,'raw',1,1,1,1)",
-    ],
-    ids=["directory", "parent", "snapshot", "bar"],
-)
-def test_stale_report(stack, sql):
+def test_completed_report_does_not_block_new_research(stack):
     c, s, *_ = stack
     first = a.start(c, a.plan(c))
     s.research.execute(s.tasks.claim())
     assert s.research.read("default", "tasks", first)["report_id"]
-    assert a.start(c, a.plan(c), "reuse") == first
-    with s.database.connect() as db:
-        db.execute(sql, ("300750.SZ",))
-    assert a.start(c, a.plan(c), "changed") != first
+    assert a.start(c, a.plan(c), "again") != first
 
 
-def test_parallel_daily_reserve(stack, monkeypatch):
+def test_parallel_daily_admission(stack, monkeypatch):
     from threading import Barrier
 
-    from backend.copilot import research_budget as budget
-
     c, s, *_ = stack
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
-    for i in range(2):
-        a.start(c, a.plan(c, objective=str(i)), str(i))
-    tasks = [s.tasks.claim(), s.tasks.claim()]
+    monkeypatch.setenv("COPILOT_RESEARCH_DAILY_MAX_TASKS", "1")
+    urls = [a.plan(c, force_refresh=True) for _ in range(2)]
     barrier = Barrier(2, timeout=5)
-    original = budget.research_owner_lock
-    locks = []
 
-    def synchronized(db, owner):
+    def submit(url):
         barrier.wait()
-        original(db, owner)
-        assert db.execute(
-            "select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory' and granted"
-        ).fetchone()
-        locks.append(owner)
+        return c.post(url + "/start", json={"expected_version": 1})
 
-    # The daily cap alone can reject execution even with unused per-task allowance.
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=7, cost_usd=2)
-    with pytest.raises(budget.Exhausted):
-        s.research.reserve(tasks[0], steps=1)
-    s.research.default_policy = budget.ResearchAutonomyPolicy(steps=8, cost_usd=2)
-    monkeypatch.setattr(budget, "research_owner_lock", synchronized)
     with ThreadPoolExecutor(2) as pool:
-        ids = list(
-            pool.map(lambda t: s.research.reserve(t, steps=4, cost_usd=1), tasks)
-        )
-    assert locks == ["default", "default"] and len(set(ids)) == 2
-    monkeypatch.setattr(budget, "research_owner_lock", original)
-    with pytest.raises(budget.Exhausted):
-        s.research.reserve(tasks[0], steps=1)
-    with s.database.connect() as db:
-        assert db.execute(
-            "select sum(steps) steps,sum(cost_usd) cost from research_budget_ledger where status='reserved'"
-        ).fetchone() == {"steps": 8, "cost": 2}
+        results = sorted(pool.map(submit, urls), key=lambda res: res.status_code)
+    assert results[0].status_code == 202
+    assert results[1].status_code == 409
+    assert results[1].json()["error"]["code"] == "DAILY_BUDGET_EXHAUSTED"
+    assert len(s.research.list("default", "tasks", 10, 1)["items"]) == 1
 
 
 def test_retry_inherits_chain(stack):
     from backend.copilot.research_budget import ResearchAutonomyPolicy
 
     c, s, *_ = stack
-    s.research.default_policy = ResearchAutonomyPolicy(tasks=2, steps=4, cost_usd=1)
+    s.research.default_policy = ResearchAutonomyPolicy(daily_max_tasks=2)
     first = a.start(c, a.plan(c))
     task = s.tasks.claim()
-    s.research.settle(s.research.reserve(task, steps=1), "settled")
+    from backend.copilot.research_graph import save
+
+    with s.database.connect() as db:
+        run = s.research.run(db, task["id"])
+    save(s.research, task, run, "first", "gather", "行情", TOOLS[0], 0, [], {"error": "fetch_failed"})
     s.tasks.advance(task, error="failed", retryable=False)
     before = s.research.read("default", "tasks", first)
     retry = c.post(
@@ -510,7 +476,7 @@ def test_retry_inherits_chain(stack):
         run = s.research.run(db, new["id"])
         assert run["budget_id"] == old["budget_id"]
         assert run["total_deadline_at"] == before["total_deadline_at"] is not None
-    assert s.research.read("default", "tasks", retry)["remaining"]["steps"] == 3
+    assert s.research.read("default", "tasks", retry)["remaining"]["steps"] == 2
     s.research.execute(new)
     assert s.research.read("default", "tasks", retry)["status"] == "succeeded"
 
@@ -518,9 +484,7 @@ def test_retry_inherits_chain(stack):
 def test_cell_publication(stack, monkeypatch):
     from psycopg.types.json import Jsonb
 
-    from backend.copilot.evidence import REFUSAL, publish_text
     from backend.copilot.goals import digest
-    from backend.copilot.research_tools import receipt
 
     c, s, *_ = stack
     ctx = context(s, "宁德时代刚才那份报告的原表呢？")
@@ -533,7 +497,7 @@ def test_cell_publication(stack, monkeypatch):
         "unit": "千元",
     }
     for i in range(2):
-        tid = a.start(c, a.plan(c, objective=str(i)), str(i))
+        tid = a.start(c, a.plan(c, objective=str(i), force_refresh=True), str(i))
         ref = {
             "evidence_id": "e",
             "published_at": "2025-03-15T10:00:00+08:00",
@@ -558,7 +522,7 @@ def test_cell_publication(stack, monkeypatch):
              select owner_id,task_id,id,symbol,as_of,'partial',%s,%s from research_run where task_id=%s returning id""",
                 (Jsonb(body), digest(body), tid),
             ).fetchone()["id"]
-        # Only the security name in this turn distinguishes two recent reports.
+        # Explicit report IDs must work even with ambiguous prior context.
         choices = [
             {"symbol": "300750.SZ", "report_id": rid},
             {"symbol": "600519.SH", "report_id": uuid4()},
@@ -572,35 +536,10 @@ def test_cell_publication(stack, monkeypatch):
             context=ctx,
         ).data
         assert len(result["verified_findings"]) == 1
-        assert "部分" in receipt(result, "") and "冲突" in receipt(result, "")
+        assert result["delivery_status"] == "partial" and result["stop_reason"] == "conflicted"
         facts, refs = [], []
         s.agent._collect_evidence("read_research_report", result, facts, refs)
         assert refs[0]["page"] == 1 and refs[0]["report_id"] == str(rid)
 
-        def answer(year, symbol="300750.SZ", facts=facts, refs=refs):
-            return publish_text(
-                year + "年报经营现金流原表在哪一页", "", facts, symbol, refs
-            )[0]
-
-        assert answer("2024") == (REFUSAL if i else fact)
-        assert answer("2022") == answer("2024", "600519.SH") == REFUSAL
-
-
-def test_research_discovery_loop():
-    import json
-
-    from backend.copilot.research_tools import batch_receipt
-
-    def call(name, data, message):
-        return batch_receipt([{"name": name, "content": json.dumps(data)}], message)
-
-    assert not call(
-        "list_research_reports", {"items": [{}]}, "看看最近报告里写了什么风险"
-    )
-    assert not call(
-        "get_research_status", {"items": [{"status": "running"}]}, "宁德时代别跑了"
-    )
-    assert not call(START, {"status": "blocked"}, "调研")
-    assert call(
-        "get_research_status", {"items": []}, "宁德时代海外竞争优势的调研进度到哪了？"
-    )
+        assert facts == [fact]
+        assert refs[0].get("cell") == (None if i else cell)
