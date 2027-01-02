@@ -25,6 +25,7 @@ def test_upgrade(stack):
         "010_proactive_notifications.sql",
         "011_wave2_storage_slimming.sql",
         "012_wave4_schema_slimming.sql",
+        "013_phase6a_memory_bitemporal.sql",
     ]
 
 
@@ -32,7 +33,7 @@ def test_empty_schema(stack):
     db = stack[1].database
     names = db.migrate()
     assert names == [p.name for p in sorted(Path("backend/copilot/migrations").glob("*.sql"))]
-    assert names[-1] == "012_wave4_schema_slimming.sql"
+    assert names[-1] == "013_phase6a_memory_bitemporal.sql"
     assert db.migrate() == []
 
 

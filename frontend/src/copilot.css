@@ -102,6 +102,9 @@
 .cp-facts { list-style: disc; padding-left: 1.25rem; display: grid; gap: .3rem; }
 .cp-composer { display: grid; gap: .5rem; }
 .cp-shell :is(input[type="search"], textarea) { background: #fbfcfa; color: var(--cp-ink); border-color: #bfcec4; border-radius: .65rem; padding: .65rem .85rem; }
+.cp-queue > div { display: flex; align-items: center; gap: .5rem; }
+.cp-queue > div span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cp-queue { min-width: 0; color: var(--cp-ink); }
 .cp-composer label, .cp-search label { color: var(--cp-ink); font-weight: 660; }
 .cp-composer button { justify-self: end; min-width: 5rem; }
 .cp-search { display: grid; gap: .65rem; }

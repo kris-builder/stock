@@ -71,6 +71,11 @@ def test_validated_arguments_can_be_reused_and_forbid_extra_fields(name):
         validate_tool_args(name, {**args, "owner_id": "forged"})
 
 
+def test_memory_history_is_opt_in():
+    assert validate_tool_args("memory_search", {})["include_historical"] is False
+    assert validate_tool_args("memory_search", {"include_historical": True})["include_historical"] is True
+
+
 def test_normalized_values_defaults_and_omissions():
     assert validate_tool_args("get_market_snapshot", {"symbol": " 600519.sh ", "days": None}) == {
         "symbol": "600519.SH", "days": 30

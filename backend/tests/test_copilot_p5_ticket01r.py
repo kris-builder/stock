@@ -50,8 +50,8 @@ def test_multi_turn_protocol_idempotency_and_usage(stack):
     assert model.prompts[2][2]["tool_calls"][0]["function"]["arguments"] == '{"query":"159915"}'
     assert model.prompts[2][3]["tool_call_id"] == "call_0"
     assert model.prompts[2][4]["reasoning_content"] == "final reasoning"
-    assert first["card"]["facts"]
-    assert not second["card"]["facts"]
+    assert "facts" not in first["card"] and "citations" in first["card"]
+    assert not second["card"]["citations"]
 
     duplicate = client.post(CHAT, json={"message": "first", "session_id": "legacy", "request_id": "one"})
     assert duplicate.status_code == 409
@@ -259,7 +259,7 @@ def test_runtime_migration_from_004(stack):
             if migration.name.startswith(("001_", "002_", "003_", "004_")):
                 conn.execute(migration.read_text(encoding="utf-8"))
                 conn.execute("INSERT INTO copilot_schema_migration (version) VALUES (%s)", (migration.name,))
-    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"]
+    assert service.database.migrate() == ["005_copilot_p5_runtime.sql", "006_personal_memory.sql", "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"]
     assert service.database.migrate() == []
     service.chat_store.append("migration", "test", "assistant_final", "closing",
                               payload={"symbol": "515880.SH", "headline": "snapshot"})

@@ -144,6 +144,19 @@ class ToolCallGuardrail:
         self._pending_warning: str | None = None
         self.loop_hard_stopped = False
 
+    def restore(self, state):
+        self._calls = state["tool_calls_count"]
+        self._fingerprints = dict(state["call_fingerprints"])
+        self._pending_warning = state.get("loop_warning")
+        self.loop_hard_stopped = state.get("loop_hard_stopped", False)
+        return self
+
+    def snapshot(self):
+        return {
+            "tool_calls_count": self._calls, "call_fingerprints": dict(self._fingerprints),
+            "loop_warning": self._pending_warning, "loop_hard_stopped": self.loop_hard_stopped,
+        }
+
     @property
     def calls_exhausted(self) -> bool:
         return self._calls >= self.max_calls_per_turn

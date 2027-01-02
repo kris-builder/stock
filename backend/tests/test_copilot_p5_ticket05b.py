@@ -56,7 +56,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
     paths = sorted(Path("backend/copilot/migrations").glob("*.sql"))
     with db.connect() as c:
         c.execute("create table copilot_schema_migration(version text primary key)")
-        for p in paths[:-4]:
+        for p in paths[:-5]:
             c.execute(p.read_text(encoding="utf8"))
             c.execute("insert into copilot_schema_migration values(%s)", (p.name,))
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
@@ -64,7 +64,7 @@ def test_upgrade_versions(stack, monkeypatch, tmp_path):
         c.execute("""insert into announcement_chunk(symbol,title,source_url,published_at,content_markdown) values
           ('300750.SZ','临时公告','https://www.cninfo.com.cn','2025-03-15 10:00+08','来源：巨潮资讯网法定信息披露')""")
     assert db.migrate() == [
-        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"
+        "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"
     ]
     assert db.migrate() == []
     with db.connect() as c:
@@ -129,7 +129,7 @@ def test_chat_tool_draft_and_wrong_issuer(stack):
 
     events = _parse_sse(stream)
     assert [data["delta"] for name, data in events if name == "token"] == ["营收增长37%"] * 2
-    assert "37%" not in str(dict(events)["card"]["facts"])
+    assert "facts" not in dict(events)["card"]
     with s.database.connect() as db:
         rows = db.execute(
             "select content from chat_entry where entry_type in ('assistant_tool_call','assistant_final') order by seq"
@@ -180,9 +180,16 @@ def test_basis_and_period(question):
     assert period_matches("2025年三季报营收", "2025-09-30")
 
 
-@pytest.mark.parametrize("tool", ["search_announcements", "get_market_news", "get_watchlist_brief"])
-def test_review_public_facts(tool):
+def citations(tool, data):
     from backend.copilot.agent import CopilotAgent
+
+    refs = []
+    CopilotAgent._collect_citations(tool, data, refs)
+    return refs
+
+
+@pytest.mark.parametrize("tool", ["search_announcements", "get_market_news", "get_watchlist_brief"])
+def test_review_public_citations(tool):
 
     sym = "300750.SZ"
     cit = {
@@ -204,20 +211,12 @@ def test_review_public_facts(tool):
     }
 
     def answer(row):
-        facts, refs = [], []
-        CopilotAgent._collect_evidence(
-            None,
-            tool,
-            {"status": "OK", "symbol": sym, "trade_date": "2025-03-15", "items": [row]},
-            facts,
-            refs,
-        )
-        return "".join(facts)
+        return citations(tool, {"status": "OK", "symbol": sym, "items": [row]})
 
-    assert "扩产" in answer(item) and "37%" not in answer(item)
-    assert "扩产" not in answer({**item, "symbol": "600519.SH"})
+    assert answer(item) == [cit]
+    assert not answer({**item, "symbol": "600519.SH"})
     if tool == "search_announcements":
-        assert "扩产" not in answer({**item, "content_kind": "directory_placeholder"})
+        assert not answer({**item, "content_kind": "directory_placeholder"})
 
 
 def test_review_finance_precision(stack):
@@ -227,9 +226,8 @@ def test_review_finance_precision(stack):
         c.execute("""insert into financial_metric_snapshot(symbol,report_period,revenue,source_title,source_url,published_at)
         values('300750.SZ','2024-12-31',120,'年报','https://example.org',(date_trunc('day',now() at time zone 'Asia/Shanghai') at time zone 'Asia/Shanghai')+interval '1 second')""")
     data = s.toolbox.get_financial_metrics("300750.SZ")
-    facts, refs = [], []
-    s.agent._collect_evidence("get_financial_metrics", data, facts, refs)
-    assert facts and refs[0]["published_precision"] == "timestamp" and "00:00:01" in refs[0]["published_at"]
+    refs = citations("get_financial_metrics", data)
+    assert data["citation"]["published_precision"] == "timestamp" and "00:00:01" in refs[0]["published_at"]
 
 
 @pytest.mark.parametrize(("hour", "allowed"), [(1, False), (14, False), (15, True)])
@@ -442,7 +440,6 @@ def test_review_volume(stack):
 
 
 def test_review_real_news_shape():
-    from backend.copilot.evidence import public_facts
 
     item = {
         "title": "宁德时代拟扩产",
@@ -451,14 +448,13 @@ def test_review_real_news_shape():
         "source_url": "https://example.org/news",
         "published_at": END.isoformat(),
     }
-    facts, refs = next(public_facts("get_market_news", {"items": [item]}))
-    assert "拟扩产" in facts
+    refs = citations("get_market_news", {"items": [item]})
+    assert "拟扩产" in refs[0]["title"]
     assert refs[0]["source_url"] == item["source_url"]
     assert refs[0]["published_at"] == item["published_at"]
 
 
 def test_review_brief_placeholder():
-    from backend.copilot.evidence import public_facts
 
     row = {
         "symbol": "300750.SZ",
@@ -469,20 +465,19 @@ def test_review_brief_placeholder():
             {"published_at": END.isoformat(), "title": "年报", "source_url": "https://example.org"}
         ],
     }
-    result = list(public_facts("get_watchlist_brief", {"items": [row], "trade_date": "2025-04-17"}))
-    assert all("法定信息披露" not in f for f, _ in result)
+    result = list(citations("get_watchlist_brief", {"items": [row], "trade_date": "2025-04-17"}))
+    assert result == []
 
 
-def test_review_public_facts_malformed_shapes():
-    from backend.copilot.evidence import public_facts
+def test_review_citations_malformed_shapes():
 
-    assert list(public_facts("get_market_news", "not-a-dict")) == []
-    assert list(public_facts("get_market_news", {"items": "not-a-list"})) == []
-    assert list(public_facts("get_market_news", {"items": ["str-item", {}]})) == []
-    assert list(public_facts("search_announcements", {"symbol": "300750.SZ", "items": ["raw", {}]})) == []
+    assert list(citations("get_market_news", "not-a-dict")) == []
+    assert list(citations("get_market_news", {"items": "not-a-list"})) == []
+    assert list(citations("get_market_news", {"items": ["str-item", {}]})) == []
+    assert list(citations("search_announcements", {"symbol": "300750.SZ", "items": ["raw", {}]})) == []
     assert (
         list(
-            public_facts(
+            citations(
                 "get_watchlist_brief",
                 {
                     "items": [

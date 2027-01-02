@@ -141,12 +141,11 @@ def test_gather_limits_fanout_before_launch(monkeypatch):
         "supplements": [],
     }
     ctx = research_graph._Context(Mock(), {}, None, 3, monotonic() + 300)
-    ctx.completed = {research_graph._step_key("海外竞争", ANN, 0)}
-    ctx.steps_left = 1
+    state = {"completed": [research_graph._step_key("海外竞争", ANN, 0)], "steps_left": 1}
     monkeypatch.setattr(research_graph, "_snapshot", lambda *_: (run, [], []))
     retrieve = Mock(return_value=False)
     monkeypatch.setattr(research_graph, "_retrieve", retrieve)
-    result = asyncio.run(research_graph.gather({}, {"configurable": {"ctx": ctx}}))
+    result = asyncio.run(research_graph.gather(state, {"configurable": {"ctx": ctx}}))
     retrieve.assert_called_once_with(ctx, run, "海外竞争", NEWS, 0)
     assert result["exhausted"]
 

@@ -29,6 +29,8 @@ type Memory = {
   category?: string;
   content: string;
   version: number;
+  valid_at: string;
+  invalid_at: string | null;
   day_date?: string | null;
   can_undo?: boolean;
   updated_at?: string;
@@ -134,6 +136,17 @@ function MemoryRow({ m, write }: { m: Memory; write: Write }) {
   const [text, setText] = useState(m.content);
   const path = 'memory/' + encodeURIComponent(m.id);
 
+  if (m.invalid_at) {
+    return (
+      <article className="cp-paper cp-stack">
+        <h3>{kindLabels[m.kind]} · v{m.version} {m.title}</h3>
+        <span className="cp-meta">生效于 {shanghai(m.valid_at)}</span>
+        <span className="cp-meta" style={{ color: 'gray' }}>已失效于 {shanghai(m.invalid_at)}</span>
+        <p>{m.content}</p>
+      </article>
+    );
+  }
+
   return (
     <article className="cp-paper cp-stack">
       <div className="cp-section-head">
@@ -141,7 +154,7 @@ function MemoryRow({ m, write }: { m: Memory; write: Write }) {
           {kindLabels[m.kind] ?? m.kind}
           {m.day_date ? ` · ${m.day_date}` : ''} · v{m.version}
         </h3>
-        {m.updated_at && <span className="cp-meta">更新于 {shanghai(m.updated_at)}</span>}
+        <span className="cp-meta">生效于 {shanghai(m.valid_at)}</span>
       </div>
       <input
         aria-label="记忆标题"
@@ -332,6 +345,7 @@ export function Personal({
   const [revision, reload] = useState(0);
   const [busy, setBusy] = useState(false);
 
+  const [includeHistorical, setIncludeHistorical] = useState(false);
   const [filterKind, setFilterKind] = useState<'all' | MemoryKind>('all');
   const [createKind, setCreateKind] = useState<MemoryKind>('core');
   const [query, setQuery] = useState('');
@@ -347,7 +361,9 @@ export function Personal({
     let live = true;
     const load = async () => {
       if (tab === 'memory') {
-        const params = new URLSearchParams({ limit: '50' });
+        const params = new URLSearchParams();
+        if (includeHistorical) params.set('include_historical', 'true');
+        else params.set('limit', '50');
         if (filterKind !== 'all') params.set('kind', filterKind);
         if (query.trim()) params.set('q', query.trim());
         const r = await api.personal<List<Memory>>('memory?' + params);
@@ -373,7 +389,7 @@ export function Personal({
     return () => {
       live = false;
     };
-  }, [api, filterKind, query, revision, tab, count]);
+  }, [api, filterKind, includeHistorical, query, revision, tab, count]);
 
   const write: Write = async (path, data, method, successText = '已保存') => {
     setBusy(true);
@@ -436,12 +452,14 @@ export function Personal({
     }
   }
 
-  const groupedMemories = memoryKinds
-    .filter((g) => filterKind === 'all' || filterKind === g.key)
-    .map((g) => ({
-      ...g,
-      items: memory.filter((m) => m.kind === g.key),
-    }));
+  const groupedMemories = includeHistorical
+    ? [{ key: 'timeline', label: '观点演变', hint: '按生效时间排列', items: memory }]
+    : memoryKinds
+        .filter((g) => filterKind === 'all' || filterKind === g.key)
+        .map((g) => ({
+          ...g,
+          items: memory.filter((m) => m.kind === g.key),
+        }));
 
   return (
     <section className="cp-personal cp-stack">
@@ -458,6 +476,17 @@ export function Personal({
       <fieldset disabled={busy} className="cp-stack">
         {tab === 'memory' && (
           <>
+            <label>
+              <input
+                type="checkbox"
+                checked={includeHistorical}
+                onChange={(e) => {
+                  setMemory([]);
+                  setIncludeHistorical(e.target.checked);
+                }}
+              />
+              显示历史已失效观点
+            </label>
             <article className="cp-paper cp-stack">
               <h2>随手记一条备忘</h2>
               <div className="cp-actions">

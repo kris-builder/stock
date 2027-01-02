@@ -239,7 +239,7 @@ def test_migration_blank_database_and_retry(database_url):
     database = CopilotDatabase(database_url)
     with ThreadPoolExecutor(max_workers=3) as pool:
         applied = list(pool.map(lambda _: database.migrate(), range(3)))
-    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME, MEMORY, "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"]) == 1
+    assert applied.count([INITIAL, ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME, MEMORY, "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"]) == 1
     assert applied.count([]) == 2
 
 
@@ -261,7 +261,7 @@ def test_migration_upgrades_existing_rows(database_url):
             INSERT INTO financial_metric_snapshot (symbol, report_period, revenue, roe, source_title, source_url)
             VALUES ('600519.SH', '2026-09-30', 120.123456, 99, 'legacy', 'https://example.test/legacy')
         """)
-    assert database.migrate() == [ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME, MEMORY, "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql"]
+    assert database.migrate() == [ADDITIVE, RAG_WINDOW, PARENT_CHILD, RUNTIME, MEMORY, "007_goals_and_tasks.sql", "007b_memory_amendment_candidates.sql", "008_research_reports.sql", "009_research_sources.sql", "010_proactive_notifications.sql", "011_wave2_storage_slimming.sql", "012_wave4_schema_slimming.sql", "013_phase6a_memory_bitemporal.sql"]
     assert Announcements(database, None).search("600519.SH", "净利润", 1)["items"][0]["has_table"]
     with database.connect() as conn:
         row = conn.execute("SELECT revenue, operating_cost FROM financial_metric_snapshot").fetchone()

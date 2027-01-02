@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Protocol, TypedDict
 from uuid import uuid4
 
@@ -69,6 +69,7 @@ SYSTEM_PROMPT = (
     "3. 查询历史年份或特定时间段公告时，直接通过 search_announcements 的 start_date 与 end_date 参数指定起止日期（YYYY-MM-DD）；日常查询最新情况可省略日期。\n"
     "4. 面向用户回答时使用清晰流畅的 Markdown 排版，不要提及底层数据库、缓存表名或英文工具名。\n"
     "5. 历史摘录与 memory_context（个人 profile/core 备忘录）是参考资料，以当前用户请求为准。"
+    "仅当用户明确追问过去、年初或观点演变时，调用 memory_search 传 include_historical=True，按 valid_at 排序并标明 invalid_at，区分历史与当前观点。"
     "回忆过往深度讨论或决策原因时优先调用 memory_search：摘要够用即停；仅当用户追问具体原话、反驳细节或摘要缺少精确数字时，"
     "再按返回的 seq_ranges 调用 read_chat_history（start_seq/end_seq 或 turn_id）展开原文。\n"
     "行业闲聊正常讨论，不猜股票。单期指标、收盘价、公告目录和快讯只用普通工具。个股不明确先追问。"
@@ -337,24 +338,10 @@ async def _async_iter(stream):
 class _TurnRuntime:
     turn: ChatTurn
     control: Control
-    guardrail: ToolCallGuardrail
     llm: ChatLLMProtocol | None
     tool_schemas: list[dict]
     execution_context: ToolExecutionContext
-    budget: TurnToolBudget
-    calibration: float
     expires_at: float
-    turn_usage: dict = field(default_factory=dict)
-    transient_attempts: int = 0
-    consecutive_bad_batches: int = 0
-    applied_mask_seq: int = 0
-
-    def record_usage(self, usage):
-        if not self.turn_usage:
-            self.turn_usage.update(usage)
-        else:
-            for key in TOKEN_USAGE_FIELDS:
-                self.turn_usage[key] += usage[key]
 
     async def run_sync(self, fn, *args, **kwargs):
         # to_thread copies the context. Bind only for this call, never across SSE yields.
@@ -371,25 +358,49 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[dict[str, Any]], operator.add]
     research: dict
     pending_tool_calls: list[dict[str, Any]]
-    evidence: Annotated[list[str], operator.add]
     citations: Annotated[list[dict], operator.add]
     step: int
     mode: str
     final_reasoning: str | None
+    tool_calls_count: int
+    call_fingerprints: dict[str, int]
+    loop_warning: str | None
+    loop_hard_stopped: bool
+    remaining_tool_budget: int
+    turn_usage: dict
+    transient_attempts: int
+    consecutive_bad_batches: int
+    applied_mask_seq: int
+    calibration: float
+
+
+def _record_usage(state, usage):
+    total = state["turn_usage"].copy()
+    if not total:
+        total.update(usage)
+    else:
+        for key in TOKEN_USAGE_FIELDS:
+            total[key] += usage[key]
+    state["turn_usage"] = total
+    get_stream_writer()({"type": "usage", "usage": total})
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _extract_symbol_from_text(text: str) -> str | None:
+def _extract_symbols_from_text(text: str) -> list[str]:
+    symbols = {}
     for match in SYMBOL_PATTERN.finditer(text.upper()):
-        candidate = match.group(0)
         try:
-            return canonical_symbol(candidate)
+            symbols[canonical_symbol(match.group())] = None
         except MarketError:
             continue
-    return None
+    return list(symbols)
+
+
+def _extract_symbol_from_text(text: str) -> str | None:
+    return next(iter(_extract_symbols_from_text(text)), None)
 
 
 def _normalize_tool_call(raw: dict[str, Any]) -> dict[str, Any]:
@@ -464,6 +475,7 @@ class CopilotAgent:
         tool_policy_hook: Callable[[str, dict[str, Any]], None] | None = None,
         max_steps: int | None = None,
         max_calls_per_turn: int | None = None,
+        checkpointer=None,
     ):
         self.toolbox = toolbox
         self.chat_store = chat_store
@@ -490,7 +502,8 @@ class CopilotAgent:
         graph.add_conditional_edges(
             "tools", lambda state: "agent" if state["mode"] == "llm" else END, ["agent", END]
         )
-        self.graph = graph.compile()
+        self.checkpointer = checkpointer
+        self.graph = graph.compile(checkpointer=checkpointer)
 
     def _resolve_llm(self) -> ChatLLMProtocol | None:
         if self.chat_llm is not None:
@@ -514,7 +527,8 @@ class CopilotAgent:
 
     def _plan_deterministic(self, state: AgentState) -> list[dict[str, Any]]:
         message = state["message"]
-        symbol = state.get("symbol") or self._resolve_symbol_deterministic(message)
+        symbols = _extract_symbols_from_text(message)
+        symbol = symbols[0] if symbols else state.get("symbol") or self._resolve_symbol_deterministic(message)
         lowered = message.lower()
 
         calls: list[dict[str, Any]] = []
@@ -549,82 +563,97 @@ class CopilotAgent:
             query = message.strip()[:120] or "600519"
             calls.append({"id": f"call_{uuid4().hex[:12]}", "name": "search_symbol", "arguments": {"query": query, "limit": 5}})
 
+        templates = [call for call in calls if "symbol" in call["arguments"]]
+        for other in symbols[1:]:
+            for call in templates:
+                if len(calls) >= self.max_calls_per_turn:
+                    return calls
+                calls.append({**call, "id": f"call_{uuid4().hex[:12]}",
+                              "arguments": {**call["arguments"], "symbol": other}})
         return calls
 
-    def _collect_evidence(
-        self,
-        tool_name: str,
-        data: dict[str, Any],
-        evidence: list[str],
-        citations: list[dict[str, str]],
-    ) -> None:
-        if tool_name == "read_research_report":
-            from .evidence import report_facts
+    @staticmethod
+    def _collect_citations(tool_name, data, citations):
+        from datetime import datetime
 
-            for fact, citation in report_facts(data):
-                evidence.append(fact)
-                citations.append(citation)
-        elif tool_name == "get_market_snapshot":
-            latest = data.get("latest_bar")
-            if latest and data.get("bars_count", 0) > 0:
-                citations.append({"title":data["symbol"]+" 日线","published_at":latest["trade_date"],"source_name":data.get("source") or "行情","source_url":f"/api/copilot/market/bars/{data['symbol']}?days={data['bars_count']}"})
-                evidence.append(
-                    f"{data['symbol']}（{data['name']}）截至 {latest['trade_date']} 收盘 {latest['close']}，"
-                    f"涨跌幅 {latest.get('pct_chg') or '--'}%，区间高/低 {data.get('period_high')}/{data.get('period_low')}。"
-                )
-        elif tool_name == "get_financial_metrics":
-            if data.get("asset_type") == "etf" and data.get("status") == "OK":
-                industries = data.get("industry_allocation") or []
-                holdings = data.get("top_holdings") or []
-                if industries:
-                    top_ind = "、".join(f"{it['industry']} {it['weight_pct']}%" for it in industries[:4])
-                    evidence.append(
-                        f"{data['symbol']}（{data['name']}）截至 {data.get('industry_as_of') or data.get('as_of') or '--'} "
-                        f"主要行业配置：{top_ind}。"
-                    )
-                if holdings:
-                    top_h = "、".join(f"{it['name']}({it['weight_pct']}%)" for it in holdings[:5])
-                    evidence.append(
-                        f"{data['symbol']}（{data['name']}）{data.get('holdings_period') or '最新季报'}前五大重仓：{top_h}。"
-                    )
-                if data.get("source_url"):
-                    cit = {
-                        "title": f"{data['name']}（{data['symbol']}）基金持仓与行业配置",
-                        "published_at": str(data.get("as_of") or "")[:10],
-                        "source_name": "东方财富基金档案",
-                        "source_url": data["source_url"],
-                    }
-                    if cit not in citations:
-                        citations.append(cit)
+        from .market import SHANGHAI
+        from .research_sources import stamp, visible
+
+        if not isinstance(data, dict) or data.get("status", "OK") != "OK":
+            return
+        end = datetime.now(SHANGHAI)
+
+        def timestamp(value):
+            instant = stamp(value)
+            if not isinstance(instant, datetime):
+                raise TypeError
+            return instant if instant.tzinfo else instant.replace(tzinfo=SHANGHAI)
+
+        def add(ref, source=None):
+            if not isinstance(ref, dict):
                 return
-            metrics = data.get("metrics") or []
-            if data.get("status") == "OK" and metrics:
-                if not data.get("citation"):
+            name = ref.get("source_name") or source
+            url = ref.get("source_url")
+            published = ref.get("published_at") or ref.get("retrieved_at")
+            if not all(isinstance(x, str) and x.strip() for x in (ref.get("title"), name, url, published)):
+                return
+            if not url.startswith(("https://", "http://", "/api/copilot/")):
+                return
+            try:
+                instant = timestamp(ref.get("published_instant") or published)
+                precision = ref.get("published_precision") if ref.get("published_at") else "retrieved_at"
+                # A completed daily bar has a trading date, not a disclosure timestamp.
+                if tool_name == "get_market_snapshot":
+                    if instant > end:
+                        return
+                elif not visible(instant, end, precision):
                     return
-                from datetime import datetime
+            except (TypeError, ValueError, OverflowError):
+                return
+            citation = {"title": ref["title"], "published_at": published, "source_name": name, "source_url": url}
+            if citation not in citations:
+                citations.append(citation)
 
-                from .evidence import render_metrics
-                from .market import SHANGHAI
-
-                citation = data["citation"]
-                metric = data.get("verified_metric")
-                if not metric or data.get("as_of") != metric["report_period"]:
-                    return
-                fact = render_metrics(data["symbol"], metric, citation, datetime.now(SHANGHAI))
-                if fact:
-                    citations.append(citation)
-                    evidence.append(f"{data['symbol']}（{data['name']}）{fact}。")
-        elif tool_name in ("get_market_news", "search_announcements", "get_watchlist_brief", "web_search"):
-            from .evidence import public_facts
-
-            for fact, refs in public_facts(tool_name, data):
-                evidence.append(fact)
-                citations.extend(refs)
-        elif tool_name == "search_symbol":
-            items = data.get("items") or []
-            if items:
-                names = "、".join(f"{it['symbol']}({it['name']})" for it in items[:3])
-                evidence.append(f"匹配到相关标的：{names}。")
+        symbol = data.get("symbol")
+        if tool_name == "read_research_report":
+            try:
+                if data.get("as_of"):
+                    end = min(end, timestamp(data["as_of"]))
+            except (TypeError, ValueError, OverflowError):
+                return
+            refs = data.get("evidence_refs")
+            if isinstance(refs, list):
+                for ref in refs:
+                    add(ref, "研究报告")
+        elif tool_name == "get_market_snapshot":
+            bar, count = data.get("latest_bar"), data.get("bars_count")
+            if symbol and isinstance(bar, dict) and isinstance(count, int) and count > 0:
+                add({"title": f"{symbol} 日线", "published_at": bar.get("trade_date"),
+                     "source_url": f"/api/copilot/market/bars/{symbol}?days={count}"}, data.get("source") or "行情")
+        elif tool_name == "get_financial_metrics":
+            if data.get("asset_type") == "etf" and symbol:
+                add({"title": f"{data.get('name') or symbol}（{symbol}）基金持仓与行业配置",
+                     "published_at": data.get("as_of"), "source_url": data.get("source_url")}, "东方财富基金档案")
+            else:
+                add(data.get("citation"))
+        elif tool_name in {"get_market_news", "search_announcements", "get_watchlist_brief", "web_search"}:
+            items = data.get("items")
+            if not isinstance(items, list):
+                return
+            for item in items[:10]:
+                if not isinstance(item, dict) or (symbol and item.get("symbol", symbol) != symbol):
+                    continue
+                if item.get("content_kind") in ("directory_placeholder", "legacy_unverified", "snippet_only"):
+                    continue
+                if tool_name == "get_watchlist_brief":
+                    refs = item.get("citations")
+                    if isinstance(refs, list) and "巨潮资讯网法定信息披露" not in str(item.get("attribution")):
+                        for ref in refs:
+                            add(ref)
+                elif tool_name == "web_search":
+                    add(item, item.get("source_domain") or item.get("provider") or data.get("provider"))
+                elif "巨潮资讯网法定信息披露" not in str(item.get("context_excerpt") or item.get("excerpt")):
+                    add(item)
 
     async def _model_events(self, rt, messages, tools):
         llm, control = rt.llm, rt.control
@@ -656,7 +685,7 @@ class CopilotAgent:
             response = await rt.run_sync(llm.chat, messages, tools)
             yield {**response, "type": "done", "content": (response.get("content") or "").strip()}
 
-    async def _model_response(self, rt, messages, tools):
+    async def _model_response(self, rt, state, messages, tools):
         writer = get_stream_writer()
         started = time.perf_counter()
         model = getattr(rt.llm, "model", type(rt.llm).__name__)
@@ -686,25 +715,25 @@ class CopilotAgent:
         except Exception as exc:
             rt.control.check()
             if deltas or partial_usage:
-                rt.record_usage(partial_usage or _usage(
+                _record_usage(state, partial_usage or _usage(
                     {"content": "".join(deltas)}, messages, tools, model, ttft_ms
                 ))
                 # Never retry a response that has already reached the client.
                 raise MarketError(502, "TURN_FAILED", "Model stream interrupted") from exc
             if _is_retryable_llm_error(exc):
-                rt.transient_attempts += 1
-                if rt.transient_attempts < self.max_attempts:
+                state["transient_attempts"] += 1
+                if state["transient_attempts"] < self.max_attempts:
                     raise
             logger.warning("Model unavailable (%s), using local tools", type(exc).__name__)
             return None
 
-        rt.transient_attempts = 0
+        state["transient_attempts"] = 0
         response["content"] = response.get("content") or "".join(deltas)
-        rt.record_usage(_usage(response, messages, tools, model,
+        _record_usage(state, _usage(response, messages, tools, model,
                                ttft_ms if ttft_ms is not None else int((time.perf_counter() - started) * 1000)))
         actual = response.get("actual_prompt_tokens", (response.get("usage") or {}).get("prompt_tokens"))
         if isinstance(actual, (int, float)) and math.isfinite(actual) and actual > 0:
-            rt.calibration = min(2.5, max(0.5, actual / max(1, input_tokens(messages, tools))))
+            state["calibration"] = min(2.5, max(0.5, actual / max(1, input_tokens(messages, tools))))
         if not response.get("tool_calls"):
             if response.get("stream_complete") is False:
                 raise MarketError(502, "TURN_FAILED", "Model stream interrupted")
@@ -713,14 +742,26 @@ class CopilotAgent:
                     writer({"type": "token", "delta": chunk})
         return response
 
+    def _guard(self, state):
+        return ToolCallGuardrail(max_calls_per_turn=self.max_calls_per_turn,
+                                 policy_hook=self.tool_policy_hook).restore(state)
+
     async def _agent(self, state: AgentState, config: RunnableConfig) -> dict:
+        guard = self._guard(state)
+        result = await self._agent_step(state, config, guard)
+        return {
+            **result, **guard.snapshot(), "turn_usage": state["turn_usage"],
+            "transient_attempts": state["transient_attempts"], "calibration": state["calibration"],
+            "applied_mask_seq": state["applied_mask_seq"], "consecutive_bad_batches": state["consecutive_bad_batches"],
+        }
+
+    async def _agent_step(self, state, config, guard):
         rt: _TurnRuntime = config["configurable"]["runtime"]
         rt.control.check()
         step = state.get("step", 0)
-        guard = rt.guardrail
         wrap = (
             step >= self.max_steps or guard.loop_hard_stopped or guard.calls_exhausted
-            or rt.consecutive_bad_batches >= _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
+            or state["consecutive_bad_batches"] >= _env_int("COPILOT_MAX_CONSECUTIVE_TRUNCATED_TOOL_BATCHES", 2)
         )
         if rt.llm is not None:
             messages = list(state["messages"])
@@ -729,27 +770,27 @@ class CopilotAgent:
                 messages.append({"role": "user", "content": WRAP_UP_PROMPT if wrap else warning})
             tools = [] if wrap else rt.tool_schemas
             for index, message in enumerate(messages):
-                if 0 < message.get("_mask_group_seq", 0) <= rt.applied_mask_seq:
+                if 0 < message.get("_mask_group_seq", 0) <= state["applied_mask_seq"]:
                     messages[index] = dict(message, content=message["_mask_content"])
             messages, mask_seq = await rt.run_sync(
-                self.chat_store.apply_emergency_mask, rt.turn, messages, tools, rt.calibration
+                self.chat_store.apply_emergency_mask, rt.turn, messages, tools, state["calibration"]
             )
-            rt.applied_mask_seq = max(rt.applied_mask_seq, mask_seq)
-            response = await self._model_response(rt, messages, tools)
+            state["applied_mask_seq"] = max(state["applied_mask_seq"], mask_seq)
+            response = await self._model_response(rt, state, messages, tools)
             if response is not None:
                 if response.get("tool_calls") and not wrap:
-                    return await self._tool_request(rt, response)
+                    return await self._tool_request(rt, state, response)
                 return {"pending_tool_calls": [], "final_reasoning": response.get("reasoning_content")}
         if not step and not wrap:
             return {"mode": "deterministic", "pending_tool_calls": await rt.run_sync(self._plan_deterministic, state)}
         return {"pending_tool_calls": []}
 
-    async def _tool_request(self, rt, resp):
+    async def _tool_request(self, rt, state, resp):
         raw_calls = resp["tool_calls"]
         reasoning = resp.get("reasoning_content")
         normalized = [_normalize_tool_call(call) for call in raw_calls]
         batch_error = _tool_batch_error(resp, normalized)
-        rt.consecutive_bad_batches = rt.consecutive_bad_batches + 1 if batch_error else 0
+        state["consecutive_bad_batches"] = state["consecutive_bad_batches"] + 1 if batch_error else 0
         protocol_calls = []
         assigned_ids = set()
         for call in normalized:
@@ -791,7 +832,8 @@ class CopilotAgent:
         calls = state["pending_tool_calls"]
         slots = [None] * len(calls)
         approved = []
-        requested = _extract_symbol_from_text(state["message"]) or state.get("symbol")
+        requested = _extract_symbols_from_text(state["message"])
+        guard = self._guard(state)
         for index, call in enumerate(calls):
             rt.control.check()
             name, call_id = call["name"], call["id"]
@@ -805,14 +847,14 @@ class CopilotAgent:
                 message = {"role": "tool", "tool_call_id": call_id, "name": name,
                            "content": recovery_error(*error, call_id)}
             else:
-                decision = rt.guardrail.check(call_id, name, args, parse_error=call.get("parse_error"))
+                decision = guard.check(call_id, name, args, parse_error=call.get("parse_error"))
                 if decision.allowed:
                     approved.append((index, decision.args))
                     continue
                 message = decision.tool_message
             outcome = {"tool_call_id": call_id, "tool_name": name, "status": "blocked",
                        "source": None, "as_of": None, "duration_ms": 1}
-            slots[index] = (message, outcome, [], [], None)
+            slots[index] = (message, outcome, [], None)
             writer({"type": "tool_event", "event": "tool_end", "data": outcome})
 
         workers = asyncio.Semaphore(4)
@@ -839,12 +881,13 @@ class CopilotAgent:
 
         # Completion order is visible on SSE, protocol and persistence stay in request order.
         rt.control.check()
-        return await rt.run_sync(self._store_results, rt, state, slots)
+        result = await rt.run_sync(self._store_results, rt, state, slots)
+        return {**result, **guard.snapshot()}
 
     def _execute_one(self, rt, call, args, requested):
         name, call_id = call["name"], call["id"]
         started = time.perf_counter()
-        evidence, citations = [], []
+        citations = []
         research = None
         kwargs = {}
         if name in HISTORY_TOOLS:
@@ -864,25 +907,23 @@ class CopilotAgent:
         else:
             outcome.update(status="ok", source=result.source, as_of=result.as_of)
             message["content"] = getattr(result, "raw_text", None) or result.text
-            if not requested or result.data.get("symbol", requested) == requested:
-                self._collect_evidence(name, result.data, evidence, citations)
+            if not requested or not result.data.get("symbol") or result.data["symbol"] in requested:
+                self._collect_citations(name, result.data, citations)
             if TOOL_REGISTRY[name].group == "research":
                 research = result.data
         outcome["duration_ms"] = max(1, int((time.perf_counter() - started) * 1000))
-        return message, outcome, evidence, citations, research
+        return message, outcome, citations, research
 
     def _store_results(self, rt, state, slots):
-        turn, budget = rt.turn, rt.budget
+        turn, budget = rt.turn, TurnToolBudget(state["remaining_tool_budget"])
         entries, new_messages = [], []
-        facts, citations = [], []
+        citations = []
         research = state.get("research")
-        for msg, outcome, evidence, refs, data in slots:
-            facts.extend(evidence)
+        for msg, outcome, refs, data in slots:
             citations.extend(refs)
             if data:
                 research = data
             payload = {key: outcome[key] for key in ("tool_call_id", "tool_name", "status", "source", "as_of")}
-            payload["evidence"] = evidence
             payload["model_call"] = state.get("mode") == "llm"
             entry_id = self.chat_store.allocate_entry_id()
             stored = msg["content"]
@@ -917,7 +958,7 @@ class CopilotAgent:
                 msg.update(_mask_content=mask, _mask_group_seq=group_seq)
         return {
             "messages": new_messages, "pending_tool_calls": [], "step": state.get("step", 0) + 1,
-            "research": research, "evidence": facts, "citations": citations,
+            "research": research, "citations": citations, "remaining_tool_budget": budget.remaining,
         }
 
     def stream_chat(self, message: str, symbol=None, session_id=None, **kwargs) -> _ChatStream:
@@ -931,18 +972,14 @@ class CopilotAgent:
 
     @staticmethod
     def _card(state):
-        facts = list(dict.fromkeys(state.get("evidence", [])))
         citations = []
         for ref in state.get("citations", []):
-            public = {k: v for k, v in ref.items() if not k.startswith("_")}
-            if public not in citations:
-                citations.append(public)
+            if ref not in citations:
+                citations.append(ref)
         card = {
-            "headline": facts[0] if facts else "暂未查到足够公开证据",
-            "facts": facts,
             "citations": citations,
             "follow_ups": ["查看该标的近 30 日行情与放量情况", "查看最新财报核心指标与现金流表现"]
-            if facts else [],
+            if citations else [],
             "disclaimer": DISCLAIMER,
         }
         if research := state.get("research"):
@@ -981,18 +1018,20 @@ class CopilotAgent:
                 "turn_id": turn.turn_id, "epoch_seq": turn.epoch_seq, "epoch_rotated": turn.epoch_rotated,
             })
             rt = _TurnRuntime(
-                turn=turn, control=control, turn_usage=usage,
-                guardrail=ToolCallGuardrail(max_calls_per_turn=self.max_calls_per_turn, fail_closed=True,
-                                            policy_hook=self.tool_policy_hook),
+                turn=turn, control=control,
                 llm=self._resolve_llm(), tool_schemas=self.toolbox.openai_tool_schemas(),
                 execution_context=ToolExecutionContext(turn.conversation_id, turn.turn_id, turn.epoch_seq, owner_id),
-                budget=TurnToolBudget(_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000)),
-                calibration=turn.token_calibration, expires_at=min(expires_at, control.deadline),
+                expires_at=min(expires_at, control.deadline),
             )
-            state = AgentState(message=message, symbol=symbol, messages=turn.messages)
+            state = AgentState(
+                message=message, symbol=symbol, messages=turn.messages, step=0,
+                tool_calls_count=0, call_fingerprints={}, turn_usage={}, transient_attempts=0,
+                consecutive_bad_batches=0, applied_mask_seq=0, calibration=turn.token_calibration,
+                remaining_tool_budget=_env_int("COPILOT_TURN_TOOL_OUTPUT_MAX_TOKENS", 16000),
+            )
             events = self.graph.astream(
                 state, stream_mode=["values", "custom"],
-                config={"configurable": {"runtime": rt}, "recursion_limit": max(25, self.max_steps * 2 + 6)},
+                config={"configurable": {"runtime": rt, "thread_id": f"chat:{turn.turn_id}"}, "recursion_limit": max(25, self.max_steps * 2 + 6)},
             )
             first_visible_ms = None
             async with aclosing(events):
@@ -1000,6 +1039,9 @@ class CopilotAgent:
                     control.check()
                     if kind == "values":
                         state = data
+                        usage = state["turn_usage"].copy()
+                    elif data["type"] == "usage":
+                        usage = data["usage"].copy()
                     elif data["type"] == "token":
                         if first_visible_ms is None:
                             first_visible_ms = int((time.perf_counter() - started) * 1000)
@@ -1014,15 +1056,15 @@ class CopilotAgent:
                 first_visible_ms if first_visible_ms is not None else int((time.perf_counter() - started) * 1000)
             )
             if not control.fragments:
-                text = ("根据已获取的公开数据：\n" + "\n".join(f"- {fact}" for fact in card["facts"])
-                        if card["facts"] else "暂未查到相关标的的公开行情、财报或公告数据证据，无法给出进一步分析。")
+                text = ("已获取公开资料，请查看下方来源。" if card["citations"]
+                        else "暂未查到相关标的的公开行情、财报或公告数据证据，无法给出进一步分析。")
                 control.fragments.append(text)
                 yield _sse_frame("token", {"delta": text})
             if "prompt_tokens" not in usage:
                 usage.update({key: 0 for key in TOKEN_USAGE_FIELDS}, ttft_ms=None, model=None)
             payload = {
-                "card": card, "symbol": symbol or _extract_symbol_from_text(message), "headline": card["headline"],
-                "token_calibration": rt.calibration,
+                "card": card, "symbol": symbol or _extract_symbol_from_text(message),
+                "token_calibration": state["calibration"],
             }
             if state.get("final_reasoning") is not None:
                 payload["reasoning_content"] = state["final_reasoning"]
@@ -1035,7 +1077,7 @@ class CopilotAgent:
                 await rt.run_sync(self.toolbox.service.schedule_dreaming, turn.conversation_id)
             yield _sse_frame("card", card)
             yield _sse_frame("done", {
-                "run_id": turn.turn_id, "evidence_count": len(card["facts"]), "compliance_triggered": False,
+                "run_id": turn.turn_id, "evidence_count": len(card["citations"]), "compliance_triggered": False,
                 "duration_ms": max(1, int((time.perf_counter() - started) * 1000)), "usage": usage,
             })
         except Exception as exc:
@@ -1048,7 +1090,14 @@ class CopilotAgent:
                 finished = True
             yield _sse_frame("error", {"code": code, "turn_id": turn.turn_id})
         finally:
-            if not finished:
-                with anyio.CancelScope(shield=True):
-                    failure = ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage)
-                    await asyncio.to_thread(runs.finalize_chat_run, turn, failure)
+            with anyio.CancelScope(shield=True):
+                try:
+                    if not finished:
+                        failure = ChatEntry("turn_failed", payload={"error": "stream_closed"}, usage=usage)
+                        await asyncio.to_thread(runs.finalize_chat_run, turn, failure)
+                finally:
+                    if self.checkpointer is not None:
+                        try:
+                            await self.checkpointer.adelete_thread(f"chat:{turn.turn_id}")
+                        except Exception:
+                            logger.exception("Could not remove chat checkpoint %s", turn.turn_id)

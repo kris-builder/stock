@@ -10,8 +10,9 @@
 | --- | --- | --- | --- |
 | **`Phase 4`（P0）** | `.archive/phases/04-copilot-slim-and-p0/` | 初始投研数据底座与主聊工作台（PR #18–#21） | `archived` |
 | **`Phase 5`** | `.archive/phases/05-debate-and-memory/` | 单主窗上下文、记忆、目标、双入口研究与个人工作台首版（PR #22–#34） | `archived` |
-| **`Phase 5.5`（当前）** | `.planning/backlog/repo-wide-slimming-blueprint.md` | **全仓原地做减法与架构校准（Wave 0 → Wave 4）**：文档校准、删旧量化与前端死代码、0 Redis、Pydantic 统一工具注册、3 层极简存储、现代 `async` LangGraph 主聊/研究重构、备忘录式记忆与轻提醒 | `in_progress` |
-| **`Phase 6`** | `.planning/phases/06-eval-review-and-cloud/`（待建） | **持仓复盘、真题评测与轻量部署**：持仓成本与纪律提醒、买入逻辑事后复盘、15–20 题真实 A 股端到端评测集、单 PG 轻量云端/飞书推送（按需） | `pending` |
+| **`Phase 5.5`** | `.planning/backlog/repo-wide-slimming-blueprint.md` | **全仓原地做减法与架构校准（Wave 0 → Wave 4）**：文档校准、删旧量化与前端死代码、0 Redis、Pydantic 统一工具注册、3 层极简存储、现代 `async` LangGraph 主聊/研究重构、备忘录式记忆与轻提醒（PR #36–#39 全部合入 `main`） | `done` |
+| **`Phase 6`（当前）** | `docs/specs/0007-phase6-generalized-research-and-checkpointer.md` | **主聊插话、双图 Checkpointer 与泛化研究 Skill 底座**：① 主聊前端插话（排队/打断）、删主聊 `evidence` 只留 `citations`、双图接 PG Checkpointer、记忆补 `valid_at/invalid_at` 双时间戳；② 研究图升级 `plan → gather → reflect → report` 泛化底座并落 3 个内置 Skill（规范个股研报 / 泛化行业主题深研 / 行业标的筛选） | `in_progress` |
+| **`Phase 7`** | `.planning/phases/07-eval-review-and-cloud/`（待建） | **持仓复盘、真题评测与轻量部署**：持仓成本与纪律提醒、买入逻辑事后复盘、15–20 题真实 A 股端到端评测集、单 PG 轻量云端/飞书推送（按需） | `pending` |
 
 ## Phase 5.5 · 全仓原地瘦身波次（Wave 0 → Wave 4）
 
